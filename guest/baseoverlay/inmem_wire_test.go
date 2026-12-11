@@ -206,3 +206,31 @@ func TestWasixInMemBridgePollAndRoundTrip(t *testing.T) {
 		t.Fatalf("Fd_close srv rc=%d", rc)
 	}
 }
+
+func TestBlockMemFSDirSeekRewind(t *testing.T) {
+	fsys := NewBlockMemFS()
+	if err := fsys.MkdirAll("d", 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"d/a", "d/b", "d/c"} {
+		if err := fsys.WriteFile(name, []byte("x"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f, err := fsys.OpenFile("d", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	first, err := f.ReadDir(-1)
+	if err != nil || len(first) != 3 {
+		t.Fatalf("first ReadDir: len=%d err=%v", len(first), err)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	second, err := f.ReadDir(-1)
+	if err != nil || len(second) != 3 {
+		t.Fatalf("second ReadDir after Seek(0,0): len=%d err=%v", len(second), err)
+	}
+}

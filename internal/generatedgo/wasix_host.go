@@ -103,16 +103,20 @@ func (h *wasixHost) Thread_exit(_ *base.Module, code int32) {
 }
 
 func (h *wasixHost) Futex_wait(m *base.Module, addr, expected, timeout, result int32) int32 {
-	if addr < 0 || uint64(addr)+4 > m.MemSize.Load() || addr%4 != 0 ||
-		timeout < 0 || uint64(timeout)+16 > m.MemSize.Load() ||
-		result < 0 || uint64(result)+1 > m.MemSize.Load() {
+	a := uint64(uint32(addr))
+	t := uint64(uint32(timeout))
+	r := uint64(uint32(result))
+	memSize := m.MemSize.Load()
+	if a+4 > memSize || a%4 != 0 ||
+		t+16 > memSize ||
+		r+1 > memSize {
 		return 21
 	}
 	duration := int64(-1)
-	switch m.Memory[timeout] {
+	switch m.Memory[t] {
 	case 0:
 	case 1:
-		ns := binary.LittleEndian.Uint64(m.Memory[timeout+8:])
+		ns := binary.LittleEndian.Uint64(m.Memory[t+8:])
 		if ns > uint64(1<<63-1) {
 			panic("futex duration overflows Go time.Duration")
 		}
@@ -120,21 +124,28 @@ func (h *wasixHost) Futex_wait(m *base.Module, addr, expected, timeout, result i
 	default:
 		panic("invalid futex OptionTimestamp tag")
 	}
-	rc := base.AtomicWait32At(m, uint64(addr), expected, duration)
-	m.Memory[result] = 1
+	rc := base.AtomicWait32At(m, a, expected, duration)
+	m.Memory[r] = 1
 	if rc == 2 {
-		m.Memory[result] = 0
+		m.Memory[r] = 0
 	}
 	return 0
 }
 
 func (h *wasixHost) futexWake(m *base.Module, addr, out, count int32) int32 {
-	if addr < 0 || uint64(addr)+4 > m.MemSize.Load() || addr%4 != 0 ||
-		out < 0 || uint64(out)+1 > m.MemSize.Load() {
+	a := uint64(uint32(addr))
+	o := uint64(uint32(out))
+	memSize := m.MemSize.Load()
+	if a+4 > memSize || a%4 != 0 ||
+		o+1 > memSize {
 		return 21
 	}
-	base.AtomicNotify(m, addr, 0, count)
-	m.Memory[out] = 1
+	woken := base.AtomicNotify(m, addr, 0, count)
+	if woken > 0 {
+		m.Memory[o] = 1
+	} else {
+		m.Memory[o] = 0
+	}
 	return 0
 }
 

@@ -251,6 +251,15 @@ func (w *WasiStubs) inMemBridge() *InMemSocketBridge {
 	return b
 }
 
+// Terminate requests an immediate cooperative stop of the guest instance: all
+// WASI waits, Poll_oneoff calls, and AtomicWait futexes unwind with
+// WasiExitError{Code: 0} so disposable instances join cleanly in milliseconds.
+func (w *WasiStubs) Terminate(m *Module) {
+	w.sig.mu.Lock()
+	w.requestStopLocked(m, &WasiExitError{Code: 0})
+	w.unlockSignals()
+}
+
 // --- Buffered in-memory full-duplex net.Conn ---
 
 const defaultPipeCapacity = 64 * 1024

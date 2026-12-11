@@ -455,6 +455,9 @@ func (f *blockMemFile) Seek(offset int64, whence int) (int64, error) {
 	switch whence {
 	case io.SeekStart:
 		f.off = offset
+		if f.node.dir && offset == 0 {
+			f.dirOff = 0
+		}
 	case io.SeekCurrent:
 		f.off += offset
 	case io.SeekEnd:
