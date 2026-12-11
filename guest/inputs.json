@@ -1,0 +1,32 @@
+{
+  "mysql": {
+    "version": "8.4.13",
+    "repo": "https://github.com/mysql/mysql-server.git",
+    "tag": "mysql-8.4.13",
+    "source_commit": "8a180268d832300c09a375115dfa0ea77d83f1af"
+  },
+  "wasm2go": {
+    "repo": "https://github.com/goccy/wasm2go",
+    "commit": "00aa9c706bd201543ed977474c4ad419be9f3809",
+    "archive_url": "https://codeload.github.com/goccy/wasm2go/tar.gz/00aa9c706bd201543ed977474c4ad419be9f3809",
+    "archive_sha256": "0f0f6efba81c3245227eca86e74455e875fd9a9ff49a4032ea893093d3023192"
+  },
+  "toolchain": {
+    "go": "1.26.11",
+    "llvm_url": "https://github.com/wasix-org/llvm-project/releases/download/21.1.206/LLVM-Linux-x86_64-gnu.tar.gz",
+    "llvm_sha256": "ab32cf976226dc9478c9cb8331fa877163ff34d78b190fb201d6eac92cb7dab0",
+    "wasix_sysroot_eh_url": "https://github.com/wasix-org/wasix-libc/releases/download/v2026-10-02.1/sysroot-eh.tar.gz",
+    "wasix_sysroot_eh_sha256": "9fcd78df833720c5a02c41c4380df1b5eb8977957ffb77caf81f22cb298383ea"
+  },
+  "dependencies": {
+    "openssl_url": "https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz",
+    "openssl_sha256": "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03",
+    "ncurses_url": "https://ftp.gnu.org/gnu/ncurses/ncurses-6.5.tar.gz",
+    "ncurses_sha256": "136d91bc269a9a5785e5f9e980bc76ab57428f604ce3e5a5a90cebc767971cc6",
+    "bison_deb": "bison=2:3.8.2+dfsg-1ubuntu1",
+    "bison_sha256": "3a0bac825157806578a26d1a82444efb257f7b88011ce71fb43d1137e9148c80",
+    "m4_deb": "m4=1.4.21-1",
+    "m4_sha256": "1890e37e38fd64bc10630e508f4a013a76bddbe05be2ed89e68df28463712b55"
+  },
+  "expected_guest_sha256": "feb17bd40a0cdac3461937d24ba5ec15ce1bad646c3bbcb055e233fd2d857b81"
+}

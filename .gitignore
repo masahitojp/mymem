@@ -1,0 +1,10 @@
+build/
+internal/generatedgo/code/
+internal/generatedgo/errmsg.sys
+internal/generatedgo/guest_identity_generated.go
+*.wasm
+*.tar.gz
+*.log
+__pycache__/
+*.pyc
+.DS_Store

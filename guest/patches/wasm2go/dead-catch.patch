@@ -1,0 +1,43 @@
+--- a/internal/lower/lower.go
++++ b/internal/lower/lower.go
+@@ -240,9 +240,6 @@
+ 	excDispatchLocals []*ssa.Value
+ 	// excHasCatchAll records that a catch_all clause terminated the chain.
+ 	excHasCatchAll bool
+-	// excDead marks a dispatch no check-and-branch can reach (the protected
+-	// body cannot raise), so its handlers lower as dead code.
+-	excDead bool
+ 	// excDispatch, for ctrlTry frames, is the block a check-and-branch in
+ 	// the protected body targets when the flag is set: it clears the flag,
+ 	// reads the tag and runs the clause chain. See eh.go.
+@@ -1207,6 +1204,12 @@
+ 		ssa.AddEdge(cur, f.target)
+ 	}
+ 	f.inHandler = true
++	if len(f.excDispatch.Preds) == 0 {
++		// The protected body cannot raise. Skip the handler without
++		// building a disconnected tag-test or no-match edge.
++		ls.unreachable = true
++		return nil
++	}
+ 
+ 	hBlk, err := ls.beginClause(f, catchAll, tagIdx)
+ 	if err != nil {
+--- a/internal/lower/eh.go
++++ b/internal/lower/eh.go
+@@ -240,14 +240,13 @@
+ 		}
+ 		f.excChain = ls.b.Current()
+ 		f.excTagVal = tag
+-		f.excDead = len(f.excDispatch.Preds) == 0
+ 	} else {
+ 		ls.b.SetCurrent(f.excChain)
+ 		// A later clause continues from the dispatch's state, not from
+ 		// wherever the previous clause's body ended.
+ 		ls.locals = append([]*ssa.Value(nil), f.excDispatchLocals...)
+ 	}
+-	ls.unreachable = f.excDead
++	ls.unreachable = false
+ 	if f.stackHeightAtEntry <= len(ls.stack) {
+ 		ls.stack = ls.stack[:f.stackHeightAtEntry]
+ 	} else {

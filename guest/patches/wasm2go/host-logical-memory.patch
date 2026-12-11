@@ -1,0 +1,14 @@
+diff --git a/internal/codegen/helpers/helpers.go b/internal/codegen/helpers/helpers.go
+index 0ef0f86..64a298f 100644
+--- a/internal/codegen/helpers/helpers.go
++++ b/internal/codegen/helpers/helpers.go
+@@ -915,7 +915,8 @@ func memoryGrow(m *Module, n int32) int32 {
+ func accessMemory(m *Module, f func(mem []byte)) {
+ 	m.memMu.Lock()
+ 	defer m.memMu.Unlock()
+-	f(m.memory)
++	bound := memBound(m)
++	f(m.memory[:bound:bound])
+ }
+ 
+ // ----- Integer unary helpers ----------------------------------------------

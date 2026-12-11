@@ -1,0 +1,11 @@
+go 1.26.0
+
+use (
+	.
+	./internal
+	./internal/generatedgo
+)
+
+replace github.com/masahitojp/mymem/internal v0.0.0 => ./internal
+
+replace github.com/masahitojp/mymem/internal/generatedgo v0.0.0 => ./internal/generatedgo
