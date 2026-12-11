@@ -25,7 +25,24 @@ def main() -> None:
 \t\treturn
 \t}"""
     if hook.strip() not in text:
-        base_go.write_text(text.replace(anchor, anchor + hook, 1))
+        text = text.replace(anchor, anchor + hook, 1)
+
+    poll_anchor = """\t\tif op.listener != nil && streamPolled(op.listener) {
+
+\t\t\taddHost(i, probeKey{op: op}, op.listener, hostWantInput)
+\t\t\tcontinue
+\t\t}"""
+    if text.count(poll_anchor) != 1:
+        raise RuntimeError("unexpected generated Poll_oneoff listener path in base.go")
+    poll_hook = """
+\t\tif ws, ok := op.listener.(waitSource); ok {
+\t\t\taddEntry(i, probeKey{op: op}, hostWaitFD{source: ws})
+\t\t\tcontinue
+\t\t}"""
+    if poll_hook.strip() not in text:
+        text = text.replace(poll_anchor, poll_anchor + poll_hook, 1)
+
+    base_go.write_text(text)
 
 
 if __name__ == "__main__":

@@ -2,16 +2,35 @@
 
 `mymem` compiles MySQL 8.4.13 (`mysqld`) to WASIX32 WebAssembly, translates the
 resulting module into pure Go with patched `wasm2go`, and runs it in-process
-over an in-memory copy-on-write filesystem (`BlockMemFS`) and loopback-only
-WASIX32 host sockets.
+over an in-memory copy-on-write filesystem (`BlockMemFS`) and a Go-host-owned
+in-memory WASIX32 socket bridge (`InMemSocketBridge`).
 
 ```text
-Go caller (or future Python managed host)
+Go caller (DialContext -> buffered in-memory pipe, zero OS TCP)
+  or external TCP / Python caller (127.0.0.1:port -> Go host net.Listener)
   -> public Database / Snapshot / Live API (github.com/masahitojp/mymem)
   -> internal/generatedgo/binding -> mysql84Service (host.Service)
-  -> BlockMemFS (CoW prepared.Root) + WASIX32 loopback sockets (127.0.0.1)
+     - single Go-owned 127.0.0.1:0 listener + server-side connection tracking
+     - zero-copy handoff into InMemListener (waitSource -> Poll_oneoff)
+  -> BlockMemFS (CoW prepared.Root) + WASIX32 virtual socket layer
   -> pure-Go translated MySQL 8.4.13 (mysqld)
 ```
+
+## Native Wire (In-Memory Socket Bridge)
+
+- **Zero C++ wire patches**: `mysqld` speaks its real MySQL 8.4 native wire
+  protocol unchanged through standard WASIX32 socket calls.
+- **Same-process Go `DialContext`**: creates a 64 KiB buffered full-duplex
+  in-memory `net.Conn` (`NewBufferedPipe`) and enqueues the server end directly
+  into `mysqld`'s `InMemListener` without creating any OS TCP socket.
+- **External TCP / Python (`DSN`, `cmd/mymem-host`)**: `mysql84Service` owns
+  the single `127.0.0.1:0` `net.Listener` (no port-reservation race), enforces
+  admission and capacity, wraps the accepted `net.Conn` with server-side
+  disconnect tracking, and hands it straight to `mysqld`'s accept queue without
+  relay goroutines or framing copies.
+- **Accurate drain tracking**: `Active()`, `Busy()`, `WaitDisconnected()`,
+  `Snapshot`, and `Live.Reset` track both in-memory `DialContext` and external
+  TCP connections until `mysqld` closes the server-side descriptor.
 
 ## Storage, Snapshot, and Fork
 

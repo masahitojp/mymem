@@ -15,9 +15,10 @@ import (
 	"runtime/debug"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	_ "github.com/go-sql-driver/mysql"
+	"github.com/go-sql-driver/mysql"
 	"github.com/masahitojp/mymem/internal/generatedgo/code"
 	"github.com/masahitojp/mymem/internal/generatedgo/code/base"
 	"github.com/masahitojp/mymem/internal/host"
@@ -29,6 +30,29 @@ const bootstrapInitSQL = `CREATE DATABASE IF NOT EXISTS test;
 CREATE USER IF NOT EXISTS 'root'@'127.0.0.1' IDENTIFIED BY '';
 GRANT ALL PRIVILEGES ON *.* TO 'root'@'127.0.0.1' WITH GRANT OPTION;
 `
+
+const defaultMySQLCapacity = 151
+
+var (
+	internalDialers sync.Map // string -> func(context.Context) (net.Conn, error)
+	nextServiceID   atomic.Uint64
+	nextVirtualPort atomic.Uint32
+)
+
+func init() {
+	mysql.RegisterDialContext("mymem-inmem", func(ctx context.Context, addr string) (net.Conn, error) {
+		fn, ok := internalDialers.Load(addr)
+		if !ok {
+			return nil, net.ErrClosed
+		}
+		return fn.(func(context.Context) (net.Conn, error))(ctx)
+	})
+}
+
+func allocVirtualPort() int {
+	// Ephemeral loopback port range for synthetic in-memory client addresses.
+	return 32768 + int(nextVirtualPort.Add(1)%28000)
+}
 
 var coldBaselineCache = struct {
 	mu   sync.Mutex
@@ -67,7 +91,7 @@ func getOrInitColdBaseline(ctx context.Context, errmsgSys []byte, stderr io.Writ
 		"--skip-networking",
 		"--init-file=/db/init.sql",
 	)
-	if err := runGuestSync(fsys, initArgs, stderr, false); err != nil {
+	if err := runGuestSync(fsys, initArgs, stderr, nil); err != nil {
 		return nil, fmt.Errorf("mysql84 initialize: %w", err)
 	}
 
@@ -91,7 +115,12 @@ func getOrInitColdBaseline(ctx context.Context, errmsgSys []byte, stderr io.Writ
 type mysql84Service struct {
 	mu               sync.Mutex
 	build            string
+	internalID       string
 	port             int
+	capacity         int
+	ln               net.Listener
+	acceptDone       chan struct{}
+	bridge           *base.InMemSocketBridge
 	fsys             *base.BlockMemFS
 	done             chan struct{}
 	failed           chan struct{}
@@ -99,6 +128,7 @@ type mysql84Service struct {
 	active           int
 	failure          error
 	closed           bool
+	capturing        bool
 	disposed         bool
 	closeOnce        sync.Once
 	closeErr         error
@@ -107,40 +137,11 @@ type mysql84Service struct {
 
 var _ host.Service = (*mysql84Service)(nil)
 
-func loopbackListenAllowed(network, address string) bool {
-	if network != "tcp" && network != "tcp4" && network != "tcp6" {
-		return false
-	}
-	h, _, err := net.SplitHostPort(address)
-	if err != nil {
-		return false
-	}
-	ip := net.ParseIP(h)
-	return ip != nil && ip.IsLoopback()
-}
-
-func loopbackDialAllowed(_, _, ip string, _ int) bool {
-	parsed := net.ParseIP(ip)
-	return parsed != nil && parsed.IsLoopback()
-}
-
 func loopbackResolveAllowed(hostName string) bool {
 	return hostName == "localhost" || hostName == "127.0.0.1" || hostName == "::1"
 }
 
-func reserveLoopbackPort() (int, error) {
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
-	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	if err := ln.Close(); err != nil {
-		return 0, err
-	}
-	return port, nil
-}
-
-func runGuestSync(fsys *base.BlockMemFS, args []string, stderr io.Writer, allowNet bool) (err error) {
+func runGuestSync(fsys *base.BlockMemFS, args []string, stderr io.Writer, bridge *base.InMemSocketBridge) (err error) {
 	if stderr == nil {
 		stderr = io.Discard
 	}
@@ -151,13 +152,15 @@ func runGuestSync(fsys *base.BlockMemFS, args []string, stderr io.Writer, allowN
 		Stdout: stderr,
 		Stderr: stderr,
 	}
-	if allowNet {
+	if bridge != nil {
 		cfg.NetAccess = func(string) bool { return true }
-		cfg.Listen = loopbackListenAllowed
-		cfg.Dial = loopbackDialAllowed
 		cfg.Resolve = loopbackResolveAllowed
 	}
 	wasi := base.NewWASI(cfg)
+	if bridge != nil {
+		base.AttachInMemSocketBridge(wasi, bridge)
+		defer base.DetachInMemSocketBridge(wasi)
+	}
 	defer func() { err = errors.Join(err, wasi.CloseDescriptors()) }()
 	adapter := &wasixHost{
 		WasiStubs: wasi,
@@ -209,7 +212,8 @@ func baseMysqldOptions() []string {
 	}
 }
 
-// StartMySQL84 starts an isolated pure-Go MySQL 8.4.13 instance on BlockMemFS.
+// StartMySQL84 starts an isolated pure-Go MySQL 8.4.13 instance on BlockMemFS
+// with a Go-host-owned TCP listener and zero-copy in-memory WASIX socket handoff.
 func StartMySQL84(
 	ctx context.Context,
 	restore *snapshot.Owned,
@@ -258,11 +262,14 @@ func StartMySQL84(
 		return nil, err
 	}
 
-	port, err := reserveLoopbackPort()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		_ = maps.Close()
-		return nil, fmt.Errorf("reserve loopback port: %w", err)
+		return nil, fmt.Errorf("listen loopback port: %w", err)
 	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	bridge := base.NewInMemSocketBridge(port)
+
 	serveArgs := append(baseMysqldOptions(),
 		"--bind-address=127.0.0.1",
 		"--port="+strconv.Itoa(port),
@@ -274,18 +281,31 @@ func StartMySQL84(
 		serveArgs = append(serveArgs, "--sql-mode="+*opts.SQLMode)
 	}
 
+	id := strconv.FormatUint(nextServiceID.Add(1), 10)
 	svc := &mysql84Service{
 		build:            GuestSHA256,
+		internalID:       id,
 		port:             port,
+		capacity:         defaultMySQLCapacity,
+		ln:               ln,
+		acceptDone:       make(chan struct{}),
+		bridge:           bridge,
 		fsys:             fsys,
 		done:             make(chan struct{}),
 		failed:           make(chan struct{}),
 		disconnectChange: make(chan struct{}),
 		guestExit:        make(chan error, 1),
 	}
+	internalDialers.Store(id, svc.dialInternalInMem)
+
+	go svc.serveTCP()
 
 	go func() {
-		runErr := runGuestSync(fsys, serveArgs, stderr, true)
+		runErr := runGuestSync(fsys, serveArgs, stderr, bridge)
+		_ = ln.Close()
+		_ = bridge.Close()
+		<-svc.acceptDone
+		internalDialers.Delete(id)
 		runErr = errors.Join(runErr, maps.Close())
 		svc.mu.Lock()
 		if !svc.closed {
@@ -314,9 +334,59 @@ func StartMySQL84(
 	return svc, nil
 }
 
+func (s *mysql84Service) serveTCP() {
+	defer close(s.acceptDone)
+	for {
+		conn, err := s.ln.Accept()
+		if err != nil {
+			return
+		}
+		if err := s.admitActive(); err != nil {
+			_ = conn.Close()
+			continue
+		}
+		tcpConn, _ := conn.(*net.TCPConn)
+		wrapped := &serverTrackedConn{
+			Conn: conn,
+			tcp:  tcpConn,
+			svc:  s,
+		}
+		if err := s.bridge.Listener().Enqueue(wrapped); err != nil {
+			_ = wrapped.Close()
+			return
+		}
+	}
+}
+
+func (s *mysql84Service) dialInternalInMem(ctx context.Context) (net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	localAddr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: s.port}
+	remoteAddr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: allocVirtualPort()}
+	client, server := base.NewBufferedPipe(localAddr, remoteAddr)
+	if err := s.bridge.Listener().Enqueue(server); err != nil {
+		_ = server.Close()
+		_ = client.Close()
+		return nil, err
+	}
+	return client, nil
+}
+
 func (s *mysql84Service) waitReady(ctx context.Context) error {
-	dsn := fmt.Sprintf("root:@tcp(127.0.0.1:%d)/test?timeout=1s&readTimeout=5s&writeTimeout=5s", s.port)
-	ticker := time.NewTicker(25 * time.Millisecond)
+	select {
+	case <-s.bridge.Listening():
+	case <-ctx.Done():
+		return fmt.Errorf("mysql84 listen wait timed out: %w", ctx.Err())
+	case <-s.done:
+		s.mu.Lock()
+		fail := s.failure
+		s.mu.Unlock()
+		return fmt.Errorf("mysql84 exited before listening: %w", fail)
+	}
+
+	dsn := fmt.Sprintf("root:@mymem-inmem(%s)/test?timeout=1s&readTimeout=5s&writeTimeout=5s", s.internalID)
+	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	var lastErr error
 	for {
@@ -346,48 +416,85 @@ func (s *mysql84Service) waitReady(ctx context.Context) error {
 
 func (s *mysql84Service) Port() int { return s.port }
 
-type trackedConn struct {
+func (s *mysql84Service) admitActive() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.capturing {
+		return &host.Rejected{Code: "closed", Message: "mysql84 service closed"}
+	}
+	if s.failure != nil {
+		return s.failure
+	}
+	if s.active >= s.capacity {
+		return &host.Rejected{Code: "capacity", Message: "mysql84 connection capacity reached"}
+	}
+	s.active++
+	close(s.disconnectChange)
+	s.disconnectChange = make(chan struct{})
+	return nil
+}
+
+func (s *mysql84Service) releaseActive() {
+	s.mu.Lock()
+	if s.active > 0 {
+		s.active--
+	}
+	close(s.disconnectChange)
+	s.disconnectChange = make(chan struct{})
+	s.mu.Unlock()
+}
+
+type serverTrackedConn struct {
 	net.Conn
+	tcp       *net.TCPConn
 	svc       *mysql84Service
 	closeOnce sync.Once
 }
 
-func (c *trackedConn) Close() error {
+func (c *serverTrackedConn) UnwrapTCP() *net.TCPConn { return c.tcp }
+
+func (c *serverTrackedConn) CloseRead() error {
+	if sh, ok := c.Conn.(interface{ CloseRead() error }); ok {
+		return sh.CloseRead()
+	}
+	return nil
+}
+
+func (c *serverTrackedConn) CloseWrite() error {
+	if sh, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return sh.CloseWrite()
+	}
+	return nil
+}
+
+func (c *serverTrackedConn) Close() error {
 	err := c.Conn.Close()
-	c.closeOnce.Do(func() {
-		c.svc.mu.Lock()
-		c.svc.active--
-		close(c.svc.disconnectChange)
-		c.svc.disconnectChange = make(chan struct{})
-		c.svc.mu.Unlock()
-	})
+	c.closeOnce.Do(func() { c.svc.releaseActive() })
 	return err
 }
 
+// DialContext opens a pure in-memory connection directly into mysqld's WASIX
+// accept queue without creating OS TCP sockets.
 func (s *mysql84Service) DialContext(ctx context.Context) (net.Conn, error) {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return nil, &host.Rejected{Code: "closed", Message: "mysql84 service closed"}
-	}
-	if s.failure != nil {
-		fail := s.failure
-		s.mu.Unlock()
-		return nil, fail
-	}
-	s.mu.Unlock()
-
-	var d net.Dialer
-	conn, err := d.DialContext(ctx, "tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(s.port)))
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	s.mu.Lock()
-	s.active++
-	close(s.disconnectChange)
-	s.disconnectChange = make(chan struct{})
-	s.mu.Unlock()
-	return &trackedConn{Conn: conn, svc: s}, nil
+	if err := s.admitActive(); err != nil {
+		return nil, err
+	}
+	localAddr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: s.port}
+	remoteAddr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: allocVirtualPort()}
+	client, server := base.NewBufferedPipe(localAddr, remoteAddr)
+	wrapped := &serverTrackedConn{
+		Conn: server,
+		svc:  s,
+	}
+	if err := s.bridge.Listener().Enqueue(wrapped); err != nil {
+		_ = wrapped.Close()
+		_ = client.Close()
+		return nil, &host.Rejected{Code: "closed", Message: "mysql84 service closed"}
+	}
+	return client, nil
 }
 
 func (s *mysql84Service) stopGuest(ctx context.Context) error {
@@ -396,6 +503,10 @@ func (s *mysql84Service) stopGuest(ctx context.Context) error {
 		s.closed = true
 		alreadyDone := s.disposed
 		s.mu.Unlock()
+
+		// Stop external TCP admission immediately while keeping the in-memory
+		// bridge open so internal SHUTDOWN reaches mysqld cleanly.
+		_ = s.ln.Close()
 
 		var shutErr error
 		if !alreadyDone {
@@ -407,6 +518,7 @@ func (s *mysql84Service) stopGuest(ctx context.Context) error {
 		case <-s.done:
 			s.closeErr = shutErr
 		case <-ctx.Done():
+			_ = s.bridge.Close()
 			s.closeErr = errors.Join(shutErr, fmt.Errorf("mysql84 shutdown wait: %w", ctx.Err()))
 		}
 	})
@@ -426,7 +538,7 @@ func (s *mysql84Service) CloseWithStopped(ctx context.Context, onStopped func(er
 }
 
 func (s *mysql84Service) sendSQLShutdown(ctx context.Context) error {
-	dsn := fmt.Sprintf("root:@tcp(127.0.0.1:%d)/test?timeout=5s&readTimeout=10s&writeTimeout=10s", s.port)
+	dsn := fmt.Sprintf("root:@mymem-inmem(%s)/test?timeout=5s&readTimeout=10s&writeTimeout=10s", s.internalID)
 	db, err := sql.Open("mysql", dsn)
 	if err != nil {
 		return err
@@ -460,6 +572,7 @@ func (s *mysql84Service) SnapshotHeap(ctx context.Context, _ bool) (*snapshot.Ow
 		s.mu.Unlock()
 		return nil, false, &host.Rejected{Code: "busy", Message: "active connections present during snapshot"}
 	}
+	s.capturing = true
 	s.mu.Unlock()
 
 	if err := s.stopGuest(ctx); err != nil {
@@ -498,7 +611,7 @@ func (s *mysql84Service) Active() int {
 	return s.active
 }
 
-func (s *mysql84Service) Capacity() int         { return 151 }
+func (s *mysql84Service) Capacity() int         { return s.capacity }
 func (s *mysql84Service) Busy() bool            { return s.Active() > 0 }
 func (s *mysql84Service) Failure() error        { s.mu.Lock(); defer s.mu.Unlock(); return s.failure }
 func (s *mysql84Service) Done() <-chan struct{} { return s.done }

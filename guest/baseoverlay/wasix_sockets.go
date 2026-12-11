@@ -4,10 +4,36 @@ import (
 	"encoding/binary"
 	"net"
 	"net/netip"
+	"os"
 	"strings"
 	"syscall"
 	"time"
 )
+
+func wasiAddrFromNetAddr(addr net.Addr) wasiSockAddr {
+	if a, ok := addr.(*net.TCPAddr); ok {
+		if v4 := a.IP.To4(); v4 != nil {
+			return wasiSockAddr{family: wasiSockFamilyIPv4, ip: v4, port: a.Port}
+		}
+		if v6 := a.IP.To16(); v6 != nil {
+			return wasiSockAddr{family: wasiSockFamilyIPv6, ip: v6, port: a.Port}
+		}
+	}
+	return wasiSockAddr{family: wasiSockFamilyIPv4, ip: net.IPv4(127, 0, 0, 1).To4(), port: 0}
+}
+
+func (w *WasiStubs) openSocketAny(fd int32) (*wasiOpen, *os.File, int32) {
+	w.mu.Lock()
+	op := w.openLocked(fd)
+	w.mu.Unlock()
+	if op == nil {
+		return nil, nil, _wasiEBADF
+	}
+	if !op.isSocket && op.conn == nil && op.listener == nil {
+		return nil, nil, _wasiENOTSOCK
+	}
+	return op, op.hostSocket(), _wasiESUCCESS
+}
 
 const (
 	_wasiENOPROTOOPT    int32 = 50
@@ -165,6 +191,20 @@ func (w *WasiStubs) WasixSockOpen(m *Module, af, socktype, sockProto, fdOutPtr i
 	if sockProto != 0 && sockProto != 6 && sockProto != 17 {
 		return _wasiEPROTONOSUPPORT
 	}
+	if !dgram && family == wasiSockFamilyIPv4 {
+		if bridge := w.inMemBridge(); bridge != nil {
+			op := &wasiOpen{isSocket: true, family: family, dgram: false}
+			bridge.metaFor(op)
+			w.mu.Lock()
+			fd, errno := w.addFDLocked(op)
+			w.mu.Unlock()
+			if errno != _wasiESUCCESS {
+				return errno
+			}
+			binary.LittleEndian.PutUint32(out, uint32(fd))
+			return _wasiESUCCESS
+		}
+	}
 	if !hostOpensSockets {
 		return _wasiENOTSUP
 	}
@@ -182,12 +222,23 @@ func (w *WasiStubs) WasixSockBind(m *Module, fd, addrPtr int32) int32 {
 	if errno != _wasiESUCCESS {
 		return errno
 	}
-	op, host, errno := w.rawSocketOf(fd)
+	op, host, errno := w.openSocketAny(fd)
 	if errno != _wasiESUCCESS {
 		return errno
 	}
 	if a.family == 0 {
 		return _wasiEINVAL
+	}
+	if host == nil {
+		bridge := w.inMemBridge()
+		if bridge == nil || a.family != wasiSockFamilyIPv4 {
+			return _wasiENOTSOCK
+		}
+		meta := bridge.metaFor(op)
+		bridge.mu.Lock()
+		meta.localAddr = a
+		bridge.mu.Unlock()
+		return _wasiESUCCESS
 	}
 	address, hostPath := "", ""
 	if a.family == wasiSockFamilyUnix {
@@ -219,6 +270,25 @@ func (w *WasiStubs) WasixSockBind(m *Module, fd, addrPtr int32) int32 {
 
 // WasixSockListen implements wasix_32v1.sock_listen.
 func (w *WasiStubs) WasixSockListen(m *Module, fd, backlog int32) int32 {
+	op, host, errno := w.openSocketAny(fd)
+	if errno != _wasiESUCCESS {
+		return errno
+	}
+	if host == nil {
+		bridge := w.inMemBridge()
+		if bridge == nil {
+			return _wasiENOTSOCK
+		}
+		meta := bridge.metaFor(op)
+		bridge.mu.Lock()
+		local := meta.localAddr
+		bridge.mu.Unlock()
+		ln := bridge.markListening(local)
+		op.mu.Lock()
+		op.listener = ln
+		op.mu.Unlock()
+		return _wasiESUCCESS
+	}
 	rc := w.Sock_listen(m, fd, backlog)
 	if rc < 0 {
 		return -rc
@@ -236,12 +306,62 @@ func (w *WasiStubs) WasixSockAcceptV2(m *Module, fd, flags, fdOutPtr, addrOutPtr
 	if addrOutPtr != 0 && w.memBytes(m, zext(addrOutPtr), wasixAddrPortSize) == nil {
 		return _wasiEFAULT
 	}
-	op, host, errno := w.socketOf(fd)
+	op, host, errno := w.openSocketAny(fd)
 	if errno != _wasiESUCCESS {
 		return errno
 	}
 	if host == nil {
-		return _wasiENOTSOCK
+		op.mu.Lock()
+		ln := op.listener
+		op.mu.Unlock()
+		inMem, ok := ln.(*InMemListener)
+		if !ok || inMem == nil {
+			return _wasiEINVAL
+		}
+		var conn net.Conn
+		var err error
+		if op.nonblocking() {
+			var got bool
+			conn, got, err = inMem.TryAccept()
+			if err != nil {
+				if op.shutClosed.Load() {
+					return _wasiEINVAL
+				}
+				return w.guestErrno("wasix_sock_accept_v2", err)
+			}
+			if !got {
+				return _wasiEAGAIN
+			}
+		} else {
+			conn, err = inMem.Accept()
+			if err != nil {
+				if op.shutClosed.Load() {
+					return _wasiEINVAL
+				}
+				return w.guestErrno("wasix_sock_accept_v2", err)
+			}
+		}
+		accepted := &wasiOpen{
+			isSocket: true,
+			family:   op.family,
+			dgram:    op.dgram,
+			fdflags:  flags,
+			conn:     conn,
+		}
+		w.mu.Lock()
+		newFD, err2 := w.addFDLocked(accepted)
+		w.mu.Unlock()
+		if err2 != _wasiESUCCESS {
+			_ = conn.Close()
+			return err2
+		}
+		binary.LittleEndian.PutUint32(fdOut, uint32(newFD))
+		if addrOutPtr != 0 {
+			if err3 := w.writeWasixAddrPort(m, zext(addrOutPtr), wasiAddrFromNetAddr(conn.RemoteAddr())); err3 != _wasiESUCCESS {
+				return err3
+			}
+		}
+		return _wasiESUCCESS
 	}
 	newFD, errno := w.acceptSocket(m, op, host, flags)
 	if errno != _wasiESUCCESS {
@@ -280,9 +400,38 @@ func (w *WasiStubs) WasixSockConnect(m *Module, fd, addrPtr int32) int32 {
 }
 
 func (w *WasiStubs) wasixSockAddr(m *Module, fd, addrOutPtr int32, peer bool) int32 {
-	op, host, errno := w.rawSocketOf(fd)
+	op, host, errno := w.openSocketAny(fd)
 	if errno != _wasiESUCCESS {
 		return errno
+	}
+	if host == nil {
+		op.mu.Lock()
+		conn := op.conn
+		ln := op.listener
+		op.mu.Unlock()
+		if conn != nil {
+			if peer {
+				return w.writeWasixAddrPort(m, zext(addrOutPtr), wasiAddrFromNetAddr(conn.RemoteAddr()))
+			}
+			return w.writeWasixAddrPort(m, zext(addrOutPtr), wasiAddrFromNetAddr(conn.LocalAddr()))
+		}
+		if peer {
+			return _wasiENOTCONN
+		}
+		if ln != nil {
+			return w.writeWasixAddrPort(m, zext(addrOutPtr), wasiAddrFromNetAddr(ln.Addr()))
+		}
+		if bridge := w.inMemBridge(); bridge != nil {
+			meta := bridge.metaFor(op)
+			bridge.mu.Lock()
+			a := meta.localAddr
+			bridge.mu.Unlock()
+			if a.family == 0 {
+				a = wasiSockAddr{family: wasiSockFamilyIPv4, ip: net.IPv4(127, 0, 0, 1).To4()}
+			}
+			return w.writeWasixAddrPort(m, zext(addrOutPtr), a)
+		}
+		return _wasiENOTSOCK
 	}
 	var a wasiSockAddr
 	var failed error
@@ -339,7 +488,7 @@ func mapWasixFlagOpt(opt int32) (int32, bool) {
 
 // WasixSockSetOptFlag implements wasix_32v1.sock_set_opt_flag.
 func (w *WasiStubs) WasixSockSetOptFlag(m *Module, fd, opt, flag int32) int32 {
-	_, host, errno := w.rawSocketOf(fd)
+	op, host, errno := w.openSocketAny(fd)
 	if errno != _wasiESUCCESS {
 		return errno
 	}
@@ -349,6 +498,28 @@ func (w *WasiStubs) WasixSockSetOptFlag(m *Module, fd, opt, flag int32) int32 {
 	mapped, ok := mapWasixFlagOpt(opt)
 	if !ok {
 		return _wasiENOPROTOOPT
+	}
+	if host == nil {
+		if bridge := w.inMemBridge(); bridge != nil {
+			meta := bridge.metaFor(op)
+			bridge.mu.Lock()
+			meta.flags[opt] = flag != 0
+			bridge.mu.Unlock()
+		}
+		op.mu.Lock()
+		conn := op.conn
+		op.mu.Unlock()
+		if unwrapper, ok := conn.(interface{ UnwrapTCP() *net.TCPConn }); ok {
+			if tc := unwrapper.UnwrapTCP(); tc != nil {
+				switch opt {
+				case wasixSockOptNoDelay:
+					_ = tc.SetNoDelay(flag != 0)
+				case wasixSockOptKeepAlive:
+					_ = tc.SetKeepAlive(flag != 0)
+				}
+			}
+		}
+		return _wasiESUCCESS
 	}
 	val := int32(0)
 	if flag != 0 {
@@ -367,7 +538,7 @@ func (w *WasiStubs) WasixSockGetOptFlag(m *Module, fd, opt, outPtr int32) int32 
 	if out == nil {
 		return _wasiEFAULT
 	}
-	_, host, errno := w.rawSocketOf(fd)
+	op, host, errno := w.openSocketAny(fd)
 	if errno != _wasiESUCCESS {
 		return errno
 	}
@@ -378,6 +549,25 @@ func (w *WasiStubs) WasixSockGetOptFlag(m *Module, fd, opt, outPtr int32) int32 
 	mapped, ok := mapWasixFlagOpt(opt)
 	if !ok {
 		return _wasiENOPROTOOPT
+	}
+	if host == nil {
+		var set bool
+		if opt == wasixSockOptListening {
+			op.mu.Lock()
+			set = op.listener != nil
+			op.mu.Unlock()
+		} else if bridge := w.inMemBridge(); bridge != nil {
+			meta := bridge.metaFor(op)
+			bridge.mu.Lock()
+			set = meta.flags[opt]
+			bridge.mu.Unlock()
+		}
+		if set {
+			out[0] = 1
+		} else {
+			out[0] = 0
+		}
+		return _wasiESUCCESS
 	}
 	var val int32
 	var failed error
@@ -401,7 +591,7 @@ func (w *WasiStubs) WasixSockSetOptTime(m *Module, fd, opt, timePtr int32) int32
 	if rec == nil {
 		return _wasiEFAULT
 	}
-	_, host, errno := w.rawSocketOf(fd)
+	op, host, errno := w.openSocketAny(fd)
 	if errno != _wasiESUCCESS {
 		return errno
 	}
@@ -413,6 +603,40 @@ func (w *WasiStubs) WasixSockSetOptTime(m *Module, fd, opt, timePtr int32) int32
 			return _wasiEINVAL
 		}
 		dur = time.Duration(ns)
+	}
+	if host == nil {
+		bridge := w.inMemBridge()
+		switch opt {
+		case wasixSockOptRecvTimeout:
+			if bridge != nil {
+				meta := bridge.metaFor(op)
+				bridge.mu.Lock()
+				meta.recvTimeout = dur
+				bridge.mu.Unlock()
+			}
+			return _wasiESUCCESS
+		case wasixSockOptSendTimeout:
+			if bridge != nil {
+				meta := bridge.metaFor(op)
+				bridge.mu.Lock()
+				meta.sendTimeout = dur
+				bridge.mu.Unlock()
+			}
+			return _wasiESUCCESS
+		case wasixSockOptLinger:
+			if bridge != nil {
+				meta := bridge.metaFor(op)
+				bridge.mu.Lock()
+				meta.hasLinger = hasVal
+				meta.linger = dur
+				bridge.mu.Unlock()
+			}
+			return _wasiESUCCESS
+		case wasixSockOptConnectTimeout, wasixSockOptAcceptTimeout:
+			return _wasiESUCCESS
+		default:
+			return _wasiENOPROTOOPT
+		}
 	}
 	switch opt {
 	case wasixSockOptRecvTimeout, wasixSockOptSendTimeout:
@@ -449,11 +673,56 @@ func (w *WasiStubs) WasixSockGetOptTime(m *Module, fd, opt, outPtr int32) int32 
 	if out == nil {
 		return _wasiEFAULT
 	}
-	_, host, errno := w.rawSocketOf(fd)
+	op, host, errno := w.openSocketAny(fd)
 	if errno != _wasiESUCCESS {
 		return errno
 	}
 	clear(out)
+	if host == nil {
+		bridge := w.inMemBridge()
+		switch opt {
+		case wasixSockOptRecvTimeout:
+			if bridge != nil {
+				meta := bridge.metaFor(op)
+				bridge.mu.Lock()
+				dur := meta.recvTimeout
+				bridge.mu.Unlock()
+				if dur > 0 {
+					out[0] = 1
+					binary.LittleEndian.PutUint64(out[8:16], uint64(dur))
+				}
+			}
+			return _wasiESUCCESS
+		case wasixSockOptSendTimeout:
+			if bridge != nil {
+				meta := bridge.metaFor(op)
+				bridge.mu.Lock()
+				dur := meta.sendTimeout
+				bridge.mu.Unlock()
+				if dur > 0 {
+					out[0] = 1
+					binary.LittleEndian.PutUint64(out[8:16], uint64(dur))
+				}
+			}
+			return _wasiESUCCESS
+		case wasixSockOptLinger:
+			if bridge != nil {
+				meta := bridge.metaFor(op)
+				bridge.mu.Lock()
+				hasLinger, dur := meta.hasLinger, meta.linger
+				bridge.mu.Unlock()
+				if hasLinger {
+					out[0] = 1
+					binary.LittleEndian.PutUint64(out[8:16], uint64(dur))
+				}
+			}
+			return _wasiESUCCESS
+		case wasixSockOptConnectTimeout, wasixSockOptAcceptTimeout:
+			return _wasiESUCCESS
+		default:
+			return _wasiENOPROTOOPT
+		}
+	}
 	switch opt {
 	case wasixSockOptRecvTimeout, wasixSockOptSendTimeout:
 		send := opt == wasixSockOptSendTimeout
@@ -497,7 +766,7 @@ func (w *WasiStubs) WasixSockGetOptTime(m *Module, fd, opt, outPtr int32) int32 
 
 // WasixSockSetOptSize implements wasix_32v1.sock_set_opt_size.
 func (w *WasiStubs) WasixSockSetOptSize(m *Module, fd, opt int32, size int64) int32 {
-	_, host, errno := w.rawSocketOf(fd)
+	op, host, errno := w.openSocketAny(fd)
 	if errno != _wasiESUCCESS {
 		return errno
 	}
@@ -512,6 +781,19 @@ func (w *WasiStubs) WasixSockSetOptSize(m *Module, fd, opt int32, size int64) in
 		mapped = wasiSockOptSndBuf
 	default:
 		return _wasiENOPROTOOPT
+	}
+	if host == nil {
+		if bridge := w.inMemBridge(); bridge != nil {
+			meta := bridge.metaFor(op)
+			bridge.mu.Lock()
+			if opt == wasixSockOptRecvBufSize {
+				meta.recvBuf = size
+			} else {
+				meta.sendBuf = size
+			}
+			bridge.mu.Unlock()
+		}
+		return _wasiESUCCESS
 	}
 	var failed error
 	if errno := w.socketCall("wasix_sock_set_opt_size", host, func(sysfd int) {
@@ -528,9 +810,38 @@ func (w *WasiStubs) WasixSockGetOptSize(m *Module, fd, opt, outPtr int32) int32 
 	if out == nil {
 		return _wasiEFAULT
 	}
-	op, host, errno := w.rawSocketOf(fd)
+	op, host, errno := w.openSocketAny(fd)
 	if errno != _wasiESUCCESS {
 		return errno
+	}
+	if host == nil {
+		switch opt {
+		case wasixSockOptLastError:
+			binary.LittleEndian.PutUint64(out, 0)
+			return _wasiESUCCESS
+		case wasixSockOptType:
+			binary.LittleEndian.PutUint64(out, wasixSockTypeStream)
+			return _wasiESUCCESS
+		case wasixSockOptProto:
+			binary.LittleEndian.PutUint64(out, 6)
+			return _wasiESUCCESS
+		case wasixSockOptRecvBufSize, wasixSockOptSendBufSize:
+			val := int64(65536)
+			if bridge := w.inMemBridge(); bridge != nil {
+				meta := bridge.metaFor(op)
+				bridge.mu.Lock()
+				if opt == wasixSockOptRecvBufSize {
+					val = meta.recvBuf
+				} else {
+					val = meta.sendBuf
+				}
+				bridge.mu.Unlock()
+			}
+			binary.LittleEndian.PutUint64(out, uint64(val))
+			return _wasiESUCCESS
+		default:
+			return _wasiENOPROTOOPT
+		}
 	}
 	var mapped int32
 	switch opt {
@@ -586,9 +897,23 @@ func (w *WasiStubs) WasixSockSendTo(m *Module, fd, siData, siDataLen, siFlags, a
 	if !ok || lenOut == nil {
 		return _wasiEFAULT
 	}
-	op, host, errno := w.rawSocketOf(fd)
+	op, host, errno := w.openSocketAny(fd)
 	if errno != _wasiESUCCESS {
 		return errno
+	}
+	if host == nil {
+		op.mu.Lock()
+		conn := op.conn
+		op.mu.Unlock()
+		if conn == nil {
+			return w.signalBrokenPipe(m, _wasiEPIPE, siFlags)
+		}
+		n, errno := w.writeFd(m, "wasix_sock_send_to", op, conn, bufs, siFlags)
+		if errno = op.afterShutdown(errno, true); errno != _wasiESUCCESS {
+			return w.signalBrokenPipe(m, errno, siFlags)
+		}
+		binary.LittleEndian.PutUint32(lenOut, uint32(n))
+		return _wasiESUCCESS
 	}
 	var to *wasiSockAddr
 	hostPath := ""
