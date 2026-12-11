@@ -29,7 +29,11 @@ bash scripts/translate_guest.sh build/guest-work
 
 This emits pure-Go MySQL 8.4.13 packages under `internal/generatedgo/code`,
 installs `guest/baseoverlay/` (`BlockMemFS`, locks, `FreezeRootAt`, WASIX32
-sockets), embeds `errmsg.sys`, and writes `guest_identity_generated.go`.
+sockets) and `scripts/attach_base.py` runtime patches (`AtomicWait` wakeup fix,
+worker-trap propagation, and `wasix-libc` `find_relpath` serialization), embeds
+`errmsg.sys`, generates the compressed cold MySQL 8.4.13 baseline
+`internal/generatedgo/cold_baseline.tar.gz` via `cmd/mymem-gen-baseline`, and
+writes `guest_identity_generated.go`.
 
 ## 4. Test Go and Python with the generated MySQL 8.4 guest
 

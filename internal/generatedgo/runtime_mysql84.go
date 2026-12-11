@@ -63,6 +63,28 @@ func getOrInitColdBaseline(ctx context.Context, errmsgSys []byte, stderr io.Writ
 		return nil, err
 	}
 
+	var (
+		root *prepared.Root
+		err  error
+	)
+	if len(embeddedColdBaseline) > 0 {
+		root, err = loadColdBaselineTarGz(embeddedColdBaseline)
+	} else {
+		root, err = initColdBaselineLive(ctx, errmsgSys, stderr)
+	}
+	if err != nil {
+		return nil, err
+	}
+	coldBaselineCache.key = key
+	coldBaselineCache.root = root
+	return root, nil
+}
+
+func initColdBaselineLive(ctx context.Context, errmsgSys []byte, stderr io.Writer) (*prepared.Root, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	fsys := base.NewBlockMemFS()
 	for _, dir := range []string{"db/data", "db/tmp", "db/share/english", "dev"} {
 		if err := fsys.MkdirAll(dir, 0755); err != nil {
@@ -98,8 +120,6 @@ func getOrInitColdBaseline(ctx context.Context, errmsgSys []byte, stderr io.Writ
 	if err != nil {
 		return nil, fmt.Errorf("take cold baseline root: %w", err)
 	}
-	coldBaselineCache.key = key
-	coldBaselineCache.root = root
 	return root, nil
 }
 
@@ -230,11 +250,16 @@ func baseMysqldOptions() []string {
 		"--tmpdir=/db/tmp",
 		"--secure-file-priv=NULL",
 		"--default-time-zone=+00:00",
-		"--log-error-verbosity=3",
+		"--log-error-verbosity=2",
 		"--skip-log-bin",
+		"--performance-schema=OFF",
+		"--event-scheduler=OFF",
+		"--tls-version=",
 		"--innodb-buffer-pool-size=32M",
 		"--innodb-buffer-pool-dump-at-shutdown=OFF",
 		"--innodb-buffer-pool-load-at-startup=OFF",
+		"--innodb-doublewrite=OFF",
+		"--innodb-redo-log-capacity=16777216",
 		"--innodb-flush-method=fsync",
 		"--innodb-fast-shutdown=2",
 		"--innodb-log-writer-threads=OFF",

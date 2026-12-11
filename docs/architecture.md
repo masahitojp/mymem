@@ -34,16 +34,22 @@ Go caller (DialContext -> buffered in-memory pipe, zero OS TCP)
 
 ## Storage, Snapshot, and Fork
 
-- **Process-local cold baseline**: The first fresh `Start` runs
-  `mysqld --initialize-insecure --skip-networking --init-file=/db/init.sql`
-  once, freezes `/db/data` (InnoDB tablespaces, `test` database, `root@127.0.0.1`,
-  and generated SSL/RSA keys) into an immutable `prepared.Root`, and mounts a
-  private copy-on-write view for every subsequent `Start`.
+- **Embedded cold baseline**: `scripts/translate_guest.sh` pre-generates a
+  compressed cold MySQL 8.4.13 datadir (`internal/generatedgo/cold_baseline.tar.gz`
+  via `cmd/mymem-gen-baseline`) initialized with `--initialize-insecure`,
+  `test` database, and `root@127.0.0.1`. On the first fresh `Start`, `mymem`
+  inflates the embedded archive directly into a sparse `prepared.Root` (skipping
+  all-zero 4 KiB blocks and falling back to live `--initialize-insecure` if the
+  embedded blob is empty) and mounts a private copy-on-write view for every
+  subsequent `Start`.
 - **Snapshot**: Cleanly shuts down the source `mysqld` via SQL `SHUTDOWN`
   (`innodb_fast_shutdown=0`), joins all guest worker goroutines and WASI
   descriptors, and freezes `/db/data` via `BlockMemFS.FreezeRootAt`.
 - **Fork**: Mounts the frozen `prepared.Root` onto a fresh private `BlockMemFS`
   via `MapPreparedHandles` and starts `mysqld` directly without re-initializing.
+- **Disposable `Close()`**: Non-snapshot instances terminate cooperatively via
+  `WasiStubs.Terminate(module)`, unwinding parked WASI/futex/poll waits in
+  sub-millisecond time while still joining all guest goroutines cleanly.
 - **Live**: `internal/live` maintains a stable localhost TCP endpoint and swaps
   between freshly forked MySQL 8.4 children on `Live.Reset` after draining active
   client connections.

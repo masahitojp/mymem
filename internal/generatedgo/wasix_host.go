@@ -211,8 +211,9 @@ func (h *wasixHost) Fd_dup2(_ *base.Module, _, _, _, _ int32) int32 {
 	panic("unimplemented WASIX: Fd_dup2")
 }
 
-func (h *wasixHost) Thread_signal(_ *base.Module, _, _ int32) int32 {
-	panic("unimplemented WASIX: Thread_signal")
+func (h *wasixHost) Thread_signal(m *base.Module, tid, sig int32) int32 {
+	h.WasiStubs.Terminate(m)
+	panic(fmt.Sprintf("unimplemented WASIX: Thread_signal(tid=%d, sig=%d)", tid, sig))
 }
 
 func (h *wasixHost) Getcwd(m *base.Module, out, lengthPtr int32) int32 {

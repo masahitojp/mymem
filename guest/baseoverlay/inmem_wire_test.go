@@ -6,8 +6,10 @@ import (
 	"io"
 	"net"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 func TestBufferedPipeFullDuplexAndDeadlines(t *testing.T) {
@@ -232,5 +234,48 @@ func TestBlockMemFSDirSeekRewind(t *testing.T) {
 	second, err := f.ReadDir(-1)
 	if err != nil || len(second) != 3 {
 		t.Fatalf("second ReadDir after Seek(0,0): len=%d err=%v", len(second), err)
+	}
+}
+
+func TestWorkerTrapWakesAtomicWait(t *testing.T) {
+	mem := make([]byte, 64)
+	sz := &atomic.Uint64{}
+	sz.Store(uint64(len(mem)))
+	parked := make(chan uint64, 1)
+	m := &Module{
+		Memory:    mem,
+		M:         unsafe.Pointer(unsafe.SliceData(mem)),
+		MemSize:   sz,
+		MemShared: true,
+		Threads: &ThreadPool{
+			parkedHook: parked,
+		},
+	}
+
+	release := make(chan struct{})
+	ThreadLaunch(m, func(_ *Module, _ int32) {
+		<-release
+		panic("boom-worker-trap")
+	})
+
+	done := make(chan any, 1)
+	go func() {
+		defer func() { done <- recover() }()
+		AtomicWait32At(m, 0, 0, -1)
+	}()
+
+	<-parked
+	close(release)
+
+	select {
+	case got := <-done:
+		if got != "boom-worker-trap" {
+			t.Fatalf("waiter recovered %v, want boom-worker-trap", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("AtomicWait deadlocked after worker trap")
+	}
+	if trap := m.Threads.WaitThreads(); trap != "boom-worker-trap" {
+		t.Fatalf("WaitThreads = %v, want boom-worker-trap", trap)
 	}
 }

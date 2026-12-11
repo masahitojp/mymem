@@ -17,16 +17,17 @@ test -s "$errmsg"
 rm -rf "$out"
 mkdir -p "$out"
 
-echo "[1/3] Translating mysqld WASIX32 -> pure Go into internal/generatedgo/code"
+echo "[1/4] Translating mysqld WASIX32 -> pure Go into internal/generatedgo/code"
 "$converter" -pure -pkg code \
   -import github.com/masahitojp/mymem/internal/generatedgo/code \
   -i "$guest" -out-dir "$out"
 
-echo "[2/3] Installing BlockMemFS, locks, Snapshot/Fork, and WASIX32 socket overlay"
+echo "[2/4] Installing BlockMemFS, locks, Snapshot/Fork, and WASIX32 socket overlay"
 python3 "$repo/scripts/attach_base.py" "$repo/guest/baseoverlay" "$out/base"
 
-echo "[3/3] Embedding errmsg.sys and recording guest SHA-256"
+echo "[3/4] Embedding errmsg.sys and recording guest SHA-256"
 cp "$errmsg" "$repo/internal/generatedgo/errmsg.sys"
+: > "$repo/internal/generatedgo/cold_baseline.tar.gz"
 guest_sha="$(sha256sum "$guest" | awk '{print $1}')"
 cat > "$repo/internal/generatedgo/guest_identity_generated.go" <<EOF
 //go:build mymem_generated_guest
@@ -40,7 +41,13 @@ const GuestSHA256 = "$guest_sha"
 
 //go:embed errmsg.sys
 var embeddedErrmsgSys []byte
+
+//go:embed cold_baseline.tar.gz
+var embeddedColdBaseline []byte
 EOF
+
+echo "[4/4] Generating embedded cold MySQL 8.4.13 baseline (cold_baseline.tar.gz)"
+(cd "$repo" && GOWORK=auto go run -tags mymem_generated_guest ./cmd/mymem-gen-baseline -out "$repo/internal/generatedgo/cold_baseline.tar.gz")
 
 echo "[done] Translated MySQL 8.4.13 ($guest_sha) into $out"
 echo "Run tests with: go test -tags mymem_generated_guest ./..."
