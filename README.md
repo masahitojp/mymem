@@ -17,9 +17,14 @@ in-memory copy-on-write `BlockMemFS`.
 - Root Go module (`github.com/masahitojp/mymem`): guest-free public Go API
   (`Start`, `Database`, `Snapshot`, `Fork`, `Live`, `Reset`, `Close`).
 - `internal/`: engine-independent core (`BlockMemFS` storage via `prepared`,
-  `snapshot`, `forklimit`, `live`, `host`, `disposal`, `serveropt`, `entropyfs`).
+  `snapshot`, `forklimit`, `live`, `host`, `control`, `disposal`, `serveropt`,
+  `entropyfs`).
 - `internal/generatedgo/`: MySQL 8.4.13 WASIX32 host adapter and generated guest
   target (`internal/generatedgo/code/`, emitted by `scripts/translate_guest.sh`).
+- `cmd/mymem-host/`: standalone/shared JSON control host binary backing the
+  Python package.
+- `python/`: Python package (`mymem.start`, `Snapshot`, `Fork`, `Live`,
+  `Live.reset`, `pytest` plugin, SQL routing; no Django integration).
 - `guest/`: pinned input digests (`guest/inputs.json`), unified MySQL 8.4.13
   WASIX32 patches (`guest/patches/mysql84/`), `wasm2go` patches
   (`guest/patches/wasm2go/`), and `BlockMemFS` + WASIX32 socket overlay

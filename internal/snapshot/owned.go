@@ -100,7 +100,7 @@ func Import(root, build string) (*Owned, error) {
 	if e != nil {
 		return nil, e
 	}
-	temp, e := os.MkdirTemp("", "mariamem-import-")
+	temp, e := os.MkdirTemp("", "mymem-import-")
 	if e != nil {
 		return nil, e
 	}
