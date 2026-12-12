@@ -47,4 +47,6 @@ To also upload wheels to PyPI after configuring Trusted Publishing (`pypi` envir
 on GitHub Actions), pass `--publish-pypi`.
 
 After submission, CI owns build, qualification, publication, and public smoke.
-Do not poll CI from inside an agent loop.
+Do not busy-poll CI in a sleep loop; use a non-blocking background watcher
+(`gh run watch <run-id> --exit-status` with reactive wakeup) to wait and report
+completion when notified.

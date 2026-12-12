@@ -25,8 +25,10 @@ approval gate).
 4. Run `python3 scripts/release_prepare.py submit <version> --operation release`
    (or `--operation verify` if the human explicitly asked for a publication-free
    audit, and add `--publish-pypi` only when explicitly requested).
-5. Report the returned version, candidate SHA, operation, and workflow URL, then
-   stop immediately. Do not poll, wait, or supervise CI.
+5. Report the returned version, candidate SHA, operation, and workflow URL.
+   Do not busy-poll CI in a sleep loop; watch the dispatched run asynchronously
+   via a non-blocking background watcher (`gh run watch <run-id> --exit-status`)
+   and report the final result once notified.
 
 Return:
 

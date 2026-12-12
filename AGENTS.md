@@ -33,6 +33,8 @@ Repository-local skills live in `.agents/skills/`:
   rebuild/retranslate the MySQL 8.4 guest only when `guest/` or `scripts/` changes.
 - For Human Review, open with one decision needed now, a short recommendation and
   its decisive reason, plus the strongest material objection when one exists.
-- Never poll CI from inside the agent loop; submit/hand off and stop. For open PR
-  `check.yml` runs, use the local event-driven one-shot watcher
-  `scripts/resume_after_ci.py` (see `docs/resume-after-ci.md`).
+- Do not busy-poll CI in a sleep loop inside an agent turn. Instead, watch CI
+  runs asynchronously via a non-blocking watcher (`gh run watch <run-id> --exit-status`
+  as a background task with reactive wakeup, or `scripts/resume_after_ci.py` for
+  open PR Codex sessions — see `docs/resume-after-ci.md`) and report completion
+  when notified.
