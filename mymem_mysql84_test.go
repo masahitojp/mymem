@@ -204,3 +204,118 @@ func TestMySQL84NativeWireTrackingAndInMemDial(t *testing.T) {
 		t.Fatalf("WaitDisconnected after closing in-memory DialContext conn: %v", err)
 	}
 }
+
+func TestMySQL84PrewarmForkAndLiveReset(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping MySQL 8.4 E2E in -short mode")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	db, err := mymem.Start(ctx, mymem.Options{})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	conn, err := sql.Open("mysql", db.DSN())
+	if err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, "CREATE TABLE items (id INT PRIMARY KEY, v VARCHAR(32)) ENGINE=InnoDB"); err != nil {
+		_ = conn.Close()
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, "INSERT INTO items VALUES (1, 'seed')"); err != nil {
+		_ = conn.Close()
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+	if err := db.WaitDisconnected(ctx); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+
+	// Reject invalid Prewarm values before consuming the DB.
+	if _, err := db.Snapshot(ctx, mymem.SnapshotOptions{MaxForks: 2, Prewarm: 3}); err == nil {
+		_ = db.Close()
+		t.Fatal("expected error for Prewarm > MaxForks")
+	}
+
+	snap, err := db.Snapshot(ctx, mymem.SnapshotOptions{MaxForks: 4, Prewarm: 2})
+	if err != nil {
+		t.Fatalf("Snapshot(Prewarm=2): %v", err)
+	}
+	defer snap.Close()
+
+	// Give background prewarmers enough time to boot both standby forks.
+	time.Sleep(800 * time.Millisecond)
+
+	// 1. Fork() must pop a pre-warmed child almost instantaneously (< 50ms).
+	tFork := time.Now()
+	f1, err := snap.Fork(ctx)
+	forkDur := time.Since(tFork)
+	if err != nil {
+		t.Fatalf("Fork (prewarmed): %v", err)
+	}
+	t.Logf("Prewarmed Fork() latency: %v", forkDur)
+	if forkDur > 50*time.Millisecond {
+		_ = f1.Close()
+		t.Fatalf("expected prewarmed Fork() < 50ms, took %v", forkDur)
+	}
+	fconn, err := sql.Open("mysql", f1.DSN())
+	if err != nil {
+		_ = f1.Close()
+		t.Fatal(err)
+	}
+	var seed string
+	if err := fconn.QueryRowContext(ctx, "SELECT v FROM items WHERE id = 1").Scan(&seed); err != nil || seed != "seed" {
+		_ = fconn.Close()
+		_ = f1.Close()
+		t.Fatalf("prewarmed fork query: seed=%q err=%v", seed, err)
+	}
+	_ = fconn.Close()
+	if err := f1.Close(); err != nil {
+		t.Fatalf("f1.Close: %v", err)
+	}
+
+	// 2. Live() and Live.Reset() must also use pre-warmed standbys (< 50ms).
+	live, err := snap.Live(ctx)
+	if err != nil {
+		t.Fatalf("Live: %v", err)
+	}
+	defer live.Close()
+	lconn, err := sql.Open("mysql", live.DSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lconn.ExecContext(ctx, "INSERT INTO items VALUES (2, 'dirty')"); err != nil {
+		_ = lconn.Close()
+		t.Fatal(err)
+	}
+	_ = lconn.Close()
+
+	// Wait briefly for standby replenishment, then measure Live.Reset().
+	time.Sleep(500 * time.Millisecond)
+	tReset := time.Now()
+	if err := live.Reset(ctx, mymem.ResetOptions{}); err != nil {
+		t.Fatalf("Live.Reset: %v", err)
+	}
+	resetDur := time.Since(tReset)
+	t.Logf("Prewarmed Live.Reset() latency: %v", resetDur)
+	if resetDur > 50*time.Millisecond {
+		t.Fatalf("expected prewarmed Live.Reset() < 50ms, took %v", resetDur)
+	}
+
+	lconn2, err := sql.Open("mysql", live.DSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := lconn2.QueryRowContext(ctx, "SELECT COUNT(*) FROM items").Scan(&count); err != nil || count != 1 {
+		_ = lconn2.Close()
+		t.Fatalf("after Live.Reset: count=%d err=%v", count, err)
+	}
+	_ = lconn2.Close()
+}

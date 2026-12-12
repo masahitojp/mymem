@@ -38,6 +38,10 @@ type SnapshotOptions struct {
 	// Zero resolves a finite memory-based default once at capture. Positive
 	// values through 2147483647 override it; there is no unlimited sentinel.
 	MaxForks int
+	// Prewarm optionally keeps up to N pre-started standby forks warm in the
+	// background so Fork() and Live.Reset() return immediately when a standby
+	// is ready. Zero disables snapshot-level pre-warming. Must be in [0, MaxForks].
+	Prewarm int
 }
 
 // Snapshot owns a fixed baseline with private backing. Child writes never update it.
@@ -50,6 +54,7 @@ type Snapshot struct {
 	closeErr  error
 	limitOnce sync.Once
 	limit     *forklimit.Pool
+	prewarm   *prewarmPool
 }
 
 // Snapshot consumes the DB on success, or on failure after host acceptance,
@@ -63,6 +68,9 @@ func (db *Database) Snapshot(ctx context.Context, opts SnapshotOptions) (*Snapsh
 	capacity, err := forklimit.Resolve(opts.MaxForks)
 	if err != nil {
 		return nil, &HostError{Code: "invalid_options", Stage: "snapshot_options", Err: err}
+	}
+	if opts.Prewarm < 0 || opts.Prewarm > capacity {
+		return nil, &HostError{Code: "invalid_options", Stage: "snapshot_options", Err: errors.New("Prewarm must be between 0 and MaxForks")}
 	}
 	limit, err := forklimit.New(capacity)
 	if err != nil {
@@ -121,7 +129,7 @@ func (db *Database) Snapshot(ctx context.Context, opts SnapshotOptions) (*Snapsh
 			close(snapDone)
 			db.mu.Unlock()
 		}()
-		return db.finishSnapshotKeepLocked(server, optsCopy, limit, backing, e)
+		return db.finishSnapshotKeepLocked(server, optsCopy, limit, backing, opts.Prewarm, e)
 	}
 
 	snapDone := make(chan struct{})
@@ -180,7 +188,11 @@ func (db *Database) Snapshot(ctx context.Context, opts SnapshotOptions) (*Snapsh
 	if consumed {
 		db.settleFork(db.closeErr, db.disposalComplete())
 	}
-	return &Snapshot{opts: optsCopy, backing: backing, limit: limit}, nil
+	snap := &Snapshot{opts: optsCopy, backing: backing, limit: limit}
+	if opts.Prewarm > 0 {
+		snap.prewarm = newPrewarmPool(snap, opts.Prewarm)
+	}
+	return snap, nil
 }
 
 // snapshotBusyError gives recovery guidance while preserving the host rejection.
@@ -196,7 +208,7 @@ func (e snapshotBusyError) Unwrap() error { return e.cause }
 
 // finishSnapshotKeepLocked requires db.mu. An unusable guest is reported on the
 // failing capture itself.
-func (db *Database) finishSnapshotKeepLocked(server backend, opts Options, limit *forklimit.Pool, backing *stored.Owned, e error) (*Snapshot, error) {
+func (db *Database) finishSnapshotKeepLocked(server backend, opts Options, limit *forklimit.Pool, backing *stored.Owned, prewarm int, e error) (*Snapshot, error) {
 	if e == nil && backing == nil {
 		e = errors.New("missing verified snapshot backing")
 	}
@@ -211,7 +223,11 @@ func (db *Database) finishSnapshotKeepLocked(server backend, opts Options, limit
 		}
 		return nil, hostError(e, "snapshot_failed", false)
 	}
-	return &Snapshot{opts: opts, backing: backing, limit: limit}, nil
+	snap := &Snapshot{opts: opts, backing: backing, limit: limit}
+	if prewarm > 0 {
+		snap.prewarm = newPrewarmPool(snap, prewarm)
+	}
+	return snap, nil
 }
 
 // MaxForks returns this baseline's immutable resolved limit. The automatic
@@ -235,6 +251,19 @@ func (s *Snapshot) forkLimit() *forklimit.Pool {
 func (s *Snapshot) Fork(ctx context.Context) (*Database, error) {
 	ctx, finishTiming := timing.Begin(ctx, "fork")
 	defer finishTiming()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if db := s.prewarm.take(); db != nil {
+		s.mu.RLock()
+		closed := s.closed || s.backing == nil
+		s.mu.RUnlock()
+		if closed {
+			_ = db.Close()
+			return nil, hostError(ErrClosed, "closed", true)
+		}
+		return db, nil
+	}
 	lease, err := s.forkLimit().Acquire(ctx)
 	if err != nil {
 		return nil, forkAdmissionError(s.forkLimit().Describe(err))
@@ -262,6 +291,7 @@ func (s *Snapshot) forkReserved(ctx context.Context, lease *forklimit.Lease) (*D
 // Close releases owned backing after admitted startups.
 // Successfully started children remain usable after Close.
 func (s *Snapshot) Close() error {
+	s.prewarm.close()
 	s.forkLimit().Close()
 	s.mu.Lock()
 	defer s.mu.Unlock()

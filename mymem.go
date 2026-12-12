@@ -100,6 +100,7 @@ type Database struct {
 	failure     error
 	logs        logTail
 	lease       *forklimit.Lease
+	onSettle    func()
 	captureDebt error
 	closing     *closeOperation
 	snapDone    chan struct{}
@@ -318,6 +319,12 @@ func (db *Database) disposalComplete() bool {
 	return false
 }
 
+func (db *Database) setOnSettle(fn func()) {
+	db.mu.Lock()
+	db.onSettle = fn
+	db.mu.Unlock()
+}
+
 func (db *Database) settleFork(err error, confirmed bool) {
 	if db.lease == nil {
 		return
@@ -330,6 +337,10 @@ func (db *Database) settleFork(err error, confirmed bool) {
 		db.lease.TrackCleanup(err)
 	} else if err == nil || confirmed {
 		db.lease.Settle(nil)
+		if fn := db.onSettle; fn != nil {
+			db.onSettle = nil
+			go fn()
+		}
 	} else {
 		db.lease.Settle(err)
 	}

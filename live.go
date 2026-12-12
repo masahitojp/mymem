@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/masahitojp/mymem/internal/diagnostic"
@@ -90,6 +91,7 @@ func (s *Snapshot) Live(ctx context.Context) (*Live, error) {
 		return nil, liveError(diagnostic.Wrap("invalid_options", "live_precondition", errors.New("Live requires MaxForks >= 2; capture with an explicit limit of at least 2")), false)
 	}
 	factory := endpoint.Factory{
+		Prewarm: s.prewarm == nil && s.MaxForks() >= 3,
 		Check: func() error {
 			s.mu.RLock()
 			defer s.mu.RUnlock()
@@ -101,6 +103,28 @@ func (s *Snapshot) Live(ctx context.Context) (*Live, error) {
 		Reserve: func(ctx context.Context, recover bool) (*endpoint.Reservation, error) {
 			if err := ctx.Err(); err != nil {
 				return nil, err
+			}
+			if db := s.prewarm.take(); db != nil {
+				var claimed atomic.Bool
+				return &endpoint.Reservation{
+					Cancel: func() {
+						if claimed.CompareAndSwap(false, true) {
+							s.prewarm.putBack(db)
+						}
+					},
+					Start: func(ctx context.Context) (endpoint.Child, error) {
+						claimed.Store(true)
+						if err := ctx.Err(); err != nil {
+							s.prewarm.putBack(db)
+							return nil, err
+						}
+						if err := db.Err(); err != nil {
+							_ = db.Close()
+							return nil, err
+						}
+						return liveChild{db}, nil
+					},
+				}, nil
 			}
 			lease, err := s.forkLimit().TryAcquire(recover)
 			if err != nil {

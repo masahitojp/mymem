@@ -75,6 +75,7 @@ func (m *manager) createLive(ctx context.Context, r Request) (map[string]any, er
 		return invalid("live_precondition", errors.New("Live requires max_forks >= 2"))
 	}
 	factory := endpoint.Factory{
+		Prewarm: base.forkLimit().MaxForks() >= 3,
 		Check: func() error {
 			base.mu.RLock()
 			defer base.mu.RUnlock()

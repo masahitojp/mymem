@@ -28,6 +28,9 @@ type Factory struct {
 	// Reserve is nonblocking. Healthy Reset reserves before draining; failed
 	// Reset retries owned cleanup before requesting explicit parent recovery.
 	Reserve func(context.Context, bool) (*Reservation, error)
+	// Prewarm optionally keeps one standby replacement child warm in the
+	// background so healthy Reset swaps in-place without waiting for startup.
+	Prewarm bool
 }
 
 type Reservation struct {
@@ -67,6 +70,12 @@ type Endpoint struct {
 	status   Status
 	shutdown time.Duration
 	closeErr error
+	warmMu   sync.Mutex
+	warmCxl  context.CancelFunc
+	warmDone chan struct{}
+	warming  bool
+	warmWG   sync.WaitGroup
+	standby  Child
 	// Commit barriers are private deterministic test seams; nil in production.
 	beforeCommit, afterCommit func()
 }
@@ -107,7 +116,144 @@ func New(ctx context.Context, factory Factory, shutdown time.Duration) (*Endpoin
 	}
 	e := &Endpoint{gate: make(chan struct{}, 1), factory: factory, listener: listener, accepted: make(chan struct{}), changed: make(chan struct{}), clients: map[*connection]struct{}{}, child: child, status: Status{State: "ready"}, shutdown: shutdown}
 	go e.accept()
+	e.startPrewarm()
 	return e, nil
+}
+
+func (e *Endpoint) startPrewarm() {
+	if !e.factory.Prewarm {
+		return
+	}
+	e.warmMu.Lock()
+	if e.standby != nil || e.warming {
+		e.warmMu.Unlock()
+		return
+	}
+	e.mu.Lock()
+	ready := e.status.State == "ready"
+	e.mu.Unlock()
+	if !ready {
+		e.warmMu.Unlock()
+		return
+	}
+	warmCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	e.warmCxl = cancel
+	e.warmDone = done
+	e.warming = true
+	e.warmWG.Add(1)
+	e.warmMu.Unlock()
+
+	go func() {
+		defer func() {
+			e.warmMu.Lock()
+			e.warming = false
+			e.warmCxl = nil
+			if e.warmDone == done {
+				e.warmDone = nil
+			}
+			e.warmMu.Unlock()
+			close(done)
+			cancel()
+			e.warmWG.Done()
+		}()
+		if err := e.factory.Check(); err != nil {
+			return
+		}
+		res, err := e.factory.reserve(warmCtx, false)
+		if err != nil {
+			return
+		}
+		defer res.Cancel()
+		child, err := res.Start(warmCtx)
+		if err != nil || child == nil || child.Capacity() <= 0 || warmCtx.Err() != nil {
+			if child != nil {
+				_ = child.Close()
+			}
+			return
+		}
+		e.warmMu.Lock()
+		e.mu.Lock()
+		keep := e.status.State == "ready" && warmCtx.Err() == nil && e.standby == nil && child.Failure() == nil
+		e.mu.Unlock()
+		if keep {
+			e.standby = child
+			e.warmMu.Unlock()
+			return
+		}
+		e.warmMu.Unlock()
+		_ = child.Close()
+	}()
+}
+
+func (e *Endpoint) takeStandby() Child {
+	e.warmMu.Lock()
+	s := e.standby
+	e.standby = nil
+	e.warmMu.Unlock()
+	if s != nil && s.Failure() != nil {
+		_ = s.Close()
+		return nil
+	}
+	return s
+}
+
+func (e *Endpoint) waitInFlightStandby(ctx context.Context) Child {
+	if s := e.takeStandby(); s != nil {
+		return s
+	}
+	e.warmMu.Lock()
+	done := e.warmDone
+	e.warmMu.Unlock()
+	if done == nil {
+		return nil
+	}
+	select {
+	case <-done:
+		return e.takeStandby()
+	case <-ctx.Done():
+		return nil
+	}
+}
+
+func (e *Endpoint) returnStandby(c Child) {
+	if c == nil {
+		return
+	}
+	e.warmMu.Lock()
+	e.mu.Lock()
+	keep := e.status.State == "ready" && e.standby == nil && c.Failure() == nil
+	e.mu.Unlock()
+	if keep {
+		e.standby = c
+		e.warmMu.Unlock()
+		return
+	}
+	e.warmMu.Unlock()
+	_ = c.Close()
+}
+
+func (e *Endpoint) stopPrewarm() Child {
+	e.warmMu.Lock()
+	cancel := e.warmCxl
+	s := e.standby
+	e.standby = nil
+	e.warmMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	e.warmWG.Wait()
+	e.warmMu.Lock()
+	s2 := e.standby
+	e.standby = nil
+	e.warmMu.Unlock()
+	if s == nil {
+		return s2
+	}
+	if s2 != nil {
+		_ = s2.Close()
+	}
+	return s
 }
 
 // aborted returns a cleanup-only closed handle when child cleanup fails.
@@ -266,11 +412,22 @@ func (e *Endpoint) Reset(ctx context.Context, drain time.Duration) error {
 	}
 	// Reset is an explicit recovery request, including when another owner has
 	// since confirmed its cleanup. The parent still rejects all unresolved debt.
-	reservation, err := e.factory.reserve(ctx, true)
-	if err != nil {
-		return err
+	var standby Child
+	if previous == "ready" {
+		standby = e.waitInFlightStandby(ctx)
+		if standby == nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
 	}
-	defer reservation.Cancel()
+	var reservation *Reservation
+	if standby == nil {
+		var err error
+		reservation, err = e.factory.reserve(ctx, true)
+		if err != nil {
+			return err
+		}
+		defer reservation.Cancel()
+	}
 	e.mu.Lock()
 	e.status.State = "draining"
 	e.signal()
@@ -292,12 +449,14 @@ func (e *Endpoint) Reset(ctx context.Context, drain time.Duration) error {
 			e.status.State = previous
 			e.signal()
 			e.mu.Unlock()
+			e.returnStandby(standby)
 			return err
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		e.status.State = previous
 		e.mu.Unlock()
+		e.returnStandby(standby)
 		return err
 	}
 	e.status.State = "switching"
@@ -305,18 +464,24 @@ func (e *Endpoint) Reset(ctx context.Context, drain time.Duration) error {
 	pending := e.pending
 	e.pending = nil
 	if err := e.cleanup(pending); err != nil {
-		return e.failed(err, nil)
+		return e.failed(err, standby)
 	}
-	candidate, err := reservation.Start(ctx)
-	if err != nil {
-		return e.failed(err, candidate)
+	var candidate Child
+	if standby != nil {
+		candidate = standby
+	} else {
+		var err error
+		candidate, err = reservation.Start(ctx)
+		if err != nil {
+			return e.failed(err, candidate)
+		}
 	}
 	if candidate.Capacity() <= 0 {
 		return e.failed(errors.New("invalid child capacity"), candidate)
 	}
 	// Drivers may have closed the relay while the backend still acknowledges
 	// session cleanup. This wait is bounded even without a caller deadline.
-	err = e.retire()
+	err := e.retire()
 	if err != nil {
 		return e.failed(err, candidate)
 	}
@@ -340,6 +505,7 @@ func (e *Endpoint) Reset(ctx context.Context, drain time.Duration) error {
 	if e.afterCommit != nil {
 		e.afterCommit()
 	}
+	e.startPrewarm()
 	return nil
 }
 
@@ -388,6 +554,7 @@ func (e *Endpoint) Close() error {
 		}
 	}
 	e.mu.Unlock()
+	standby := e.stopPrewarm()
 	<-e.accepted
 	done := make(chan struct{})
 	go func() { e.workers.Wait(); close(done) }()
@@ -398,7 +565,7 @@ func (e *Endpoint) Close() error {
 	}
 	pending := e.pending
 	e.pending = nil
-	e.closeErr = errors.Join(e.closeErr, e.cleanup(append(pending, e.child)))
+	e.closeErr = errors.Join(e.closeErr, e.cleanup(append(pending, e.child, standby)))
 	return e.closeErr
 }
 
