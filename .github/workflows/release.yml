@@ -1,0 +1,350 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: "verify (qualification only, no publication) or release (qualify, tag, publish, public smoke)"
+        type: choice
+        required: true
+        default: verify
+        options: [verify, release]
+      candidate_ref:
+        description: "Exact Git source commit SHA (SHA-1 or SHA-256)"
+        type: string
+        required: true
+      version:
+        description: "Exact release tag, e.g. v0.1.0-alpha.1 or v0.1.0"
+        type: string
+        required: true
+      publish_pypi:
+        description: "Also upload wheels to PyPI via Trusted Publishing (only applies when operation=release)"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mymem-release-${{ inputs.operation }}-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  validate-candidate:
+    name: Validate candidate & version alignment
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.candidate_ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify exact commit identity and release metadata
+        shell: bash
+        env:
+          CANDIDATE_REF: ${{ inputs.candidate_ref }}
+          VERSION: ${{ inputs.version }}
+          OPERATION: ${{ inputs.operation }}
+        run: |
+          [[ "$CANDIDATE_REF" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_REF"
+          test "$(git cat-file -t "$CANDIDATE_REF")" = commit
+          python3 scripts/git_identity.py inspect "$CANDIDATE_REF"
+          python3 scripts/check_version.py --release-tag "$VERSION"
+          if [[ "$OPERATION" == "release" ]]; then
+            for tag in "$VERSION" "internal/$VERSION" "internal/generatedgo/$VERSION" "internal/control/$VERSION"; do
+              if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+                echo "ERROR: tag $tag already exists" >&2
+                exit 1
+              fi
+            done
+          fi
+
+  qualify-and-build:
+    name: Qualify & build (${{ matrix.platform }})
+    needs: validate-candidate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            platform: linux-aarch64
+          - runner: macos-15
+            platform: darwin-arm64
+          - runner: windows-2025
+            platform: windows-x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        env:
+          GIT_CONFIG_COUNT: 1
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          ref: ${{ inputs.candidate_ref }}
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.11'
+          cache: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify Go E2E natively
+        shell: bash
+        env:
+          GOWORK: auto
+        run: |
+          go test -v -count=1 -timeout 180s .
+      - name: Build and verify platform wheel
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          python3 scripts/build_wheel.py --platform "$PLATFORM" --out-dir dist
+      - name: Install wheel into clean venv and run Python E2E natively
+        shell: bash
+        run: |
+          python3 -m venv .venv-e2e
+          if [[ -x .venv-e2e/Scripts/python.exe ]]; then
+            VENV_PY=.venv-e2e/Scripts/python.exe
+          else
+            VENV_PY=.venv-e2e/bin/python
+          fi
+          "$VENV_PY" -m pip install --no-deps dist/mymem-*.whl
+          "$VENV_PY" -m unittest discover -s python/tests -v
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.platform }}
+          path: dist/mymem-*.whl
+          if-no-files-found: error
+
+  bundle-and-guard:
+    name: Bundle source, provenance, and READY guard
+    needs: qualify-and-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.candidate_ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+      - name: Verify all 4 wheels and build GPL source + provenance + SHA256SUMS
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          count=0
+          for whl in dist/mymem-*.whl; do
+            python3 scripts/build_wheel.py --verify-wheel "$whl"
+            count=$((count + 1))
+          done
+          test "$count" -eq 4
+          python3 scripts/build_release_bundle.py --version "$VERSION" --dist-dir dist
+          cat dist/SHA256SUMS
+          echo "READY: verified 4 platform wheels, Go modules (<500 MiB), GPL source, provenance, and SHA256SUMS." >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle-${{ inputs.version }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Tag Go modules & publish GitHub Release
+    needs: bundle-and-guard
+    if: inputs.operation == 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.candidate_ref }}
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-bundle-${{ inputs.version }}
+          path: dist
+      - name: Create and push Go submodule & root tags
+        shell: bash
+        env:
+          CANDIDATE_REF: ${{ inputs.candidate_ref }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_REF"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          tags=(
+            "internal/$VERSION"
+            "internal/generatedgo/$VERSION"
+            "internal/control/$VERSION"
+            "$VERSION"
+          )
+          for tag in "${tags[@]}"; do
+            git tag -a "$tag" -m "mymem $tag" "$CANDIDATE_REF"
+          done
+          git push origin "${tags[@]}"
+      - name: Create GitHub Release with wheels, GPL source, provenance, and SHA256SUMS
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          prerelease_flag=""
+          if [[ "$VERSION" == *-* ]]; then
+            prerelease_flag="--prerelease"
+          fi
+          gh release create "$VERSION" \
+            --title "mymem $VERSION" \
+            --notes-file "release/NOTES-$VERSION.md" \
+            $prerelease_flag \
+            dist/*
+
+  publish-pypi:
+    name: Publish wheels to PyPI (OIDC)
+    needs: publish
+    if: inputs.operation == 'release' && inputs.publish_pypi == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: pypi
+      url: https://pypi.org/p/mymem
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-bundle-${{ inputs.version }}
+          path: dist
+      - name: Keep only wheel files for PyPI upload
+        run: |
+          mkdir -p pypi-dist
+          cp dist/mymem-*.whl pypi-dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: pypi-dist/
+
+  public-smoke:
+    name: Public smoke (${{ matrix.platform }})
+    needs: publish
+    if: inputs.operation == 'release'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux-x86_64
+            wheel_glob: "*manylinux_2_28_x86_64*.whl"
+          - runner: ubuntu-24.04-arm
+            platform: linux-aarch64
+            wheel_glob: "*manylinux_2_28_aarch64*.whl"
+          - runner: macos-15
+            platform: darwin-arm64
+            wheel_glob: "*macosx_15_0_arm64.whl"
+          - runner: windows-2025
+            platform: windows-x86_64
+            wheel_glob: "*win_amd64.whl"
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.11'
+          cache: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Smoke test published Go module via proxy.golang.org
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+          GOPROXY: https://proxy.golang.org
+          GOWORK: off
+        run: |
+          mkdir -p smoke-go
+          cd smoke-go
+          go mod init example.com/mymem-smoke
+          for attempt in 1 2 3 4 5; do
+            if go get "github.com/masahitojp/mymem@$VERSION"; then
+              break
+            fi
+            test "$attempt" -lt 5
+            sleep 10
+          done
+          cat > main.go <<'EOF'
+          package main
+
+          import (
+          	"context"
+          	"database/sql"
+          	"fmt"
+          	"time"
+
+          	_ "github.com/go-sql-driver/mysql"
+          	"github.com/masahitojp/mymem"
+          )
+
+          func main() {
+          	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+          	defer cancel()
+          	db, err := mymem.Start(ctx, mymem.Options{})
+          	if err != nil {
+          		panic(err)
+          	}
+          	defer db.Close()
+          	conn, err := sql.Open("mysql", db.DSN())
+          	if err != nil {
+          		panic(err)
+          	}
+          	defer conn.Close()
+          	var ver string
+          	if err := conn.QueryRowContext(ctx, "SELECT VERSION()").Scan(&ver); err != nil {
+          		panic(err)
+          	}
+          	fmt.Println("Go public smoke OK:", ver)
+          }
+          EOF
+          go mod tidy
+          go run .
+      - name: Smoke test published Python wheel from GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
+          WHEEL_GLOB: ${{ matrix.wheel_glob }}
+          REPO: ${{ github.repository }}
+        run: |
+          mkdir -p smoke-py
+          gh release download "$VERSION" -R "$REPO" -p "$WHEEL_GLOB" -D smoke-py
+          python3 -m venv smoke-py/.venv
+          if [[ -x smoke-py/.venv/Scripts/python.exe ]]; then
+            VENV_PY=smoke-py/.venv/Scripts/python.exe
+          else
+            VENV_PY=smoke-py/.venv/bin/python
+          fi
+          "$VENV_PY" -m pip install --no-deps smoke-py/mymem-*.whl
+          "$VENV_PY" - <<'EOF'
+          import mymem
+          with mymem.start() as db:
+              info = db.connection_info()
+              assert info["port"] > 0 and info["database"] == "test", info
+              print("Python public smoke OK:", info["host"], info["port"])
+          EOF

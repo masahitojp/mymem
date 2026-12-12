@@ -1,10 +1,10 @@
 # Building and Testing
 
-## 1. Run core unit tests (no guest build required)
+## 1. Run core unit tests
 
 ```bash
-GOTOOLCHAIN=go1.26.11 go test -race . ./internal/... ./internal/control/... ./internal/generatedgo ./internal/generatedgo/binding ./cmd/...
-PYTHONPATH=python python3 -m unittest discover -s python/tests -v
+GOTOOLCHAIN=go1.26.11 go test -race ./internal/... ./internal/generatedgo/code/base
+PYTHONPATH=python python3 -m unittest discover -s python/tests -p 'test_*_unit.py' -v
 ```
 
 ## 2. Build MySQL 8.4.13 WASIX32 guest and patched `wasm2go`
@@ -48,7 +48,7 @@ writes `guest_identity_generated.go`.
 ## 4. Test Go and Python with the generated MySQL 8.4 guest
 
 ```bash
-GOTOOLCHAIN=go1.26.11 go test -tags mymem_generated_guest -v -count=1 .
-GOTOOLCHAIN=go1.26.11 go build -tags mymem_generated_guest -o build/mymem-host ./cmd/mymem-host
+GOTOOLCHAIN=go1.26.11 go test -v -count=1 .
+GOTOOLCHAIN=go1.26.11 go build -o build/mymem-host ./cmd/mymem-host
 PYTHONPATH=python MYMEM_HOST_BINARY="$PWD/build/mymem-host" python3 -m unittest discover -s python/tests -v
 ```

@@ -153,9 +153,10 @@ def _connect(info: dict) -> _TinyMySQLClient:
 
 class TestMyMemPythonE2E(unittest.TestCase):
     def test_start_snapshot_fork_live_reset(self) -> None:
-        host_binary = os.environ.get("MYMEM_HOST_BINARY")
-        if not host_binary:
-            self.skipTest("MYMEM_HOST_BINARY is not set")
+        host_binary = os.environ.get("MYMEM_HOST_BINARY") or None
+        bundled_manifest = mymem._artifacts.NATIVE_ROOT / "manifest.json"
+        if not host_binary and not bundled_manifest.is_file():
+            self.skipTest("MYMEM_HOST_BINARY is not set and no bundled wheel is installed")
 
         t0 = time.monotonic()
         with mymem.start(host_binary=host_binary) as db:

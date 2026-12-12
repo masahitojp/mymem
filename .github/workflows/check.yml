@@ -1,0 +1,75 @@
+name: Check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core-checks:
+    name: Go core (-race) & Python unit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.11'
+          cache: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Script & version sanity checks
+        run: |
+          bash -n scripts/build_guest.sh scripts/translate_guest.sh
+          python3 -m py_compile scripts/*.py guest/patches/mysql84/*.py
+          python3 scripts/check_version.py
+      - name: Go core unit tests (-race)
+        env:
+          GOWORK: auto
+        run: |
+          go test -race -count=1 ./internal/... ./internal/generatedgo/code/base
+      - name: Python unit & packaging tests
+        env:
+          PYTHONPATH: python
+        run: |
+          python3 -m unittest discover -s python/tests -p 'test_*_unit.py' -v
+
+  e2e-linux:
+    name: Go & Python wheel E2E (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.11'
+          cache: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Go MySQL 8.4 E2E
+        env:
+          GOWORK: auto
+        run: |
+          go test -v -count=1 -timeout 120s . ./internal/control/... ./internal/generatedgo ./internal/generatedgo/binding ./cmd/...
+      - name: Build and verify linux-x86_64 wheel
+        run: |
+          python3 scripts/build_wheel.py --platform linux-x86_64 --out-dir dist
+      - name: Install wheel in isolated venv and run Python E2E
+        run: |
+          python3 -m venv .venv-e2e
+          .venv-e2e/bin/pip install --no-deps dist/mymem-*.whl
+          .venv-e2e/bin/python -m unittest discover -s python/tests -v
