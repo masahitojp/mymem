@@ -59,6 +59,7 @@ class ResumeAfterCI(unittest.TestCase):
             self.assertEqual(w.wait(self.target), self.row())
             self.assertEqual(api.call_count, 3)
 
+    @unittest.skipIf(os.name == 'nt', 'uses POSIX executable shebang fake gh')
     def test_missing_event_reconciles_and_renews_without_restarting_watcher(self):
         with TemporaryDirectory() as d, patch.dict(os.environ, PATH=d):
             gh = Path(d) / 'gh'
@@ -74,6 +75,7 @@ class ResumeAfterCI(unittest.TestCase):
                     self.assertEqual([c.args for c in api.call_args_list], [('actions/runs/99',)] * 5)
                     self.assertIn('Completed via timeout reconciliation', log.getvalue())
 
+    @unittest.skipIf(os.name == 'nt', 'uses POSIX executable shebang fake gh')
     def test_listener_error_is_not_a_timeout(self):
         with TemporaryDirectory() as d, patch.dict(os.environ, PATH=d), \
                 patch.object(w, 'api', return_value=self.row(status='queued')) as api:
