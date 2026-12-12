@@ -179,6 +179,14 @@ func loopbackResolveAllowed(hostName string) bool {
 	return hostName == "localhost" || hostName == "127.0.0.1" || hostName == "::1"
 }
 
+const linearMemoryCeiling = 512 * 1024 * 1024
+
+func sharedLinearImage() *base.SharedImage {
+	return base.NewSharedImage(func() (*base.Module, error) {
+		return code.NewWithWASI(base.NewWASI(base.WASIConfig{}), nil, nil), nil
+	})
+}
+
 func runGuestSync(
 	fsys *base.BlockMemFS,
 	args []string,
@@ -212,7 +220,17 @@ func runGuestSync(
 		cwd:       "/",
 		fdFlags:   map[int32]uint16{0: 0, 1: 0, 2: 0, 3: 0},
 	}
-	module := code.NewWithWASI(wasi, nil, adapter)
+	var module *base.Module
+	var unmapMem []byte
+	if img := sharedLinearImage(); img.Err() == nil {
+		if mem, mapErr := img.Memory(linearMemoryCeiling); mapErr == nil {
+			unmapMem = mem
+			module = code.NewWithMemory(wasi, nil, adapter, mem, img.Size())
+		}
+	}
+	if module == nil {
+		module = code.NewWithWASI(wasi, nil, adapter)
+	}
 	if onReady != nil {
 		onReady(func() { wasi.Terminate(module) })
 	}
@@ -232,6 +250,9 @@ func runGuestSync(
 			if worker := module.Threads.WaitThreads(); worker != nil {
 				err = errors.Join(err, fmt.Errorf("mysqld worker trapped (%T): %v", worker, worker))
 			}
+		}
+		if unmapMem != nil {
+			_ = base.UnmapMemory(unmapMem)
 		}
 	}()
 	code.Start(module)
@@ -253,10 +274,15 @@ func baseMysqldOptions() []string {
 		"--performance-schema=OFF",
 		"--event-scheduler=OFF",
 		"--tls-version=",
-		"--innodb-buffer-pool-size=32M",
+		"--innodb-buffer-pool-size=12M",
+		"--innodb-log-buffer-size=1M",
 		"--innodb-buffer-pool-dump-at-shutdown=OFF",
 		"--innodb-buffer-pool-load-at-startup=OFF",
 		"--innodb-doublewrite=OFF",
+		"--innodb-checksum-algorithm=none",
+		"--innodb-adaptive-hash-index=OFF",
+		"--innodb-change-buffering=none",
+		"--innodb-stats-persistent=OFF",
 		"--innodb-redo-log-capacity=16777216",
 		"--innodb-flush-method=fsync",
 		"--innodb-fast-shutdown=2",
@@ -674,7 +700,7 @@ func (s *mysql84Service) sendSQLShutdown(ctx context.Context, cleanForSnapshot b
 	}
 	defer db.Close()
 	if cleanForSnapshot {
-		if _, err := db.ExecContext(ctx, "SET GLOBAL innodb_fast_shutdown = 0"); err != nil {
+		if _, err := db.ExecContext(ctx, "SET GLOBAL innodb_fast_shutdown = 1"); err != nil {
 			return err
 		}
 	}

@@ -59,6 +59,7 @@ def main() -> None:
     run("init-signal.py")
     run("wasix-shutdown.py")
     run("wasix-sql-gis-oz.py")
+    run("wasix-fast-timer-init.py")
 
 
 if __name__ == "__main__":
