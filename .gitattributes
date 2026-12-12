@@ -1,0 +1,4 @@
+internal/generatedgo/code/** linguist-generated=true -diff
+internal/generatedgo/guest_identity_generated.go linguist-generated=true
+internal/generatedgo/cold_baseline.tar.gz binary
+internal/generatedgo/errmsg.sys binary

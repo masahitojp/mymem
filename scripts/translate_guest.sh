@@ -30,8 +30,6 @@ cp "$errmsg" "$repo/internal/generatedgo/errmsg.sys"
 : > "$repo/internal/generatedgo/cold_baseline.tar.gz"
 guest_sha="$(sha256sum "$guest" | awk '{print $1}')"
 cat > "$repo/internal/generatedgo/guest_identity_generated.go" <<EOF
-//go:build mymem_generated_guest
-
 package generatedgo
 
 import _ "embed"
@@ -47,7 +45,7 @@ var embeddedColdBaseline []byte
 EOF
 
 echo "[4/4] Generating embedded cold MySQL 8.4.13 baseline (cold_baseline.tar.gz)"
-(cd "$repo" && GOWORK=auto go run -tags mymem_generated_guest ./cmd/mymem-gen-baseline -out "$repo/internal/generatedgo/cold_baseline.tar.gz")
+(cd "$repo" && GOWORK=auto go run ./cmd/mymem-gen-baseline -out "$repo/internal/generatedgo/cold_baseline.tar.gz")
 
 echo "[done] Translated MySQL 8.4.13 ($guest_sha) into $out"
-echo "Run tests with: go test -tags mymem_generated_guest ./..."
+echo "Run tests with: go test ."

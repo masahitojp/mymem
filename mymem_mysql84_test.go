@@ -1,5 +1,3 @@
-//go:build mymem_generated_guest
-
 package mymem_test
 
 import (
@@ -17,6 +15,9 @@ import (
 )
 
 func TestMySQL84EndToEndSnapshotForkLive(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping MySQL 8.4 E2E in -short mode")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
@@ -106,6 +107,9 @@ func TestMySQL84EndToEndSnapshotForkLive(t *testing.T) {
 }
 
 func TestMySQL84NativeWireTrackingAndInMemDial(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping MySQL 8.4 E2E in -short mode")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 

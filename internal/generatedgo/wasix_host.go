@@ -1,5 +1,3 @@
-//go:build mymem_generated_guest
-
 package generatedgo
 
 import (

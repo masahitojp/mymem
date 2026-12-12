@@ -1,10 +1,10 @@
 build/
-internal/generatedgo/code/
-internal/generatedgo/errmsg.sys
-internal/generatedgo/guest_identity_generated.go
+dist/
 *.wasm
 *.tar.gz
+!internal/generatedgo/cold_baseline.tar.gz
 *.log
 __pycache__/
 *.pyc
+.venv/
 .DS_Store
