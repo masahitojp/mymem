@@ -15,6 +15,7 @@ import check_version  # noqa: E402
 ALLOWED_PREP_FILES = {
     "python/mymem/_version.py",
     "go.mod",
+    "go.work",
     "internal/control/go.mod",
     "internal/generatedgo/go.mod",
     "README.md",
@@ -84,7 +85,13 @@ def bump(repo: Path, version: str) -> None:
             g = re.sub(rf"(?m)^(\s*{re.escape(mod)}\s+)\S+(\s*)$", rf"\g<1>{version}\g<2>", g)
         p.write_text(g, encoding="utf-8")
 
-    print(f"Updated _version.py and go.mod submodule versions to {version}")
+    work_path = repo / "go.work"
+    w = work_path.read_text(encoding="utf-8")
+    for mod in check_version.MODULE_PATHS:
+        w = re.sub(rf"(?m)^(replace\s+{re.escape(mod)}\s+)\S+(\s+=>\s+.*)$", rf"\g<1>{version}\g<2>", w)
+    work_path.write_text(w, encoding="utf-8")
+
+    print(f"Updated _version.py, go.work, and go.mod submodule versions to {version}")
 
 
 def submit(repo: Path, version: str, operation: str, publish_pypi: bool) -> None:
@@ -100,7 +107,10 @@ def submit(repo: Path, version: str, operation: str, publish_pypi: bool) -> None
 
     notes_rel = f"release/NOTES-{version}.md"
     allowed = set(ALLOWED_PREP_FILES) | {notes_rel}
-    dirty_lines = [l for l in run_git(repo, "status", "--porcelain").splitlines() if l.strip()]
+    porcelain = subprocess.check_output(
+        ["git", "-C", str(repo), "status", "--porcelain", "-uall"], text=True
+    )
+    dirty_lines = [l for l in porcelain.splitlines() if l.strip()]
     changed = [line[3:].strip() for line in dirty_lines]
     unexpected = [f for f in changed if f not in allowed]
     if unexpected:

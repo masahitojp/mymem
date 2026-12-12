@@ -85,6 +85,16 @@ def check_go_mod_requires(repo: Path, expected_version: str | None) -> None:
                     )
 
 
+    work_text = (repo / "go.work").read_text()
+    for mod in MODULE_PATHS:
+        m = re.search(rf"^replace\s+{re.escape(mod)}\s+(\S+)\s+=>\s+", work_text, re.M)
+        if not m:
+            raise SystemExit(f"go.work missing replace directive for {mod}")
+        ver = m.group(1)
+        if expected_version is not None and ver != expected_version:
+            raise SystemExit(f"go.work replaces {mod} at {ver}, expected {expected_version}")
+
+
 def check_release_notes(repo: Path, tag: str) -> Path:
     notes = repo / "release" / f"NOTES-{tag}.md"
     if not notes.is_file():
