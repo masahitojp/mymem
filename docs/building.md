@@ -21,6 +21,16 @@ Outputs:
 - `build/guest-work/mysql-wasix32/share/english/errmsg.sys`
 - `build/guest-work/wasm2go-fixed`
 
+The WASIX32 build compiles MySQL 8.4.13 with `MinSizeRel` (`-Os`) + ThinLTO
+(`-flto=thin`), `-ffunction-sections -fdata-sections -Wl,--gc-sections,--strip-debug`,
+`-Oz` specifically on `sql_gis` (Boost.Geometry, via `guest/patches/mysql84/wasix-sql-gis-oz.py`),
+unused storage engines (`ARCHIVE`, `BLACKHOLE`, `FEDERATED`) / profiling / client
+protocol tracing disabled, and 21 `DISABLE_PSI_*=ON` flags (`DISABLE_PSI_THREAD=OFF`
+is retained for `service_pfs_resource_group.cc`). This keeps full MySQL 8.4 feature
+compatibility (InnoDB, MyISAM, MEMORY, TempTable, CSV, JSON, CTE/Window, GIS, ngram)
+while shrinking the full Go module to ~405 MiB uncompressed (~58 MiB ZIP, well under
+Go's 500 MiB `MaxZipFile` ceiling) and stripped `mymem-host` wheels to ~49 MiB ZIP.
+
 ## 3. Translate into `internal/generatedgo/code`
 
 ```bash

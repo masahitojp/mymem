@@ -161,6 +161,8 @@ set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
 set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+set(CMAKE_C_COMPILE_OPTIONS_IPO "-flto=thin")
+set(CMAKE_CXX_COMPILE_OPTIONS_IPO "-flto=thin")
 CMAKE
 
 export PATH="$work/mysql-host/runtime_output_directory:$work/host-tools/usr/bin:$work/llvm/bin:$PATH"
@@ -171,14 +173,24 @@ libdir="$sysroot/lib/wasm32-wasi"
 export PKG_CONFIG_LIBDIR="$libdir/pkgconfig"
 export PKG_CONFIG_SYSROOT_DIR= PKG_CONFIG_PATH=
 
+build_jobs="${MYMEM_BUILD_JOBS:-12}"
+
+# Note: DISABLE_PSI_THREAD must stay OFF because MySQL 8.4.13
+# storage/perfschema/service_pfs_resource_group.cc references
+# pfs_set_thread_resource_group_vc unconditionally.
 cmake -G Ninja -S mysql -B mysql-wasix32 \
+  -DCMAKE_POLICY_DEFAULT_CMP0069=NEW \
+  -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON \
+  -DCMAKE_BUILD_TYPE=MinSizeRel \
+  -DCMAKE_C_FLAGS_MINSIZEREL="-Os -DNDEBUG" \
+  -DCMAKE_CXX_FLAGS_MINSIZEREL="-Os -DNDEBUG" \
   -DCMAKE_TOOLCHAIN_FILE="$work/toolchain.cmake" \
   -DCMAKE_CXX_STANDARD=20 -DCMAKE_CXX_STANDARD_REQUIRED=ON \
   -UHAVE_SYS_MMAN_H -DTMPDIR=/tmp \
   -DMYSQL_EXPERIMENT_WASIX32=ON \
-  -DCMAKE_EXE_LINKER_FLAGS="-Wl,--import-memory,--max-memory=536870912" \
-  -DCMAKE_C_FLAGS="-pthread -D_WASI_EMULATED_MMAN -idirafter$mysql_patches/static-loader" \
-  -DCMAKE_CXX_FLAGS="-pthread -D_WASI_EMULATED_MMAN -fwasm-exceptions -idirafter$mysql_patches/static-loader" \
+  -DCMAKE_EXE_LINKER_FLAGS="-flto=thin -Xlinker --mllvm=-mattr=+atomics,+bulk-memory,+mutable-globals,+exception-handling -Wl,--import-memory,--max-memory=536870912,--gc-sections,--strip-debug,--thinlto-jobs=$build_jobs" \
+  -DCMAKE_C_FLAGS="-pthread -ffunction-sections -fdata-sections -D_WASI_EMULATED_MMAN -idirafter$mysql_patches/static-loader" \
+  -DCMAKE_CXX_FLAGS="-pthread -ffunction-sections -fdata-sections -D_WASI_EMULATED_MMAN -fwasm-exceptions -idirafter$mysql_patches/static-loader" \
   -DCMAKE_C_STANDARD_LIBRARIES="-lwasi-emulated-mman" \
   -DCMAKE_CXX_STANDARD_LIBRARIES="-lwasi-emulated-mman -lunwind" \
   -DWITH_WASIX_TIMERS=ON -DWITHOUT_WASIX_DNS_SRV=ON \
@@ -193,10 +205,23 @@ cmake -G Ninja -S mysql -B mysql-wasix32 \
   -DMYSQL_WASIX_HOST_PROTOC="$work/mysql-host/runtime_output_directory/protoc" \
   -DWITH_MYSQLX=OFF -DWITHOUT_GROUP_REPLICATION=ON -DWITH_UNIT_TESTS=OFF -DWITH_ROUTER=OFF \
   -DWITH_NDB=OFF -DWITH_NDBCLUSTER_STORAGE_ENGINE=OFF -DWITHOUT_SERVER=OFF \
+  -DWITH_ARCHIVE_STORAGE_ENGINE=OFF \
+  -DWITH_BLACKHOLE_STORAGE_ENGINE=OFF \
+  -DWITH_FEDERATED_STORAGE_ENGINE=OFF \
+  -DENABLED_PROFILING=OFF \
+  -DWITH_CLIENT_PROTOCOL_TRACING=OFF \
+  -DDISABLE_PSI_COND=ON -DDISABLE_PSI_DATA_LOCK=ON -DDISABLE_PSI_ERROR=ON \
+  -DDISABLE_PSI_FILE=ON -DDISABLE_PSI_IDLE=ON -DDISABLE_PSI_MEMORY=ON \
+  -DDISABLE_PSI_METADATA=ON -DDISABLE_PSI_METRICS=ON -DDISABLE_PSI_MUTEX=ON \
+  -DDISABLE_PSI_RWLOCK=ON -DDISABLE_PSI_SOCKET=ON -DDISABLE_PSI_SP=ON \
+  -DDISABLE_PSI_STAGE=ON -DDISABLE_PSI_STATEMENT=ON -DDISABLE_PSI_STATEMENT_DIGEST=ON \
+  -DDISABLE_PSI_TABLE=ON -DDISABLE_PSI_THREAD=OFF -DDISABLE_PSI_TLS_CHANNEL=ON \
+  -DDISABLE_PSI_TRANSACTION=ON -DDISABLE_PSI_SERVER_TELEMETRY_TRACES=ON \
+  -DDISABLE_PSI_SERVER_TELEMETRY_LOGS=ON -DDISABLE_PSI_PS=ON \
   >logs/configure.log 2>&1
 
 echo "[4/4] Building mysqld WASIX32"
-cmake --build mysql-wasix32 --parallel "${MYMEM_BUILD_JOBS:-12}" --target mysqld -- -k 12 >logs/build.log 2>&1
+cmake --build mysql-wasix32 --parallel "$build_jobs" --target mysqld -- -k 12 >logs/build.log 2>&1
 wait "$converter_pid"
 
 guest="$work/mysql-wasix32/runtime_output_directory/mysqld"

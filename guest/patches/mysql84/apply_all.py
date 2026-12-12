@@ -58,6 +58,7 @@ def main() -> None:
     run("record-lock.py", "mysql")
     run("init-signal.py")
     run("wasix-shutdown.py")
+    run("wasix-sql-gis-oz.py")
 
 
 if __name__ == "__main__":
