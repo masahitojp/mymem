@@ -36,11 +36,20 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.candidate_ref }}
-          fetch-depth: 0
-          persist-credentials: false
+      - name: Checkout SHA-256 repository (full history & tags)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CANDIDATE_REF: ${{ inputs.candidate_ref }}
+        run: |
+          set -euo pipefail
+          git init --object-format=sha256 -q
+          git config --local core.autocrlf false
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
+            -c protocol.version=2 fetch --tags origin "$CANDIDATE_REF"
+          git checkout --detach FETCH_HEAD
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -83,14 +92,20 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout SHA-256 repository
+        shell: bash
         env:
-          GIT_CONFIG_COUNT: 1
-          GIT_CONFIG_KEY_0: core.autocrlf
-          GIT_CONFIG_VALUE_0: 'false'
-        with:
-          ref: ${{ inputs.candidate_ref }}
-          persist-credentials: false
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CANDIDATE_REF: ${{ inputs.candidate_ref }}
+        run: |
+          set -euo pipefail
+          git init --object-format=sha256 -q
+          git config --local core.autocrlf false
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
+            -c protocol.version=2 fetch --no-tags --depth=1 origin "$CANDIDATE_REF"
+          git checkout --detach FETCH_HEAD
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26.11'
@@ -120,7 +135,7 @@ jobs:
             VENV_PY=.venv-e2e/bin/python
           fi
           "$VENV_PY" -m pip install --no-deps dist/mymem-*.whl
-          "$VENV_PY" -m unittest discover -s python/tests -v
+          env -u MYMEM_HOST_BINARY "$VENV_PY" -m unittest discover -s python/tests -v
       - uses: actions/upload-artifact@v4
         with:
           name: wheel-${{ matrix.platform }}
@@ -133,11 +148,20 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.candidate_ref }}
-          fetch-depth: 0
-          persist-credentials: false
+      - name: Checkout SHA-256 repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CANDIDATE_REF: ${{ inputs.candidate_ref }}
+        run: |
+          set -euo pipefail
+          git init --object-format=sha256 -q
+          git config --local core.autocrlf false
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
+            -c protocol.version=2 fetch --no-tags --depth=1 origin "$CANDIDATE_REF"
+          git checkout --detach FETCH_HEAD
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -175,10 +199,20 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.candidate_ref }}
-          fetch-depth: 0
+      - name: Checkout SHA-256 repository (full history & tags)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CANDIDATE_REF: ${{ inputs.candidate_ref }}
+        run: |
+          set -euo pipefail
+          git init --object-format=sha256 -q
+          git config --local core.autocrlf false
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
+            -c protocol.version=2 fetch --tags origin "$CANDIDATE_REF"
+          git checkout --detach FETCH_HEAD
       - uses: actions/download-artifact@v4
         with:
           name: release-bundle-${{ inputs.version }}
@@ -186,9 +220,11 @@ jobs:
       - name: Create and push Go submodule & root tags
         shell: bash
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CANDIDATE_REF: ${{ inputs.candidate_ref }}
           VERSION: ${{ inputs.version }}
         run: |
+          set -euo pipefail
           test "$(git rev-parse HEAD)" = "$CANDIDATE_REF"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -201,7 +237,9 @@ jobs:
           for tag in "${tags[@]}"; do
             git tag -a "$tag" -m "mymem $tag" "$CANDIDATE_REF"
           done
-          git push origin "${tags[@]}"
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
+            push origin "${tags[@]}"
       - name: Create GitHub Release with wheels, GPL source, provenance, and SHA256SUMS
         shell: bash
         env:
