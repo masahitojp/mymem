@@ -4,16 +4,16 @@ import (
 	base "github.com/masahitojp/mymem/internal/generatedgo/code/base"
 	_ "unsafe"
 )
-//go:linkname Fn86 github.com/masahitojp/mymem/internal/generatedgo/code/p17.Fn86
+//go:linkname Fn86 github.com/masahitojp/mymem/internal/generatedgo/code/p16.Fn86
 func Fn86(m *base.Module)
-//go:linkname Fn88 github.com/masahitojp/mymem/internal/generatedgo/code/p18.Fn88
+//go:linkname Fn88 github.com/masahitojp/mymem/internal/generatedgo/code/p17.Fn88
 func Fn88(m *base.Module)
-//go:linkname Fn10783 github.com/masahitojp/mymem/internal/generatedgo/code/p15.Fn10783
-func Fn10783(m *base.Module, l0 int32)
-//go:linkname Fn10791 github.com/masahitojp/mymem/internal/generatedgo/code/p17.Fn10791
-func Fn10791(m *base.Module, l0 int32, l1 int32) int32
-//go:linkname Fn11005 github.com/masahitojp/mymem/internal/generatedgo/code/p18.Fn11005
-func Fn11005(m *base.Module, l0 int32, l1 int32)
+//go:linkname Fn9326 github.com/masahitojp/mymem/internal/generatedgo/code/p15.Fn9326
+func Fn9326(m *base.Module, l0 int32)
+//go:linkname Fn9334 github.com/masahitojp/mymem/internal/generatedgo/code/p16.Fn9334
+func Fn9334(m *base.Module, l0 int32, l1 int32) int32
+//go:linkname Fn9548 github.com/masahitojp/mymem/internal/generatedgo/code/p18.Fn9548
+func Fn9548(m *base.Module, l0 int32, l1 int32)
 //go:linkname InitElemSeg_0_0 github.com/masahitojp/mymem/internal/generatedgo/code/p0.InitElemSeg_0_0
 func InitElemSeg_0_0(m *base.Module)
 //go:linkname InitElemSeg_10_0 github.com/masahitojp/mymem/internal/generatedgo/code/p10.InitElemSeg_10_0
@@ -44,6 +44,8 @@ func InitElemSeg_14_1(m *base.Module)
 func InitElemSeg_14_2(m *base.Module)
 //go:linkname InitElemSeg_14_3 github.com/masahitojp/mymem/internal/generatedgo/code/p14.InitElemSeg_14_3
 func InitElemSeg_14_3(m *base.Module)
+//go:linkname InitElemSeg_14_4 github.com/masahitojp/mymem/internal/generatedgo/code/p14.InitElemSeg_14_4
+func InitElemSeg_14_4(m *base.Module)
 //go:linkname InitElemSeg_15_0 github.com/masahitojp/mymem/internal/generatedgo/code/p15.InitElemSeg_15_0
 func InitElemSeg_15_0(m *base.Module)
 //go:linkname InitElemSeg_15_1 github.com/masahitojp/mymem/internal/generatedgo/code/p15.InitElemSeg_15_1
@@ -70,14 +72,40 @@ func InitElemSeg_16_4(m *base.Module)
 func InitElemSeg_16_5(m *base.Module)
 //go:linkname InitElemSeg_16_6 github.com/masahitojp/mymem/internal/generatedgo/code/p16.InitElemSeg_16_6
 func InitElemSeg_16_6(m *base.Module)
+//go:linkname InitElemSeg_16_7 github.com/masahitojp/mymem/internal/generatedgo/code/p16.InitElemSeg_16_7
+func InitElemSeg_16_7(m *base.Module)
+//go:linkname InitElemSeg_16_8 github.com/masahitojp/mymem/internal/generatedgo/code/p16.InitElemSeg_16_8
+func InitElemSeg_16_8(m *base.Module)
 //go:linkname InitElemSeg_17_0 github.com/masahitojp/mymem/internal/generatedgo/code/p17.InitElemSeg_17_0
 func InitElemSeg_17_0(m *base.Module)
 //go:linkname InitElemSeg_17_1 github.com/masahitojp/mymem/internal/generatedgo/code/p17.InitElemSeg_17_1
 func InitElemSeg_17_1(m *base.Module)
 //go:linkname InitElemSeg_17_10 github.com/masahitojp/mymem/internal/generatedgo/code/p17.InitElemSeg_17_10
 func InitElemSeg_17_10(m *base.Module)
+//go:linkname InitElemSeg_17_11 github.com/masahitojp/mymem/internal/generatedgo/code/p17.InitElemSeg_17_11
+func InitElemSeg_17_11(m *base.Module)
+//go:linkname InitElemSeg_17_12 github.com/masahitojp/mymem/internal/generatedgo/code/p17.InitElemSeg_17_12
+func InitElemSeg_17_12(m *base.Module)
+//go:linkname InitElemSeg_17_13 github.com/masahitojp/mymem/internal/generatedgo/code/p17.InitElemSeg_17_13
+func InitElemSeg_17_13(m *base.Module)
+//go:linkname InitElemSeg_17_14 github.com/masahitojp/mymem/internal/generatedgo/code/p17.InitElemSeg_17_14
+func InitElemSeg_17_14(m *base.Module)
+//go:linkname InitElemSeg_17_15 github.com/masahitojp/mymem/internal/generatedgo/code/p17.InitElemSeg_17_15
+func InitElemSeg_17_15(m *base.Module)
+//go:linkname InitElemSeg_17_16 github.com/masahitojp/mymem/internal/generatedgo/code/p17.InitElemSeg_17_16
+func InitElemSeg_17_16(m *base.Module)
+//go:linkname InitElemSeg_17_17 github.com/masahitojp/mymem/internal/generatedgo/code/p17.InitElemSeg_17_17
+func InitElemSeg_17_17(m *base.Module)
+//go:linkname InitElemSeg_17_18 github.com/masahitojp/mymem/internal/generatedgo/code/p17.InitElemSeg_17_18
+func InitElemSeg_17_18(m *base.Module)
+//go:linkname InitElemSeg_17_19 github.com/masahitojp/mymem/internal/generatedgo/code/p17.InitElemSeg_17_19
+func InitElemSeg_17_19(m *base.Module)
 //go:linkname InitElemSeg_17_2 github.com/masahitojp/mymem/internal/generatedgo/code/p17.InitElemSeg_17_2
 func InitElemSeg_17_2(m *base.Module)
+//go:linkname InitElemSeg_17_20 github.com/masahitojp/mymem/internal/generatedgo/code/p17.InitElemSeg_17_20
+func InitElemSeg_17_20(m *base.Module)
+//go:linkname InitElemSeg_17_21 github.com/masahitojp/mymem/internal/generatedgo/code/p17.InitElemSeg_17_21
+func InitElemSeg_17_21(m *base.Module)
 //go:linkname InitElemSeg_17_3 github.com/masahitojp/mymem/internal/generatedgo/code/p17.InitElemSeg_17_3
 func InitElemSeg_17_3(m *base.Module)
 //go:linkname InitElemSeg_17_4 github.com/masahitojp/mymem/internal/generatedgo/code/p17.InitElemSeg_17_4
@@ -210,50 +238,10 @@ func InitElemSeg_18_6(m *base.Module)
 func InitElemSeg_18_60(m *base.Module)
 //go:linkname InitElemSeg_18_61 github.com/masahitojp/mymem/internal/generatedgo/code/p18.InitElemSeg_18_61
 func InitElemSeg_18_61(m *base.Module)
-//go:linkname InitElemSeg_18_62 github.com/masahitojp/mymem/internal/generatedgo/code/p18.InitElemSeg_18_62
-func InitElemSeg_18_62(m *base.Module)
-//go:linkname InitElemSeg_18_63 github.com/masahitojp/mymem/internal/generatedgo/code/p18.InitElemSeg_18_63
-func InitElemSeg_18_63(m *base.Module)
-//go:linkname InitElemSeg_18_64 github.com/masahitojp/mymem/internal/generatedgo/code/p18.InitElemSeg_18_64
-func InitElemSeg_18_64(m *base.Module)
-//go:linkname InitElemSeg_18_65 github.com/masahitojp/mymem/internal/generatedgo/code/p18.InitElemSeg_18_65
-func InitElemSeg_18_65(m *base.Module)
-//go:linkname InitElemSeg_18_66 github.com/masahitojp/mymem/internal/generatedgo/code/p18.InitElemSeg_18_66
-func InitElemSeg_18_66(m *base.Module)
-//go:linkname InitElemSeg_18_67 github.com/masahitojp/mymem/internal/generatedgo/code/p18.InitElemSeg_18_67
-func InitElemSeg_18_67(m *base.Module)
-//go:linkname InitElemSeg_18_68 github.com/masahitojp/mymem/internal/generatedgo/code/p18.InitElemSeg_18_68
-func InitElemSeg_18_68(m *base.Module)
-//go:linkname InitElemSeg_18_69 github.com/masahitojp/mymem/internal/generatedgo/code/p18.InitElemSeg_18_69
-func InitElemSeg_18_69(m *base.Module)
 //go:linkname InitElemSeg_18_7 github.com/masahitojp/mymem/internal/generatedgo/code/p18.InitElemSeg_18_7
 func InitElemSeg_18_7(m *base.Module)
-//go:linkname InitElemSeg_18_70 github.com/masahitojp/mymem/internal/generatedgo/code/p18.InitElemSeg_18_70
-func InitElemSeg_18_70(m *base.Module)
-//go:linkname InitElemSeg_18_71 github.com/masahitojp/mymem/internal/generatedgo/code/p18.InitElemSeg_18_71
-func InitElemSeg_18_71(m *base.Module)
-//go:linkname InitElemSeg_18_72 github.com/masahitojp/mymem/internal/generatedgo/code/p18.InitElemSeg_18_72
-func InitElemSeg_18_72(m *base.Module)
-//go:linkname InitElemSeg_18_73 github.com/masahitojp/mymem/internal/generatedgo/code/p18.InitElemSeg_18_73
-func InitElemSeg_18_73(m *base.Module)
-//go:linkname InitElemSeg_18_74 github.com/masahitojp/mymem/internal/generatedgo/code/p18.InitElemSeg_18_74
-func InitElemSeg_18_74(m *base.Module)
-//go:linkname InitElemSeg_18_75 github.com/masahitojp/mymem/internal/generatedgo/code/p18.InitElemSeg_18_75
-func InitElemSeg_18_75(m *base.Module)
-//go:linkname InitElemSeg_18_76 github.com/masahitojp/mymem/internal/generatedgo/code/p18.InitElemSeg_18_76
-func InitElemSeg_18_76(m *base.Module)
-//go:linkname InitElemSeg_18_77 github.com/masahitojp/mymem/internal/generatedgo/code/p18.InitElemSeg_18_77
-func InitElemSeg_18_77(m *base.Module)
-//go:linkname InitElemSeg_18_78 github.com/masahitojp/mymem/internal/generatedgo/code/p18.InitElemSeg_18_78
-func InitElemSeg_18_78(m *base.Module)
-//go:linkname InitElemSeg_18_79 github.com/masahitojp/mymem/internal/generatedgo/code/p18.InitElemSeg_18_79
-func InitElemSeg_18_79(m *base.Module)
 //go:linkname InitElemSeg_18_8 github.com/masahitojp/mymem/internal/generatedgo/code/p18.InitElemSeg_18_8
 func InitElemSeg_18_8(m *base.Module)
-//go:linkname InitElemSeg_18_80 github.com/masahitojp/mymem/internal/generatedgo/code/p18.InitElemSeg_18_80
-func InitElemSeg_18_80(m *base.Module)
-//go:linkname InitElemSeg_18_81 github.com/masahitojp/mymem/internal/generatedgo/code/p18.InitElemSeg_18_81
-func InitElemSeg_18_81(m *base.Module)
 //go:linkname InitElemSeg_18_9 github.com/masahitojp/mymem/internal/generatedgo/code/p18.InitElemSeg_18_9
 func InitElemSeg_18_9(m *base.Module)
 //go:linkname InitElemSeg_1_0 github.com/masahitojp/mymem/internal/generatedgo/code/p1.InitElemSeg_1_0

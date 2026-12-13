@@ -769,13 +769,36 @@ func memoryEASlow(m *Module, addr, offset, size uint64) {
 // MemoryEA checks a Wasm32 linear-memory effective address against this
 // goroutine's private monotonic CachedMemSize before falling back to
 // memoryEASlow. Its Go inline cost is intentionally slightly above the default
-// budget (80) so cold call sites stay out-of-line (preventing .gopclntab bloat)
-// while Go PGO inlines hot call sites automatically.
+// budget (80) so cold call sites stay out-of-line (preventing .gopclntab bloat).
 func MemoryEA(m *Module, addr, offset, size uint64) uint64 {
 	if addr+offset+size > m.CachedMemSize || addr|offset|size > 0xffffffff {
 		memoryEASlow(m, addr, offset, size)
 	}
 	return addr + offset
+}
+
+// memoryEA32Slow refreshes this goroutine's monotonic CachedMemSize from the
+// shared atomic MemSize and traps if end exceeds the logical memory bound.
+//
+//go:noinline
+func memoryEA32Slow(m *Module, end uint64) {
+	b := m.MemSize.Load()
+	m.CachedMemSize = b
+	if end <= b {
+		return
+	}
+	panic("wasm: memory access out of bounds")
+}
+
+// MemoryEA32 is the inlineable fast-path variant of MemoryEA (Go inline cost
+// 77 <= 80) used selectively by hot translated functions (scripts/apply_hot_ea32.py).
+// Callers supply a 32-bit Wasm address, a 32-bit static memarg offset, and
+// end = offset + accessSize so uint64(addr)+end cannot overflow uint64.
+func MemoryEA32(m *Module, addr uint32, offset, end uint64) uint64 {
+	if uint64(addr)+end > m.CachedMemSize {
+		memoryEA32Slow(m, uint64(addr)+end)
+	}
+	return uint64(addr) + offset
 }
 
 // atomicEA bounds- and alignment-checks an atomic access and returns the

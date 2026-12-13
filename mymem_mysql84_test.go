@@ -321,3 +321,121 @@ func TestMySQL84PrewarmForkAndLiveReset(t *testing.T) {
 	}
 	_ = lconn2.Close()
 }
+
+func TestMySQL84FastDDRestartMetadata(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping MySQL 8.4 E2E in -short mode")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	verifyMetadata := func(t *testing.T, label, dsn string, expectUserTable bool) {
+		t.Helper()
+		conn, err := sql.Open("mysql", dsn)
+		if err != nil {
+			t.Fatalf("%s: sql.Open: %v", label, err)
+		}
+		defer conn.Close()
+
+		var collation string
+		if err := conn.QueryRowContext(
+			ctx,
+			"SELECT COLLATION_NAME FROM information_schema.collations WHERE COLLATION_NAME = 'utf8mb4_0900_ai_ci'",
+		).Scan(&collation); err != nil || collation != "utf8mb4_0900_ai_ci" {
+			t.Fatalf("%s: information_schema.collations: got %q err=%v", label, collation, err)
+		}
+
+		var charset string
+		if err := conn.QueryRowContext(
+			ctx,
+			"SELECT CHARACTER_SET_NAME FROM information_schema.character_sets WHERE CHARACTER_SET_NAME = 'utf8mb4'",
+		).Scan(&charset); err != nil || charset != "utf8mb4" {
+			t.Fatalf("%s: information_schema.character_sets: got %q err=%v", label, charset, err)
+		}
+
+		var isTables int
+		if err := conn.QueryRowContext(
+			ctx,
+			"SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'information_schema'",
+		).Scan(&isTables); err != nil || isTables < 50 {
+			t.Fatalf("%s: information_schema.tables count=%d (want >=50), err=%v", label, isTables, err)
+		}
+
+		if expectUserTable {
+			var cols int
+			if err := conn.QueryRowContext(
+				ctx,
+				"SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'dd_meta_check'",
+			).Scan(&cols); err != nil || cols != 2 {
+				t.Fatalf("%s: information_schema.columns count=%d (want 2), err=%v", label, cols, err)
+			}
+			rows, err := conn.QueryContext(ctx, "SHOW TABLES")
+			if err != nil {
+				t.Fatalf("%s: SHOW TABLES: %v", label, err)
+			}
+			defer rows.Close()
+			found := false
+			for rows.Next() {
+				var tbl string
+				if err := rows.Scan(&tbl); err != nil {
+					t.Fatalf("%s: SHOW TABLES scan: %v", label, err)
+				}
+				if tbl == "dd_meta_check" {
+					found = true
+				}
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatalf("%s: SHOW TABLES rows.Err: %v", label, err)
+			}
+			if !found {
+				t.Fatalf("%s: SHOW TABLES missing dd_meta_check", label)
+			}
+		}
+	}
+
+	db, err := mymem.Start(ctx, mymem.Options{})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	verifyMetadata(t, "fresh Start()", db.DSN(), false)
+
+	seedConn, err := sql.Open("mysql", db.DSN())
+	if err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if _, err := seedConn.ExecContext(
+		ctx,
+		"CREATE TABLE dd_meta_check (id INT PRIMARY KEY, name VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL) ENGINE=InnoDB",
+	); err != nil {
+		_ = seedConn.Close()
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if err := seedConn.Close(); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if err := db.WaitDisconnected(ctx); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	verifyMetadata(t, "Start() after DDL", db.DSN(), true)
+	if err := db.WaitDisconnected(ctx); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+
+	snap, err := db.Snapshot(ctx, mymem.SnapshotOptions{MaxForks: 2})
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	defer snap.Close()
+
+	fork, err := snap.Fork(ctx)
+	if err != nil {
+		t.Fatalf("Fork: %v", err)
+	}
+	defer fork.Close()
+	verifyMetadata(t, "Snapshot()->Fork()", fork.DSN(), true)
+}
