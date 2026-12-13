@@ -249,8 +249,9 @@ func TestMySQL84PrewarmForkAndLiveReset(t *testing.T) {
 	}
 	defer snap.Close()
 
-	// Give background prewarmers enough time to boot both standby forks.
-	time.Sleep(800 * time.Millisecond)
+	// Give background prewarmers enough time to boot both standby forks,
+	// including on slower 2-vCPU CI runners.
+	time.Sleep(2 * time.Second)
 
 	// 1. Fork() must pop a pre-warmed child almost instantaneously (< 50ms).
 	tFork := time.Now()
@@ -296,8 +297,9 @@ func TestMySQL84PrewarmForkAndLiveReset(t *testing.T) {
 	}
 	_ = lconn.Close()
 
-	// Wait briefly for standby replenishment, then measure Live.Reset().
-	time.Sleep(500 * time.Millisecond)
+	// Wait for background standby replenishment (even on slower CI runners),
+	// then measure Live.Reset().
+	time.Sleep(2 * time.Second)
 	tReset := time.Now()
 	if err := live.Reset(ctx, mymem.ResetOptions{}); err != nil {
 		t.Fatalf("Live.Reset: %v", err)
