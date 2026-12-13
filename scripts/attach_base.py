@@ -123,6 +123,108 @@ def main() -> None:
             raise RuntimeError("unexpected generated ThreadLaunch trap handler in base.go")
         text = text.replace(trap_before, trap_after, 1)
 
+    cached_field_before = "\tM                      unsafe.Pointer\n"
+    cached_field_after = (
+        "\tM                      unsafe.Pointer\n"
+        "\tCachedMemSize          uint64\n"
+    )
+    if cached_field_after not in text:
+        if text.count(cached_field_before) != 1:
+            raise RuntimeError("unexpected generated Module.M field in base.go")
+        text = text.replace(cached_field_before, cached_field_after, 1)
+
+    grow_before = """\t\tm.MemSize.Store(want)
+\t\treturn prev
+\t}
+\tif want <= uint64(cap(m.Memory)) {
+
+\t\tm.Memory = m.Memory[:want]
+\t\tm.MemSize.Store(want)
+\t\treturn prev
+\t}
+
+\tnewCap := uint64(cap(m.Memory)) * 2
+\tif newCap < want {
+\t\tnewCap = want
+\t}
+\tif m.MaxMem != 0 && newCap > m.MaxMem {
+\t\tnewCap = m.MaxMem
+\t}
+\tif newCap > WasmMemHardCap() {
+\t\tnewCap = WasmMemHardCap()
+\t}
+\tgrown := make([]byte, want, newCap)
+\tcopy(grown, m.Memory)
+\tm.Memory = grown
+\tm.MemSize.Store(want)"""
+    grow_after = """\t\tm.MemSize.Store(want)
+\t\tm.CachedMemSize = want
+\t\treturn prev
+\t}
+\tif want <= uint64(cap(m.Memory)) {
+
+\t\tm.Memory = m.Memory[:want]
+\t\tm.MemSize.Store(want)
+\t\tm.CachedMemSize = want
+\t\treturn prev
+\t}
+
+\tnewCap := uint64(cap(m.Memory)) * 2
+\tif newCap < want {
+\t\tnewCap = want
+\t}
+\tif m.MaxMem != 0 && newCap > m.MaxMem {
+\t\tnewCap = m.MaxMem
+\t}
+\tif newCap > WasmMemHardCap() {
+\t\tnewCap = WasmMemHardCap()
+\t}
+\tgrown := make([]byte, want, newCap)
+\tcopy(grown, m.Memory)
+\tm.Memory = grown
+\tm.MemSize.Store(want)
+\tm.CachedMemSize = want"""
+    if grow_after not in text:
+        if text.count(grow_before) != 1:
+            raise RuntimeError("unexpected generated MemoryGrow MemSize.Store path in base.go")
+        text = text.replace(grow_before, grow_after, 1)
+
+    ea_before = """//go:noinline
+func MemoryEA(m *Module, addr, offset, size uint64) uint64 {
+\tif !MemoryInBounds(m, addr, offset, size) {
+\t\tpanic("wasm: memory access out of bounds")
+\t}
+\treturn addr + offset
+}"""
+    ea_after = """// memoryEASlow refreshes this goroutine's monotonic CachedMemSize from the
+// shared atomic MemSize and traps if the access is genuinely out of bounds.
+//
+//go:noinline
+func memoryEASlow(m *Module, addr, offset, size uint64) {
+\tbound := m.MemSize.Load()
+\tm.CachedMemSize = bound
+\tif addr <= bound && offset <= bound-addr && size <= bound-addr-offset {
+\t\treturn
+\t}
+\tpanic("wasm: memory access out of bounds")
+}
+
+// MemoryEA checks a Wasm32 linear-memory effective address against this
+// goroutine's private monotonic CachedMemSize before falling back to
+// memoryEASlow. Its Go inline cost is intentionally slightly above the default
+// budget (80) so cold call sites stay out-of-line (preventing .gopclntab bloat)
+// while Go PGO inlines hot call sites automatically.
+func MemoryEA(m *Module, addr, offset, size uint64) uint64 {
+\tif addr+offset+size > m.CachedMemSize || addr|offset|size > 0xffffffff {
+\t\tmemoryEASlow(m, addr, offset, size)
+\t}
+\treturn addr + offset
+}"""
+    if ea_after not in text:
+        if text.count(ea_before) != 1:
+            raise RuntimeError("unexpected generated MemoryEA in base.go")
+        text = text.replace(ea_before, ea_after, 1)
+
     base_go.write_text(text)
 
     # Guard upstream wasix-libc libpreopen.c find_relpath(): it unlocks cwd_lock

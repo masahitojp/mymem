@@ -118,6 +118,7 @@ type Module struct {
 	Memory                 []byte
 	MaxMem                 uint64
 	M                      unsafe.Pointer
+	CachedMemSize          uint64
 	ExcPending             int32
 	ExcTag                 uint32
 	ExcVals                [1]uint64
@@ -458,12 +459,14 @@ func MemoryGrow(m *Module, n int32) int32 {
 			}
 		}
 		m.MemSize.Store(want)
+		m.CachedMemSize = want
 		return prev
 	}
 	if want <= uint64(cap(m.Memory)) {
 
 		m.Memory = m.Memory[:want]
 		m.MemSize.Store(want)
+		m.CachedMemSize = want
 		return prev
 	}
 
@@ -481,6 +484,7 @@ func MemoryGrow(m *Module, n int32) int32 {
 	copy(grown, m.Memory)
 	m.Memory = grown
 	m.MemSize.Store(want)
+	m.CachedMemSize = want
 
 	m.M = unsafe.Pointer(unsafe.SliceData(m.Memory))
 	return prev
@@ -749,10 +753,27 @@ func MemoryInBounds(m *Module, addr, offset, size uint64) bool {
 	return addr <= bound && offset <= bound-addr && size <= bound-addr-offset
 }
 
+// memoryEASlow refreshes this goroutine's monotonic CachedMemSize from the
+// shared atomic MemSize and traps if the access is genuinely out of bounds.
+//
 //go:noinline
+func memoryEASlow(m *Module, addr, offset, size uint64) {
+	bound := m.MemSize.Load()
+	m.CachedMemSize = bound
+	if addr <= bound && offset <= bound-addr && size <= bound-addr-offset {
+		return
+	}
+	panic("wasm: memory access out of bounds")
+}
+
+// MemoryEA checks a Wasm32 linear-memory effective address against this
+// goroutine's private monotonic CachedMemSize before falling back to
+// memoryEASlow. Its Go inline cost is intentionally slightly above the default
+// budget (80) so cold call sites stay out-of-line (preventing .gopclntab bloat)
+// while Go PGO inlines hot call sites automatically.
 func MemoryEA(m *Module, addr, offset, size uint64) uint64 {
-	if !MemoryInBounds(m, addr, offset, size) {
-		panic("wasm: memory access out of bounds")
+	if addr+offset+size > m.CachedMemSize || addr|offset|size > 0xffffffff {
+		memoryEASlow(m, addr, offset, size)
 	}
 	return addr + offset
 }
