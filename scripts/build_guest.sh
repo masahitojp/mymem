@@ -122,7 +122,13 @@ hostgen_pid=$!
   cd openssl
   ./Configure gcc --prefix="$sysroot" --libdir=lib/wasm32-wasi \
     --openssldir=/etc/ssl --target=wasm32-wasi --sysroot="$sysroot" -pthread \
-    no-asm no-shared no-dso no-module no-tests no-apps no-async no-ui-console no-dgram no-dtls no-quic no-secure-memory
+    -Oz -ffunction-sections -fdata-sections \
+    no-asm no-shared no-dso no-module no-tests no-apps no-async no-ui-console \
+    no-dgram no-dtls no-quic no-secure-memory \
+    no-ml-kem no-ml-dsa no-slh-dsa no-cms no-ocsp no-ts no-srp no-ct no-gost \
+    no-aria no-bf no-blake2 no-camellia no-cast no-chacha no-idea no-mdc2 \
+    no-poly1305 no-rc2 no-rc4 no-rc5 no-rmd160 no-scrypt no-seed no-siphash \
+    no-sm2 no-sm3 no-sm4 no-whirlpool no-comp no-psk no-nextprotoneg
   make -j 8 build_libs
   make install_dev
 ) >logs/openssl.log 2>&1 &
