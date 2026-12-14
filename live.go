@@ -147,7 +147,7 @@ func (s *Snapshot) Live(ctx context.Context) (*Live, error) {
 		}
 		return nil, liveError(err, false)
 	}
-	return &Live{endpoint: e, info: ConnectionInfo{Host: "127.0.0.1", Port: e.Port(), User: "root", Database: "test"}}, nil
+	return &Live{endpoint: e, info: s.opts.connectionInfo(e.Port())}, nil
 }
 func (l *Live) ConnectionInfo() ConnectionInfo { return l.info }
 func (l *Live) DSN() string                    { return (&Database{info: l.info}).DSN() }

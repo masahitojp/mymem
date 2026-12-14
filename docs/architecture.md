@@ -53,3 +53,30 @@ Go caller (DialContext -> buffered in-memory pipe, zero OS TCP)
 - **Live**: `internal/live` maintains a stable localhost TCP endpoint and swaps
   between freshly forked MySQL 8.4 children on `Live.Reset` after draining active
   client connections.
+
+## Application accounts and authentication
+
+With application credentials configured, the Go host creates one loopback
+account in the fresh instance's private datadir after internal root readiness.
+It grants privileges only on the requested schema, escaping underscores in
+the grant pattern. Internal management and snapshot shutdown still use root.
+The default path adds no application connection.
+
+The MySQL 8.4 `caching_sha2_password` cache lives in the server process.
+The host opens a separate connection through the in-memory pipe, performs
+full authentication with the Go driver and closes that connection before
+returning the server or offering it as a standby. This allows the first
+external TCP client to use fast authentication despite disabled TLS.
+Taking an already prepared child performs no additional login.
+
+A snapshot retains account rows and grants in the datadir and copies the
+connection settings in memory. Each restored server authenticates against
+those rows. A login failure aborts startup without changing privileges.
+Fork and Live inherit their settings from the snapshot. The Python shared
+host advertises `application-account-v1`. When switching hosts the wrapper
+requires that capability on both ends and sends the inherited settings in
+the private control request, outside the handoff files.
+
+An administrative cache flush or credential change can prevent subsequent
+Connector/Python logins. Ordinary reconnects rely on the cache remaining
+intact. Use a fresh Start or restore an unchanged baseline to recover.

@@ -92,11 +92,35 @@ def _copy_server_options(value):
     return copied or None
 
 
+_OMITTED = object()
+
+
+def _account_options(snapshot, user, password, database):
+    if user is password is database is _OMITTED:
+        return snapshot._account if snapshot is not None else None
+    if snapshot is not None:
+        raise ValueError("application account cannot be overridden on restore")
+    if database is _OMITTED:
+        database = "test"
+    if not (isinstance(user, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,32}", user)
+            and user.lower() != "root"
+            and isinstance(password, str) and re.fullmatch(r"[ -~]{1,128}", password)
+            and isinstance(database, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", database)
+            and database.lower() not in {"mysql", "sys", "information_schema", "performance_schema"}):
+        raise HostError("Invalid application account", code="invalid_options", stage="account")
+    return user, password, database
+
+
+def _require_account_host(session):
+    if "application-account-v1" not in session.capabilities:
+        raise HostError("Host lacks application-account-v1", code="unsupported", stage="account")
+
+
 class Database:
     def __init__(self, *, host_binary=None, runtime=None, module=None, log_path=None,
                  wasmer_dir=None, query_timeout=30, startup_timeout=120,
                  shutdown_timeout=30, snapshot=None, fork_timeout=None, sql_mode=None,
-                 server_options=None):
+                 server_options=None, user=_OMITTED, password=_OMITTED, database=_OMITTED):
         if wasmer_dir is not None:
             raise ValueError("wasmer_dir is retired; generated-Go requires no Wasmer cache")
         for v in (query_timeout, startup_timeout, shutdown_timeout):
@@ -104,6 +128,7 @@ class Database:
         requested_log = Path(log_path).absolute() if log_path is not None else None
         if snapshot is not None and not isinstance(snapshot, Snapshot):
             raise TypeError("snapshot must be a live Snapshot handle; saved snapshots are no longer supported")
+        self._account = _account_options(snapshot, user, password, database)
         if snapshot is not None and sql_mode is not None:
             raise ValueError("sql_mode cannot be set when starting from a Snapshot")
         if snapshot is not None and server_options is not None:
@@ -146,6 +171,12 @@ class Database:
             except BaseException:
                 session._finish(force=True)
                 raise
+            if self._account is not None:
+                try:
+                    _require_account_host(session)
+                except BaseException:
+                    session.release()
+                    raise
             if canonical_sql_mode is not None and "sql-mode-v1" not in session.capabilities:
                 session.release()
                 raise HostError("Host lacks sql-mode-v1; use the matching new host binary/wheel",
@@ -164,6 +195,8 @@ class Database:
                 session.retain()
                 source_handle = snapshot._handle
             try:
+                if self._account is not None:
+                    _require_account_host(session)
                 reservation = snapshot._reserve(session, source_handle, fork_timeout)
                 if str(Path(resolved["host_binary"]).absolute()) != session.binary:
                     source_session = session
@@ -175,6 +208,8 @@ class Database:
                             replacement._finish(force=True)
                             raise
                         session = replacement
+                        if self._account is not None:
+                            _require_account_host(session)
                         if session.guest_identity != source_session.guest_identity:
                             raise HostError("Snapshot guest identity mismatch", code="snapshot_failed", closed=False)
                         if "fork-limit-v1" not in session.capabilities:
@@ -220,6 +255,9 @@ class Database:
             if snapshot is None or transfer is not None:
                 if transfer is not None:
                     fields["transfer_path"] = str(transfer)
+                if self._account is not None:
+                    key = "inherited_account" if transfer is not None else "account"
+                    fields[key] = dict(zip(("user", "password", "database"), self._account))
                 if self._sql_mode is not None:
                     fields["sql_mode"] = self._sql_mode
                 if effective_server_options is not None:
@@ -372,6 +410,7 @@ class Database:
             baseline = None
             try:
                 baseline = Snapshot._from_host(self._session, reply["snapshot"], self._options, reply["max_forks"])
+                baseline._account = self._account
                 baseline._sql_mode = self._sql_mode
                 baseline._server_options = dict(self._server_options) if self._server_options is not None else None
                 if closed and self._remote is not None:

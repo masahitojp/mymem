@@ -16,6 +16,7 @@ class Snapshot:
         self._session = session
         self._handle = handle
         self._options = options.copy()
+        self._account = None
         self._sql_mode = None
         self._server_options = dict(server_options) if server_options is not None else None
         self._closed = False

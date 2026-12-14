@@ -305,6 +305,11 @@ func StartMySQL84(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if opts.Account != (host.Account{}) {
+		if err := opts.Account.Validate(); err != nil {
+			return nil, &host.Rejected{Code: "invalid_options", Message: err.Error()}
+		}
+	}
 	if len(embeddedErrmsgSys) == 0 {
 		return nil, errors.New("embedded MySQL errmsg.sys is empty")
 	}
@@ -406,10 +411,14 @@ func StartMySQL84(
 		close(svc.done)
 	}()
 
-	if err := svc.waitReady(ctx); err != nil {
+	readyErr := svc.waitReady(ctx)
+	if readyErr == nil && opts.Account != (host.Account{}) {
+		readyErr = svc.prepareAccount(ctx, opts.Account, restore == nil)
+	}
+	if readyErr != nil {
 		closeCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		return nil, errors.Join(err, svc.Close(closeCtx))
+		return nil, errors.Join(readyErr, svc.Close(closeCtx))
 	}
 	return svc, nil
 }
@@ -455,11 +464,17 @@ func (s *mysql84Service) dialInternalInMem(ctx context.Context, _, _ string) (ne
 }
 
 func (s *mysql84Service) openInternalDB(timeout, rwTimeout time.Duration) (*sql.DB, error) {
+	return s.openAccountDB(host.Account{}.Connection(), timeout, rwTimeout)
+}
+
+func (s *mysql84Service) openAccountDB(a host.Account, timeout, rwTimeout time.Duration) (*sql.DB, error) {
 	cfg := mysql.NewConfig()
-	cfg.User = "root"
+	cfg.User = a.User
+	cfg.Passwd = a.Password
+	cfg.InterpolateParams = true
 	cfg.Net = "tcp"
 	cfg.Addr = net.JoinHostPort("127.0.0.1", strconv.Itoa(s.port))
-	cfg.DBName = "test"
+	cfg.DBName = a.Database
 	cfg.Timeout = timeout
 	cfg.ReadTimeout = rwTimeout
 	cfg.WriteTimeout = rwTimeout

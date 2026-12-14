@@ -27,26 +27,29 @@ import (
 )
 
 type Request struct {
-	MaxForks        json.RawMessage   `json:"max_forks,omitempty"`
-	ForkTimeout     json.RawMessage   `json:"fork_timeout,omitempty"`
-	Reservation     json.RawMessage   `json:"reservation,omitempty"`
-	Cleanup         json.RawMessage   `json:"cleanup,omitempty"`
-	OwnedLog        json.RawMessage   `json:"owned_log,omitempty"`
-	SQLMode         json.RawMessage   `json:"sql_mode,omitempty"`
-	TransferPath    string            `json:"transfer_path"`
-	ID              uint64            `json:"id"`
-	Op              string            `json:"op"`
-	Handle          uint64            `json:"handle"`
-	Target          uint64            `json:"target"`
-	Rollback        bool              `json:"rollback"`
-	KeepDatabase    bool              `json:"keep_database,omitempty"`
-	Timeout         string            `json:"timeout"`
-	DrainTimeout    string            `json:"drain_timeout"`
-	QueryTimeout    string            `json:"query_timeout"`
-	StartupTimeout  string            `json:"startup_timeout"`
-	ShutdownTimeout string            `json:"shutdown_timeout"`
-	LogPath         string            `json:"log_path"`
-	ServerOptions   map[string]string `json:"server_options,omitempty"`
+	Account          json.RawMessage   `json:"account,omitempty"`
+	InheritedAccount json.RawMessage   `json:"inherited_account,omitempty"`
+	account          host.Account      // validated start settings, never decoded on fork/live
+	MaxForks         json.RawMessage   `json:"max_forks,omitempty"`
+	ForkTimeout      json.RawMessage   `json:"fork_timeout,omitempty"`
+	Reservation      json.RawMessage   `json:"reservation,omitempty"`
+	Cleanup          json.RawMessage   `json:"cleanup,omitempty"`
+	OwnedLog         json.RawMessage   `json:"owned_log,omitempty"`
+	SQLMode          json.RawMessage   `json:"sql_mode,omitempty"`
+	TransferPath     string            `json:"transfer_path"`
+	ID               uint64            `json:"id"`
+	Op               string            `json:"op"`
+	Handle           uint64            `json:"handle"`
+	Target           uint64            `json:"target"`
+	Rollback         bool              `json:"rollback"`
+	KeepDatabase     bool              `json:"keep_database,omitempty"`
+	Timeout          string            `json:"timeout"`
+	DrainTimeout     string            `json:"drain_timeout"`
+	QueryTimeout     string            `json:"query_timeout"`
+	StartupTimeout   string            `json:"startup_timeout"`
+	ShutdownTimeout  string            `json:"shutdown_timeout"`
+	LogPath          string            `json:"log_path"`
+	ServerOptions    map[string]string `json:"server_options,omitempty"`
 }
 type db struct {
 	gate                     chan struct{}
@@ -63,6 +66,7 @@ type db struct {
 	logTail                  string
 	sqlMode                  *string
 	serverOptions            map[string]string
+	account                  host.Account
 }
 type baseline struct {
 	mu                       sync.RWMutex
@@ -70,6 +74,7 @@ type baseline struct {
 	query, startup, shutdown time.Duration
 	sqlMode                  *string
 	serverOptions            map[string]string
+	account                  host.Account
 	closed                   bool
 	limit                    *forklimit.Pool
 	limitOnce                sync.Once
@@ -198,7 +203,9 @@ func makeDB(ctx context.Context, r Request, base *baseline, ownedLog bool) (*db,
 	}
 	var sqlMode *string
 	var srvOpts map[string]string
+	account := r.account
 	if base != nil {
+		account = base.account
 		sqlMode = cloneStringPtr(base.sqlMode)
 		srvOpts = serveropt.Clone(base.serverOptions)
 	} else {
@@ -239,11 +246,11 @@ func makeDB(ctx context.Context, r Request, base *baseline, ownedLog bool) (*db,
 	if base != nil {
 		backing = base.owned
 	}
-	s, e := startHost(startup, backing, q, f, host.StartOptions{SQLMode: sqlMode, ServerOptions: srvOpts})
+	s, e := startHost(startup, backing, q, f, host.StartOptions{Account: account, SQLMode: sqlMode, ServerOptions: srvOpts})
 	if e != nil {
 		return nil, disposal.After(e, cleanupLog)
 	}
-	d := &db{gate: make(chan struct{}, 1), server: s, query: q, startup: st, shutdown: sh, log: f, logPath: r.LogPath, ownedLog: ownedLog, sqlMode: sqlMode, serverOptions: serveropt.Clone(srvOpts)}
+	d := &db{account: account, gate: make(chan struct{}, 1), server: s, query: q, startup: st, shutdown: sh, log: f, logPath: r.LogPath, ownedLog: ownedLog, sqlMode: sqlMode, serverOptions: serveropt.Clone(srvOpts)}
 	token := make([]byte, 16)
 	if _, e = rand.Read(token); e != nil {
 		return nil, disposal.After(errors.Join(e, d.close()), cleanupLog)
@@ -271,9 +278,22 @@ func (m *manager) create(ctx context.Context, r Request, base *baseline, lease *
 	id := m.next()
 	m.dbs[id] = d
 	m.mu.Unlock()
-	return map[string]any{"database": map[string]any{"handle": id, "id": d.id, "host": "127.0.0.1", "port": s.Port(), "user": "root", "password": "", "database": "test", "pid": os.Getpid(), "runtime_pid": os.Getpid(), "capabilities": []string{"status", "close", "text-query", "reconnect", "snapshot", "fork"}, "max_connections": s.Capacity()}}, nil
+	a := d.account.Connection()
+	return map[string]any{"database": map[string]any{"handle": id, "id": d.id, "host": "127.0.0.1", "port": s.Port(), "user": a.User, "password": a.Password, "database": a.Database, "pid": os.Getpid(), "runtime_pid": os.Getpid(), "capabilities": []string{"status", "close", "text-query", "reconnect", "snapshot", "fork"}, "max_connections": s.Capacity()}}, nil
 }
 func (m *manager) call(ctx context.Context, r Request) (result map[string]any, err error) {
+	if r.Account != nil || r.InheritedAccount != nil {
+		if r.Op != "start" || (r.TransferPath != "") != (r.InheritedAccount != nil) || (r.Account != nil && r.InheritedAccount != nil) {
+			return invalid("account", errors.New("invalid account override"))
+		}
+		raw := r.Account
+		if r.TransferPath != "" {
+			raw = r.InheritedAccount
+		}
+		if json.Unmarshal(raw, &r.account) != nil || r.account.Validate() != nil {
+			return invalid("account", errors.New("invalid application account"))
+		}
+	}
 	if r.Op == "snapshot" {
 		if r.KeepDatabase && r.Rollback {
 			return invalid("snapshot_options", errors.New("rollback cannot be combined with keep_database"))
@@ -305,7 +325,7 @@ func (m *manager) call(ctx context.Context, r Request) (result map[string]any, e
 				return nil, e
 			}
 			defer func() { err = disposal.After(err, b.Close) }()
-			return m.create(ctx, r, &baseline{owned: b, query: 30 * time.Second, startup: 120 * time.Second, shutdown: 30 * time.Second, sqlMode: sqlMode, serverOptions: srvOpts}, nil)
+			return m.create(ctx, r, &baseline{account: r.account, owned: b, query: 30 * time.Second, startup: 120 * time.Second, shutdown: 30 * time.Second, sqlMode: sqlMode, serverOptions: srvOpts}, nil)
 		}
 		return m.create(ctx, r, nil, nil)
 	case "handoff":
@@ -412,7 +432,7 @@ func (m *manager) call(ctx context.Context, r Request) (result map[string]any, e
 		if consumed {
 			m.finishConsumed(d, r.Handle, result, nil)
 		}
-		b := &baseline{owned: owned, query: d.query, startup: d.startup, shutdown: d.shutdown, sqlMode: cloneStringPtr(d.sqlMode), serverOptions: serveropt.Clone(d.serverOptions), limit: limit}
+		b := &baseline{account: d.account, owned: owned, query: d.query, startup: d.startup, shutdown: d.shutdown, sqlMode: cloneStringPtr(d.sqlMode), serverOptions: serveropt.Clone(d.serverOptions), limit: limit}
 		m.mu.Lock()
 		id := m.next()
 		m.snaps[id] = b
@@ -534,7 +554,7 @@ func runWith(parent context.Context, in io.Reader, out io.Writer, m *manager, op
 	var encMu sync.Mutex
 	enc := json.NewEncoder(out)
 	send := func(v any) error { encMu.Lock(); defer encMu.Unlock(); return enc.Encode(v) }
-	if e := send(map[string]any{"event": "ready", "protocol": 2, "capabilities": []string{"live-v1", "fork-limit-v1", "keep-database-v1", "sql-mode-v1", "server-options-v1"}, "pid": os.Getpid(), "guest_sha256": binding.GuestSHA256}); e != nil {
+	if e := send(map[string]any{"event": "ready", "protocol": 2, "capabilities": []string{"live-v1", "fork-limit-v1", "keep-database-v1", "sql-mode-v1", "server-options-v1", "application-account-v1"}, "pid": os.Getpid(), "guest_sha256": binding.GuestSHA256}); e != nil {
 		return e
 	}
 	messages := make(chan Request)

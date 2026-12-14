@@ -1,0 +1,118 @@
+"""Required real-driver suite, separate from the dependency-free wheel smoke test."""
+from pathlib import Path
+import shutil
+import ssl
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+import mysql.connector as connector
+import mymem
+from mymem._session import Session
+
+
+class ApplicationAccount(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not connector.HAVE_CEXT:
+            raise RuntimeError("Connector/Python C extension required")
+        if sys.platform == "darwin":
+            import _mysql_connector
+            links = subprocess.check_output(["otool", "-L", _mysql_connector.__file__], text=True)
+            if (sys.version_info[:2] != (3, 11) or ssl.OPENSSL_VERSION_INFO[0] != 3
+                    or "libssl.3" not in links or "libcrypto.3" not in links):
+                raise RuntimeError("macOS requires Python 3.11 and OpenSSL 3")
+
+    def check_endpoint(self, db, settings, pure):
+        info = db.connection_info()
+        self.assertEqual({key: info[key] for key in settings}, settings)
+        # The application only substitutes host and port.
+        params = dict(settings, host=info["host"], port=info["port"], use_pure=pure, connection_timeout=5)
+        for _ in range(2):
+            with connector.connect(**params) as conn:
+                self.assertEqual(type(conn).__name__, "MySQLConnection" if pure else "CMySQLConnection")
+                with conn.cursor() as cursor:
+                    cursor.execute("SELECT CURRENT_USER(), DATABASE()")
+                    self.assertEqual(cursor.fetchone(), (settings["user"] + "@127.0.0.1", settings["database"]))
+                    cursor.execute("CREATE TEMPORARY TABLE account_probe (n INT)")
+                    cursor.execute("INSERT INTO account_probe VALUES (7)")
+                    cursor.execute("SELECT n FROM account_probe")
+                    self.assertEqual(cursor.fetchone(), (7,))
+        with self.assertRaises(connector.Error) as error:
+            connector.connect(**dict(params, password="wrong"))
+        self.assertIn(error.exception.errno, (1045, 2061))
+
+    def lifecycle(self, pure):
+        settings = dict(user="app-7", password=" a'?:%@/\\X\" ", database="app_test")
+        with mymem.start(**settings) as db:
+            self.check_endpoint(db, settings, pure)
+            db.wait_disconnected()
+            self.assertNotIn(settings["password"], db.logs)
+            with db.snapshot(max_forks=4) as snap:
+                for field, value in settings.items():
+                    with self.assertRaises(ValueError):
+                        snap.fork(**{field: value})
+                with snap.fork() as child:
+                    self.check_endpoint(child, settings, pure)
+                with snap.live() as live:
+                    before = live.connection_info()
+                    self.check_endpoint(live, settings, pure)
+                    live.reset()
+                    self.assertEqual(before, live.connection_info())
+                    self.check_endpoint(live, settings, pure)
+                with tempfile.TemporaryDirectory() as tmp:
+                    source = Path(snap._session.binary)
+                    target = Path(tmp) / source.name
+                    shutil.copy2(source, target)
+                    with snap.fork(host_binary=target) as remote:
+                        self.check_endpoint(remote, settings, pure)
+
+    def test_transfer_rejects_old_host_and_releases_slot(self):
+        with mymem.start(user="app", password="sample7") as db:
+            self.assertEqual(db.connection_info()["database"], "test")
+            with db.snapshot(max_forks=1) as snap:
+                with mock.patch("mymem._session.Session") as target:
+                    target.return_value.capabilities = ("fork-limit-v1",)
+                    with self.assertRaises(mymem.HostError) as error:
+                        snap.fork(host_binary=sys.executable)
+                    self.assertEqual(error.exception.code, "unsupported")
+                    target.return_value.release.assert_called_once()
+                with snap.fork(timeout=5) as child:
+                    self.assertEqual(child.connection_info()["user"], "app")
+
+    def test_failed_transfer_login_releases_only_slot(self):
+        request = Session.request
+
+        def wrong_password(session, op, **fields):
+            if op == "start" and "transfer_path" in fields:
+                manifest = Path(fields["transfer_path"]) / "manifest.json"
+                self.assertNotIn("sample7", manifest.read_text(encoding="utf-8"))
+                self.assertNotIn("account", fields)
+                fields["inherited_account"]["password"] = "wrong-transfer-password"
+            return request(session, op, **fields)
+
+        with mymem.start(user="app", password="sample7") as db:
+            with db.snapshot(max_forks=1) as snap, tempfile.TemporaryDirectory() as tmp:
+                source = Path(snap._session.binary)
+                target = Path(tmp) / source.name
+                shutil.copy2(source, target)
+                with mock.patch.object(Session, "request", wrong_password):
+                    with self.assertRaises(mymem.HostError) as error:
+                        snap.fork(host_binary=target, timeout=10)
+                self.assertIn("application account login failed", str(error.exception))
+                self.assertNotIn("wrong-transfer-password", str(error.exception))
+                with snap.fork(timeout=10) as child:
+                    self.assertEqual(child.connection_info()["user"], "app")
+
+    def test_pure(self):
+        self.lifecycle(True)
+
+    def test_cext(self):
+        self.lifecycle(False)
+
+
+if __name__ == "__main__":
+    result = unittest.main(exit=False, verbosity=2).result
+    sys.exit(not result.wasSuccessful() or bool(result.skipped) or result.testsRun < 2)
