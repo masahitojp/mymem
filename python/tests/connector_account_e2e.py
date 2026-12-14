@@ -17,6 +17,8 @@ class ApplicationAccount(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         if not connector.HAVE_CEXT:
+            # Surface the original loader error that mysql.connector hides.
+            import _mysql_connector
             raise RuntimeError("Connector/Python C extension required")
         if sys.platform == "darwin":
             import _mysql_connector
