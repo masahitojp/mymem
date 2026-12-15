@@ -7,8 +7,8 @@ use (
 	./internal/generatedgo
 )
 
-replace github.com/masahitojp/mymem/internal v0.1.0-alpha.4 => ./internal
+replace github.com/masahitojp/mymem/internal v0.1.0-alpha.5 => ./internal
 
-replace github.com/masahitojp/mymem/internal/control v0.1.0-alpha.4 => ./internal/control
+replace github.com/masahitojp/mymem/internal/control v0.1.0-alpha.5 => ./internal/control
 
-replace github.com/masahitojp/mymem/internal/generatedgo v0.1.0-alpha.4 => ./internal/generatedgo
+replace github.com/masahitojp/mymem/internal/generatedgo v0.1.0-alpha.5 => ./internal/generatedgo
