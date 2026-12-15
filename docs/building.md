@@ -58,7 +58,11 @@ PYTHONPATH=python MYMEM_HOST_BINARY="$PWD/build/mymem-host" python3 -m unittest 
 Run the dependency-free tests above first. In a separate venv, install
 the test driver and exercise the local host with both Connector/Python modes.
 On macOS use CPython 3.11 with OpenSSL 3. The suite checks the interpreter
-and the C extension's linked libraries.
+and the C extension's linked libraries. The TLS tests use separate SQL-created
+readers for each driver mode so a successful login cannot warm the other
+mode's cache. They check the negotiated cipher, reader identity, SELECT,
+denied INSERT, cache invalidation and certificate rotation across forks,
+transfers and Live resets. They also cover refusal by older hosts.
 
 ```bash
 python3.11 -m venv build/connector

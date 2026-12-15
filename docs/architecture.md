@@ -66,17 +66,44 @@ The MySQL 8.4 `caching_sha2_password` cache lives in the server process.
 The host opens a separate connection through the in-memory pipe, performs
 full authentication with the Go driver and closes that connection before
 returning the server or offering it as a standby. This allows the first
-external TCP client to use fast authentication despite disabled TLS.
+external TCP client to use fast authentication even when TLS is disabled.
 Taking an already prepared child performs no additional login.
 
 A snapshot retains account rows and grants in the datadir and copies the
-connection settings in memory. Each restored server authenticates against
-those rows. A login failure aborts startup without changing privileges.
+configured application's connection settings in memory. Each restored server
+performs the startup login only for that account. A login failure aborts
+startup without changing privileges.
 Fork and Live inherit their settings from the snapshot. The Python shared
 host advertises `application-account-v1`. When switching hosts the wrapper
 requires that capability on both ends and sends the inherited settings in
 the private control request, outside the handoff files.
 
-An administrative cache flush or credential change can prevent subsequent
-Connector/Python logins. Ordinary reconnects rely on the cache remaining
-intact. Use a fresh Start or restore an unchanged baseline to recover.
+Accounts created later through SQL have no automatic login step. A full
+login through a compatible client can populate the cache for one server
+process. Fork and Live.Reset replace that process state, so the first
+non-TLS Connector/Python connection for an additional user can fail again. A
+successful CREATE USER or GRANT alone does not populate the cache.
+
+An administrative cache flush or credential change can also prevent
+subsequent non-TLS Connector/Python logins for the configured account. A fresh
+Start or a restore with matching credentials prepares that account again.
+
+## Optional TLS for Python test instances
+
+`mymem.start(tls=True)` requires the `server-tls-v1` host capability. The
+shared host carries the flag in its baseline. A transfer checks the target
+capability before exporting and sends the flag on the target start request.
+A fork cannot override it. The default does no certificate generation.
+
+Before starting each TLS-enabled server, including standby children, Go
+generates a P-256 key and self-signed certificate for 127.0.0.1. The files live
+in the guest's private in-memory /db directory outside the captured /db/data.
+The server uses explicit paths to avoid the packaged baseline's shared TLS
+identity. The internal readiness connection trusts only the fresh certificate
+and checks the address. Startup cannot succeed with a plaintext fallback.
+
+External TCP clients choose whether to negotiate TLS. Connector/Python can
+perform full `caching_sha2_password` authentication over TLS without a previous
+login for the SQL-created user. Clients do not inherit the host's certificate
+trust. There is no stable CA or production identity guarantee. Live keeps the
+endpoint address across resets while the certificate changes with the server.

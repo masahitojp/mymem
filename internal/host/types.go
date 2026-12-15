@@ -10,6 +10,7 @@ func (e *Rejected) Error() string { return e.Message }
 
 // StartOptions configures host startup beyond the core timeouts.
 type StartOptions struct {
+	TLS           bool
 	Account       Account
 	SQLMode       *string
 	ServerOptions map[string]string

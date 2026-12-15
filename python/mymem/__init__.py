@@ -111,8 +111,10 @@ def _account_options(snapshot, user, password, database):
     return user, password, database
 
 
-def _require_account_host(session):
-    if "application-account-v1" not in session.capabilities:
+def _require_start_features(session, account, tls):
+    if tls and "server-tls-v1" not in session.capabilities:
+        raise HostError("Host lacks server-tls-v1", code="unsupported", stage="startup_options")
+    if account is not None and "application-account-v1" not in session.capabilities:
         raise HostError("Host lacks application-account-v1", code="unsupported", stage="account")
 
 
@@ -120,7 +122,7 @@ class Database:
     def __init__(self, *, host_binary=None, runtime=None, module=None, log_path=None,
                  wasmer_dir=None, query_timeout=30, startup_timeout=120,
                  shutdown_timeout=30, snapshot=None, fork_timeout=None, sql_mode=None,
-                 server_options=None, user=_OMITTED, password=_OMITTED, database=_OMITTED):
+                 server_options=None, tls=_OMITTED, user=_OMITTED, password=_OMITTED, database=_OMITTED):
         if wasmer_dir is not None:
             raise ValueError("wasmer_dir is retired; generated-Go requires no Wasmer cache")
         for v in (query_timeout, startup_timeout, shutdown_timeout):
@@ -128,6 +130,11 @@ class Database:
         requested_log = Path(log_path).absolute() if log_path is not None else None
         if snapshot is not None and not isinstance(snapshot, Snapshot):
             raise TypeError("snapshot must be a live Snapshot handle; saved snapshots are no longer supported")
+        if snapshot is not None and tls is not _OMITTED:
+            raise ValueError("tls cannot be overridden on fork")
+        if tls is not _OMITTED and not isinstance(tls, bool):
+            raise TypeError("tls must be a bool")
+        self._tls = snapshot._tls if snapshot is not None else tls is True
         self._account = _account_options(snapshot, user, password, database)
         if snapshot is not None and sql_mode is not None:
             raise ValueError("sql_mode cannot be set when starting from a Snapshot")
@@ -171,12 +178,11 @@ class Database:
             except BaseException:
                 session._finish(force=True)
                 raise
-            if self._account is not None:
-                try:
-                    _require_account_host(session)
-                except BaseException:
-                    session.release()
-                    raise
+            try:
+                _require_start_features(session, self._account, self._tls)
+            except BaseException:
+                session.release()
+                raise
             if canonical_sql_mode is not None and "sql-mode-v1" not in session.capabilities:
                 session.release()
                 raise HostError("Host lacks sql-mode-v1; use the matching new host binary/wheel",
@@ -195,8 +201,7 @@ class Database:
                 session.retain()
                 source_handle = snapshot._handle
             try:
-                if self._account is not None:
-                    _require_account_host(session)
+                _require_start_features(session, self._account, self._tls)
                 reservation = snapshot._reserve(session, source_handle, fork_timeout)
                 if str(Path(resolved["host_binary"]).absolute()) != session.binary:
                     source_session = session
@@ -208,8 +213,7 @@ class Database:
                             replacement._finish(force=True)
                             raise
                         session = replacement
-                        if self._account is not None:
-                            _require_account_host(session)
+                        _require_start_features(session, self._account, self._tls)
                         if session.guest_identity != source_session.guest_identity:
                             raise HostError("Snapshot guest identity mismatch", code="snapshot_failed", closed=False)
                         if "fork-limit-v1" not in session.capabilities:
@@ -253,6 +257,8 @@ class Database:
             fields = dict(log_path=str(self.log_path), query_timeout=f"{query_timeout}s",
                           startup_timeout=f"{startup_timeout}s", shutdown_timeout=f"{shutdown_timeout}s", owned_log=self._owned_log)
             if snapshot is None or transfer is not None:
+                if self._tls:
+                    fields["tls"] = True
                 if transfer is not None:
                     fields["transfer_path"] = str(transfer)
                 if self._account is not None:
@@ -410,6 +416,7 @@ class Database:
             baseline = None
             try:
                 baseline = Snapshot._from_host(self._session, reply["snapshot"], self._options, reply["max_forks"])
+                baseline._tls = self._tls
                 baseline._account = self._account
                 baseline._sql_mode = self._sql_mode
                 baseline._server_options = dict(self._server_options) if self._server_options is not None else None
@@ -453,6 +460,11 @@ class Database:
 
 
 def start(**options):
+    """Start a local test database.
+
+    tls=True offers TLS with a new self-signed identity on each server.
+    It does not require encryption. Forks and Live resets inherit the setting.
+    """
     return Database(**options)
 
 
