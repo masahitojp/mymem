@@ -1,6 +1,6 @@
 # Architecture
 
-`mymem` compiles MySQL 8.4.13 (`mysqld`) to WASIX32 WebAssembly, translates the
+`mymem` compiles MySQL 8.4.13.1 (`mysqld`) to WASIX32 WebAssembly, translates the
 resulting module into pure Go with patched `wasm2go`, and runs it in-process
 over an in-memory copy-on-write filesystem (`BlockMemFS`) and a Go-host-owned
 in-memory WASIX32 socket bridge (`InMemSocketBridge`).
@@ -13,7 +13,7 @@ Go caller (DialContext -> buffered in-memory pipe, zero OS TCP)
      - single Go-owned 127.0.0.1:0 listener + server-side connection tracking
      - zero-copy handoff into InMemListener (waitSource -> Poll_oneoff)
   -> BlockMemFS (CoW prepared.Root) + WASIX32 virtual socket layer
-  -> pure-Go translated MySQL 8.4.13 (mysqld)
+  -> pure-Go translated MySQL 8.4.13.1 (mysqld)
 ```
 
 ## Native Wire (In-Memory Socket Bridge)
@@ -35,7 +35,7 @@ Go caller (DialContext -> buffered in-memory pipe, zero OS TCP)
 ## Storage, Snapshot, and Fork
 
 - **Embedded cold baseline**: `scripts/translate_guest.sh` pre-generates a
-  compressed cold MySQL 8.4.13 datadir (`internal/generatedgo/cold_baseline.tar.gz`
+  compressed cold MySQL 8.4.13.1 datadir (`internal/generatedgo/cold_baseline.tar.gz`
   via `cmd/mymem-gen-baseline`) initialized with `--initialize-insecure`,
   `test` database, and `root@127.0.0.1`. On the first fresh `Start`, `mymem`
   inflates the embedded archive directly into a sparse `prepared.Root` (skipping

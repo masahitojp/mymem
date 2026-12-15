@@ -21,7 +21,15 @@ fetch() {
   echo "$3  $2" | sha256sum -c
 }
 
-echo "[1/4] Downloading pinned toolchain, MySQL 8.4.13, dependencies, and wasm2go"
+read -r mysql_version mysql_tag mysql_commit mysql_repo < <(python3 - "$repo/guest/inputs.json" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    mysql = json.load(f)["mysql"]
+print(mysql["version"], mysql["tag"], mysql["source_commit"], mysql["repo"])
+PY
+)
+test "$mysql_tag" = "mysql-$mysql_version"
+echo "[1/4] Downloading pinned toolchain, MySQL $mysql_version, dependencies, and wasm2go"
 (
   fetch https://github.com/wasix-org/llvm-project/releases/download/21.1.206/LLVM-Linux-x86_64-gnu.tar.gz llvm.tar.gz ab32cf976226dc9478c9cb8331fa877163ff34d78b190fb201d6eac92cb7dab0
   mkdir -p llvm
@@ -59,10 +67,11 @@ hosttools_pid=$!
 
 (
   git init -q mysql
-  git -C mysql fetch -q --depth 1 "${MYSQL_SOURCE_URL:-https://github.com/mysql/mysql-server.git}" refs/tags/mysql-8.4.13:refs/tags/mysql-8.4.13
-  python3 "$repo/scripts/git_identity.py" --root "$work/mysql" inspect refs/tags/mysql-8.4.13 >"$work/mysql-identity.json"
-  test "$(git -C mysql rev-parse 'refs/tags/mysql-8.4.13^{commit}')" = 8a180268d832300c09a375115dfa0ea77d83f1af
-  git -C mysql checkout -q --detach refs/tags/mysql-8.4.13
+  ref="refs/tags/$mysql_tag"
+  git -C mysql fetch -q --depth 1 "${MYSQL_SOURCE_URL:-$mysql_repo}" "$ref:$ref"
+  python3 "$repo/scripts/git_identity.py" --root "$work/mysql" inspect "$ref" >"$work/mysql-identity.json"
+  test "$(git -C mysql rev-parse "$ref^{commit}")" = "$mysql_commit"
+  git -C mysql checkout -q --detach "$mysql_commit"
 ) >logs/mysql-fetch.log 2>&1 &
 mysql_pid=$!
 
@@ -152,7 +161,7 @@ wait "$hostgen_pid"
 wait "$openssl_pid"
 wait "$curses_pid"
 
-echo "[3/4] Patching and configuring MySQL 8.4.13 WASIX32"
+echo "[3/4] Patching and configuring MySQL $mysql_version WASIX32"
 python3 "$mysql_patches/apply_all.py" "$work/mysql" >logs/patches.log 2>&1
 
 cat > toolchain.cmake <<'CMAKE'
@@ -181,7 +190,7 @@ export PKG_CONFIG_SYSROOT_DIR= PKG_CONFIG_PATH=
 
 build_jobs="${MYMEM_BUILD_JOBS:-12}"
 
-# Note: DISABLE_PSI_THREAD must stay OFF because MySQL 8.4.13
+# Note: DISABLE_PSI_THREAD must stay OFF because MySQL 8.4
 # storage/perfschema/service_pfs_resource_group.cc references
 # pfs_set_thread_resource_group_vc unconditionally.
 cmake -G Ninja -S mysql -B mysql-wasix32 \

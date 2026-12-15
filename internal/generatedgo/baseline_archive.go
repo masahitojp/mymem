@@ -18,7 +18,7 @@ import (
 	"github.com/masahitojp/mymem/internal/prepared"
 )
 
-// GenerateColdBaselineTarGz runs a fresh MySQL 8.4.13 --initialize-insecure pass
+// GenerateColdBaselineTarGz runs a fresh MySQL 8.4 --initialize-insecure pass
 // in BlockMemFS and serializes /db/data as a compact deterministic tar.gz archive
 // suitable for //go:embed.
 func GenerateColdBaselineTarGz(ctx context.Context, stderr io.Writer) ([]byte, error) {

@@ -295,7 +295,7 @@ func baseMysqldOptions() []string {
 	}
 }
 
-// StartMySQL84 starts an isolated pure-Go MySQL 8.4.13 instance on BlockMemFS
+// StartMySQL84 starts an isolated pure-Go MySQL 8.4 instance on BlockMemFS
 // with a Go-host-owned TCP listener and zero-copy in-memory WASIX socket handoff.
 func StartMySQL84(
 	ctx context.Context,

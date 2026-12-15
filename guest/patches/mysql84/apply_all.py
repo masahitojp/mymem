@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Apply the unified MySQL 8.4.13 WASIX32 patch set in deterministic order."""
+"""Apply the unified MySQL 8.4 WASIX32 patch set in deterministic order."""
 from pathlib import Path
 import subprocess
 import sys

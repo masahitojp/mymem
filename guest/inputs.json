@@ -1,9 +1,9 @@
 {
   "mysql": {
-    "version": "8.4.13",
+    "version": "8.4.13.1",
     "repo": "https://github.com/mysql/mysql-server.git",
-    "tag": "mysql-8.4.13",
-    "source_commit": "8a180268d832300c09a375115dfa0ea77d83f1af"
+    "tag": "mysql-8.4.13.1",
+    "source_commit": "14f6f5119f993f74a8514352108d9337182d5be5"
   },
   "wasm2go": {
     "repo": "https://github.com/goccy/wasm2go",
@@ -28,5 +28,5 @@
     "m4_deb": "m4=1.4.21-1",
     "m4_sha256": "1890e37e38fd64bc10630e508f4a013a76bddbe05be2ed89e68df28463712b55"
   },
-  "expected_guest_sha256": "feb17bd40a0cdac3461937d24ba5ec15ce1bad646c3bbcb055e233fd2d857b81"
+  "expected_guest_sha256": "127bfc9eb8e283f91238e17b1a8c3e39f95be3d77212e56b825c83d49ff13159"
 }
