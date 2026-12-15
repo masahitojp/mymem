@@ -21,6 +21,7 @@ import (
 	"github.com/masahitojp/mymem/internal/generatedgo/code/base"
 	"github.com/masahitojp/mymem/internal/host"
 	"github.com/masahitojp/mymem/internal/prepared"
+	"github.com/masahitojp/mymem/internal/serveropt"
 	"github.com/masahitojp/mymem/internal/snapshot"
 )
 
@@ -305,6 +306,10 @@ func StartMySQL84(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	localInfile, configured := opts.ServerOptions[serveropt.KeyLocalInfile]
+	if configured && localInfile != "ON" && localInfile != "OFF" {
+		return nil, &host.Rejected{Code: "invalid_options", Message: "local_infile must be ON or OFF"}
+	}
 	if opts.Account != (host.Account{}) {
 		if err := opts.Account.Validate(); err != nil {
 			return nil, &host.Rejected{Code: "invalid_options", Message: err.Error()}
@@ -363,6 +368,10 @@ func StartMySQL84(
 		"--pid-file=/db/mysqld.pid",
 		"--skip-name-resolve",
 	)
+	// Apply per-instance settings only when serving, never to the shared seed.
+	if configured {
+		serveArgs = append(serveArgs, "--local-infile="+localInfile)
+	}
 	if opts.SQLMode != nil {
 		serveArgs = append(serveArgs, "--sql-mode="+*opts.SQLMode)
 	}

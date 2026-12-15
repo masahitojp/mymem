@@ -97,3 +97,23 @@ func TestNormalizeAndRenderMyCnf(t *testing.T) {
 		}
 	})
 }
+
+func TestLocalInfile(t *testing.T) {
+	for _, value := range []string{"ON", "OFF"} {
+		opts, err := Normalize(map[string]string{
+			"LOCAL-INFILE": strings.ToLower(value),
+			KeyInnoDBSnapshotIsolation: "OFF",
+		})
+		if err != nil || opts[KeyLocalInfile] != value || opts[KeyInnoDBSnapshotIsolation] != "OFF" {
+			t.Fatalf("unexpected options: %v, %v", opts, err)
+		}
+	}
+	for _, value := range []string{"", "0", "1", "yes", " ON", "OFF ", "ON\n", "O\x00N"} {
+		if _, err := Normalize(map[string]string{KeyLocalInfile: value}); err == nil {
+			t.Errorf("accepted local_infile=%q", value)
+		}
+	}
+	if _, err := Normalize(map[string]string{"local_infile": "ON", "local-infile": "OFF"}); err == nil {
+		t.Error("accepted duplicate local_infile")
+	}
+}

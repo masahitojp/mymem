@@ -51,7 +51,7 @@ type Options struct {
 	ShutdownTimeout          time.Duration     // Zero defaults to 30 seconds.
 	QueryTimeout             time.Duration     // Zero defaults to 30 seconds; expiry invalidates this instance.
 	SQLMode                  *string           // Nil preserves MySQL 8.4's default; "" clears all modes.
-	ServerOptions            map[string]string // Allowlisted per-instance MySQL 8.4 options (for example, "innodb_snapshot_isolation": "OFF").
+	ServerOptions            map[string]string // Allowlisted per-instance MySQL 8.4 options (e.g. "local_infile": "ON" for trusted test clients).
 }
 
 func (o Options) account() host.Account {

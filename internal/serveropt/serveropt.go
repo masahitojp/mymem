@@ -8,6 +8,9 @@ import (
 )
 
 const (
+	// KeyLocalInfile allows clients to send files with LOAD DATA LOCAL INFILE.
+	KeyLocalInfile = "local_infile"
+
 	// KeyInnoDBSnapshotIsolation controls MariaDB's innodb_snapshot_isolation variable.
 	KeyInnoDBSnapshotIsolation = "innodb_snapshot_isolation"
 )
@@ -18,6 +21,7 @@ type spec struct {
 }
 
 var allowlist = map[string]spec{
+	KeyLocalInfile: {cnfKey: "local-infile", normalize: normalizeOnOff},
 	KeyInnoDBSnapshotIsolation: {
 		cnfKey:    "innodb-snapshot-isolation",
 		normalize: normalizeOnOff,

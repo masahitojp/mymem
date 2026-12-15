@@ -108,6 +108,56 @@ class ApplicationAccount(unittest.TestCase):
                 with snap.fork(timeout=10) as child:
                     self.assertEqual(child.connection_info()["user"], "app")
 
+    def check_local_infile(self, db, fixture, enabled):
+        for pure in (True, False):
+            for client in ((True, False) if enabled else (True,)):
+                with self.subTest(pure=pure, server=enabled, client=client), connector.connect(
+                    **db.connection_info(), use_pure=pure, allow_local_infile=client,
+                    connection_timeout=5,
+                ) as conn, conn.cursor() as cursor:
+                    cursor.execute("SELECT @@global.local_infile, CURRENT_USER()")
+                    self.assertEqual(cursor.fetchone(), (int(enabled), "test@127.0.0.1"))
+                    with self.assertRaises(connector.Error) as denial:
+                        cursor.execute("SET GLOBAL local_infile=1")
+                    self.assertEqual(denial.exception.errno, 1227)
+                    cursor.execute("CREATE TEMPORARY TABLE probe(n INT, s VARCHAR(8))")
+                    sql = "LOAD DATA LOCAL INFILE %s INTO TABLE probe FIELDS TERMINATED BY ','"
+                    if enabled and client:
+                        cursor.execute(sql, (fixture.as_posix(),))
+                    else:
+                        with self.assertRaises(connector.Error) as refused:
+                            cursor.execute(sql, (fixture.as_posix(),))
+                        self.assertIn("local", str(refused.exception).lower())
+                    cursor.execute("SELECT n, s FROM probe ORDER BY n")
+                    self.assertEqual(cursor.fetchall(), [(7, "a"), (9, "b")] if enabled and client else [])
+
+    def test_local_infile(self):
+        settings = dict(user="test", password="test", database="app_test")
+        options = {"LOCAL-INFILE": "on"}
+        with tempfile.TemporaryDirectory() as tmp, mymem.start(**settings, server_options=options) as db:
+            options["LOCAL-INFILE"] = "OFF"
+            fixture = Path(tmp) / "rows.csv"
+            fixture.write_bytes(b"7,a\n9,b\n")
+            for opts in (None, {"local_infile": "OFF"}):
+                with mymem.start(**settings, server_options=opts) as other:
+                    self.check_local_infile(other, fixture, False)
+            self.check_local_infile(db, fixture, True)
+            db.wait_disconnected()
+            with db.snapshot(max_forks=4) as snap:
+                with self.assertRaises(ValueError):
+                    snap.fork(server_options={"local_infile": "OFF"})
+                with snap.fork() as child:
+                    self.check_local_infile(child, fixture, True)
+                with snap.live() as live:
+                    self.check_local_infile(live, fixture, True)
+                    live.reset()
+                    self.check_local_infile(live, fixture, True)
+                source = Path(snap._session.binary)
+                target = Path(tmp) / source.name
+                shutil.copy2(source, target)
+                with snap.fork(host_binary=target) as remote:
+                    self.check_local_infile(remote, fixture, True)
+
     def test_pure(self):
         self.lifecycle(True)
 
