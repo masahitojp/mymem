@@ -27,6 +27,7 @@ import (
 )
 
 type Request struct {
+	TLS              *bool             `json:"tls,omitempty"`
 	Account          json.RawMessage   `json:"account,omitempty"`
 	InheritedAccount json.RawMessage   `json:"inherited_account,omitempty"`
 	account          host.Account      // validated start settings, never decoded on fork/live
@@ -67,6 +68,7 @@ type db struct {
 	sqlMode                  *string
 	serverOptions            map[string]string
 	account                  host.Account
+	tls                      bool
 }
 type baseline struct {
 	mu                       sync.RWMutex
@@ -75,6 +77,7 @@ type baseline struct {
 	sqlMode                  *string
 	serverOptions            map[string]string
 	account                  host.Account
+	tls                      bool
 	closed                   bool
 	limit                    *forklimit.Pool
 	limitOnce                sync.Once
@@ -203,8 +206,10 @@ func makeDB(ctx context.Context, r Request, base *baseline, ownedLog bool) (*db,
 	}
 	var sqlMode *string
 	var srvOpts map[string]string
+	tls := r.TLS != nil && *r.TLS
 	account := r.account
 	if base != nil {
+		tls = base.tls
 		account = base.account
 		sqlMode = cloneStringPtr(base.sqlMode)
 		srvOpts = serveropt.Clone(base.serverOptions)
@@ -246,11 +251,11 @@ func makeDB(ctx context.Context, r Request, base *baseline, ownedLog bool) (*db,
 	if base != nil {
 		backing = base.owned
 	}
-	s, e := startHost(startup, backing, q, f, host.StartOptions{Account: account, SQLMode: sqlMode, ServerOptions: srvOpts})
+	s, e := startHost(startup, backing, q, f, host.StartOptions{TLS: tls, Account: account, SQLMode: sqlMode, ServerOptions: srvOpts})
 	if e != nil {
 		return nil, disposal.After(e, cleanupLog)
 	}
-	d := &db{account: account, gate: make(chan struct{}, 1), server: s, query: q, startup: st, shutdown: sh, log: f, logPath: r.LogPath, ownedLog: ownedLog, sqlMode: sqlMode, serverOptions: serveropt.Clone(srvOpts)}
+	d := &db{tls: tls, account: account, gate: make(chan struct{}, 1), server: s, query: q, startup: st, shutdown: sh, log: f, logPath: r.LogPath, ownedLog: ownedLog, sqlMode: sqlMode, serverOptions: serveropt.Clone(srvOpts)}
 	token := make([]byte, 16)
 	if _, e = rand.Read(token); e != nil {
 		return nil, disposal.After(errors.Join(e, d.close()), cleanupLog)
@@ -282,6 +287,9 @@ func (m *manager) create(ctx context.Context, r Request, base *baseline, lease *
 	return map[string]any{"database": map[string]any{"handle": id, "id": d.id, "host": "127.0.0.1", "port": s.Port(), "user": a.User, "password": a.Password, "database": a.Database, "pid": os.Getpid(), "runtime_pid": os.Getpid(), "capabilities": []string{"status", "close", "text-query", "reconnect", "snapshot", "fork"}, "max_connections": s.Capacity()}}, nil
 }
 func (m *manager) call(ctx context.Context, r Request) (result map[string]any, err error) {
+	if r.TLS != nil && r.Op != "start" {
+		return invalid("startup_options", errors.New("tls cannot be overridden"))
+	}
 	if r.Account != nil || r.InheritedAccount != nil {
 		if r.Op != "start" || (r.TransferPath != "") != (r.InheritedAccount != nil) || (r.Account != nil && r.InheritedAccount != nil) {
 			return invalid("account", errors.New("invalid account override"))
@@ -325,7 +333,7 @@ func (m *manager) call(ctx context.Context, r Request) (result map[string]any, e
 				return nil, e
 			}
 			defer func() { err = disposal.After(err, b.Close) }()
-			return m.create(ctx, r, &baseline{account: r.account, owned: b, query: 30 * time.Second, startup: 120 * time.Second, shutdown: 30 * time.Second, sqlMode: sqlMode, serverOptions: srvOpts}, nil)
+			return m.create(ctx, r, &baseline{tls: r.TLS != nil && *r.TLS, account: r.account, owned: b, query: 30 * time.Second, startup: 120 * time.Second, shutdown: 30 * time.Second, sqlMode: sqlMode, serverOptions: srvOpts}, nil)
 		}
 		return m.create(ctx, r, nil, nil)
 	case "handoff":
@@ -432,7 +440,7 @@ func (m *manager) call(ctx context.Context, r Request) (result map[string]any, e
 		if consumed {
 			m.finishConsumed(d, r.Handle, result, nil)
 		}
-		b := &baseline{account: d.account, owned: owned, query: d.query, startup: d.startup, shutdown: d.shutdown, sqlMode: cloneStringPtr(d.sqlMode), serverOptions: serveropt.Clone(d.serverOptions), limit: limit}
+		b := &baseline{tls: d.tls, account: d.account, owned: owned, query: d.query, startup: d.startup, shutdown: d.shutdown, sqlMode: cloneStringPtr(d.sqlMode), serverOptions: serveropt.Clone(d.serverOptions), limit: limit}
 		m.mu.Lock()
 		id := m.next()
 		m.snaps[id] = b
@@ -554,7 +562,7 @@ func runWith(parent context.Context, in io.Reader, out io.Writer, m *manager, op
 	var encMu sync.Mutex
 	enc := json.NewEncoder(out)
 	send := func(v any) error { encMu.Lock(); defer encMu.Unlock(); return enc.Encode(v) }
-	if e := send(map[string]any{"event": "ready", "protocol": 2, "capabilities": []string{"live-v1", "fork-limit-v1", "keep-database-v1", "sql-mode-v1", "server-options-v1", "application-account-v1"}, "pid": os.Getpid(), "guest_sha256": binding.GuestSHA256}); e != nil {
+	if e := send(map[string]any{"event": "ready", "protocol": 2, "capabilities": []string{"live-v1", "fork-limit-v1", "keep-database-v1", "sql-mode-v1", "server-options-v1", "application-account-v1", "server-tls-v1"}, "pid": os.Getpid(), "guest_sha256": binding.GuestSHA256}); e != nil {
 		return e
 	}
 	messages := make(chan Request)

@@ -18,7 +18,7 @@ func (s *mysql84Service) prepareAccount(ctx context.Context, account host.Accoun
 			return accountFailure(ctx, "application account provisioning failed")
 		}
 	}
-	db, err := s.openAccountDB(account, 5*time.Second, 10*time.Second)
+	db, err := s.openAccountDB(account, 5*time.Second, 10*time.Second, nil)
 	if err != nil {
 		return accountFailure(ctx, "application connection setup failed")
 	}

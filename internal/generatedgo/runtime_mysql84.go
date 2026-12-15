@@ -3,6 +3,7 @@ package generatedgo
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"database/sql"
 	"encoding/hex"
 	"errors"
@@ -98,6 +99,7 @@ func initColdBaselineLive(ctx context.Context, errmsgSys []byte, stderr io.Write
 	}
 
 	initArgs := append(baseMysqldOptions(),
+		"--tls-version=",
 		"--innodb-fast-shutdown=0",
 		"--initialize-insecure",
 		"--skip-networking",
@@ -274,7 +276,6 @@ func baseMysqldOptions() []string {
 		"--skip-log-bin",
 		"--performance-schema=OFF",
 		"--event-scheduler=OFF",
-		"--tls-version=",
 		"--innodb-buffer-pool-size=12M",
 		"--innodb-log-buffer-size=1M",
 		"--innodb-buffer-pool-dump-at-shutdown=OFF",
@@ -328,6 +329,15 @@ func StartMySQL84(
 		return nil, fmt.Errorf("write errmsg.sys: %w", err)
 	}
 
+	var readyTLS *tls.Config
+	if opts.TLS {
+		var err error
+		readyTLS, err = installServerTLS(fsys)
+		if err != nil {
+			return nil, fmt.Errorf("prepare server TLS: %w", err)
+		}
+	}
+
 	var entries []prepared.Entry
 	release := func() {}
 	if restore != nil {
@@ -368,6 +378,11 @@ func StartMySQL84(
 		"--pid-file=/db/mysqld.pid",
 		"--skip-name-resolve",
 	)
+	if opts.TLS {
+		serveArgs = append(serveArgs, "--ssl-cert=/db/server-cert.pem", "--ssl-key=/db/server-key.pem", "--ssl-ca=/db/server-cert.pem")
+	} else {
+		serveArgs = append(serveArgs, "--tls-version=")
+	}
 	// Apply per-instance settings only when serving, never to the shared seed.
 	if configured {
 		serveArgs = append(serveArgs, "--local-infile="+localInfile)
@@ -420,7 +435,7 @@ func StartMySQL84(
 		close(svc.done)
 	}()
 
-	readyErr := svc.waitReady(ctx)
+	readyErr := svc.waitReady(ctx, readyTLS)
 	if readyErr == nil && opts.Account != (host.Account{}) {
 		readyErr = svc.prepareAccount(ctx, opts.Account, restore == nil)
 	}
@@ -473,11 +488,12 @@ func (s *mysql84Service) dialInternalInMem(ctx context.Context, _, _ string) (ne
 }
 
 func (s *mysql84Service) openInternalDB(timeout, rwTimeout time.Duration) (*sql.DB, error) {
-	return s.openAccountDB(host.Account{}.Connection(), timeout, rwTimeout)
+	return s.openAccountDB(host.Account{}.Connection(), timeout, rwTimeout, nil)
 }
 
-func (s *mysql84Service) openAccountDB(a host.Account, timeout, rwTimeout time.Duration) (*sql.DB, error) {
+func (s *mysql84Service) openAccountDB(a host.Account, timeout, rwTimeout time.Duration, transport *tls.Config) (*sql.DB, error) {
 	cfg := mysql.NewConfig()
+	cfg.TLS = transport
 	cfg.User = a.User
 	cfg.Passwd = a.Password
 	cfg.InterpolateParams = true
@@ -496,7 +512,7 @@ func (s *mysql84Service) openAccountDB(a host.Account, timeout, rwTimeout time.D
 	return sql.OpenDB(connector), nil
 }
 
-func (s *mysql84Service) waitReady(ctx context.Context) error {
+func (s *mysql84Service) waitReady(ctx context.Context, readyTLS *tls.Config) error {
 	select {
 	case <-s.bridge.Listening():
 	case <-ctx.Done():
@@ -515,7 +531,7 @@ func (s *mysql84Service) waitReady(ctx context.Context) error {
 	defer ticker.Stop()
 	var lastErr error
 	for {
-		db, err := s.openInternalDB(1*time.Second, 5*time.Second)
+		db, err := s.openAccountDB(host.Account{}.Connection(), time.Second, 5*time.Second, readyTLS)
 		if err == nil {
 			pingCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 			err = db.PingContext(pingCtx)

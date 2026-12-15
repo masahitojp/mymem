@@ -104,3 +104,16 @@ func TestForkRejectsServerOptionsOverride(t *testing.T) {
 		})
 	}
 }
+
+func TestRejectTLSOverride(t *testing.T) {
+	m := newManager()
+	for _, op := range []string{"fork", "live_create", "live_reset", "snapshot"} {
+		for _, tls := range []bool{false, true} {
+			_, err := m.call(t.Context(), Request{Op: op, TLS: &tls})
+			var detail *diagnostic.Error
+			if !errors.As(err, &detail) || detail.Code != "invalid_options" {
+				t.Errorf("%s accepted tls=%t: %v", op, tls, err)
+			}
+		}
+	}
+}

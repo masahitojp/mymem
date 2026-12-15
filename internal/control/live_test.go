@@ -138,7 +138,7 @@ func TestLiveOnlyShutdownIsBusyAndEOFDisposesIt(t *testing.T) {
 	var reply map[string]any
 	dec.Decode(&reply)
 	caps := reply["capabilities"].([]any)
-	if len(caps) != 6 || caps[0] != "live-v1" || caps[1] != "fork-limit-v1" || caps[2] != "keep-database-v1" || caps[3] != "sql-mode-v1" || caps[4] != "server-options-v1" || caps[5] != "application-account-v1" {
+	if len(caps) != 7 || caps[0] != "live-v1" || caps[1] != "fork-limit-v1" || caps[2] != "keep-database-v1" || caps[3] != "sql-mode-v1" || caps[4] != "server-options-v1" || caps[5] != "application-account-v1" || caps[6] != "server-tls-v1" {
 		t.Fatal(reply)
 	}
 	json.NewEncoder(writer).Encode(Request{ID: 1, Op: "shutdown"})

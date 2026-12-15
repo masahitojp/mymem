@@ -29,6 +29,20 @@ class TestMyMemPythonUnit(unittest.TestCase):
                 self.assertEqual(exc.exception.code, "invalid_options")
                 self.assertNotIn("secret", str(exc.exception))
 
+    def test_tls_requires_bool_and_matching_host(self):
+        with mock.patch("mymem.resolve", side_effect=AssertionError("resolved too early")):
+            for value in (None, 1, 0, "ON", "False"):
+                with self.assertRaises(TypeError):
+                    mymem.start(tls=value)
+        with mock.patch("mymem.resolve", return_value={"host_binary": "unused"}), \
+                mock.patch("mymem._session.Session") as session:
+            session.return_value.capabilities = ("application-account-v1",)
+            with self.assertRaises(mymem.HostError) as exc:
+                mymem.start(tls=True)
+            self.assertEqual(exc.exception.code, "unsupported")
+            session.return_value.release.assert_called_once()
+            session.return_value.request.assert_not_called()
+
     def test_account_rejects_old_host(self):
         with mock.patch("mymem.resolve", return_value={"host_binary": "unused"}), \
                 mock.patch("mymem._session.Session") as session:

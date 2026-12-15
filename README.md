@@ -31,6 +31,11 @@ info := db.ConnectionInfo()
 fmt.Println(info.Host, info.Port) // Or pass db.DSN() to go-sql-driver/mysql.
 ```
 
+For Python, install the optional driver with `python -m pip install mysql-connector-python`.
+On macOS, the tested setup uses CPython 3.11 with OpenSSL 3. See the
+[Connector/Python setup notes](https://github.com/masahitojp/mymem/blob/main/docs/building.md#5-application-account-verification)
+for C extension requirements.
+
 ```python
 import mymem
 import mysql.connector
@@ -47,11 +52,67 @@ with mymem.start(user="app", password="sample7", database="app_test") as db:
 - The application account has privileges on the selected database. Use only
   disposable test credentials. The local passwordless administrator remains
   available. Connection info and DSNs contain the password.
-- **Reconnection limit:** Each new server prepares the MySQL authentication
-  cache. After `FLUSH PRIVILEGES`, a password change or another cache invalidation,
-  new Connector/Python connections may fail even with valid credentials.
-  Existing sessions can remain open. Start a fresh instance or fork a snapshot
-  with matching credentials. mymem does not automatically repair the cache.
+
+### Test SQL-created users with mysql.connector
+
+Use `mymem.start(tls=True)` when your setup SQL creates password-protected
+users. Connector/Python can then authenticate each user directly, including
+on the first connection after a fork or Live reset. This option requires a
+matching host with `server-tls-v1` and is unavailable in 0.1.0a4.
+
+The example uses the default disposable administrator to set up a table and
+a read-only account. The reader connects with its own credentials.
+
+```python
+import mymem
+import mysql.connector
+
+with mymem.start(tls=True) as db:
+    with mysql.connector.connect(**db.connection_info()) as admin:
+        with admin.cursor() as cur:
+            cur.execute("CREATE TABLE items (id INT)")
+            cur.execute("INSERT INTO items VALUES (7)")
+            cur.execute("CREATE USER 'reader'@'127.0.0.1' IDENTIFIED BY 'sample7'")
+            cur.execute("GRANT SELECT ON test.* TO 'reader'@'127.0.0.1'")
+        admin.commit()
+
+    reader = dict(db.connection_info(), user="reader", password="sample7")
+    with mysql.connector.connect(**reader) as conn, conn.cursor() as cur:
+        cur.execute("SHOW SESSION STATUS LIKE 'Ssl_cipher'")
+        assert cur.fetchone()[1]  # TLS was negotiated
+        cur.execute("SELECT id FROM items")
+        assert cur.fetchall() == [(7,)]
+        try:
+            cur.execute("INSERT INTO items VALUES (8)")
+        except mysql.connector.Error as exc:
+            assert exc.errno == 1142  # INSERT denied
+        else:
+            raise AssertionError("reader unexpectedly wrote to items")
+```
+
+- **Scope.** TLS is off by default. Enabling it offers encrypted connections
+  and still accepts non-TLS clients. Leave `ssl_disabled` unset in
+  Connector/Python. New TLS connections incur a handshake cost.
+- **Trust.** Use only for local tests. Each server generates a fresh self-signed
+  certificate. The default Connector/Python settings do not verify its identity.
+  The example checks encryption only. Use disposable credentials.
+- **Snapshots.** Create users and grant privileges before capture. Forks and
+  Live resets inherit the TLS setting and the captured grants. They get new
+  certificates and empty authentication caches for extra users. Use each
+  endpoint's current `connection_info()` and supply the reader's username and password.
+
+### Login limits without TLS
+
+mymem prepares the authentication cache for the account specified at startup
+on each new server. It does not prepare users added with SQL. Even with a
+correct password, the first login for such a user can fail with error 1045
+(pure Python) or 2061 (C extension) in Connector/Python 26.10.0. A failed
+login tells you nothing about the user's table privileges.
+
+**Reconnection limit.** After `FLUSH PRIVILEGES`, a password change or another
+cache invalidation, new non-TLS connections can fail even for the startup
+account. Existing sessions can remain open. For that account, start a fresh
+instance or fork a snapshot with matching credentials.
 
 ### Load local test fixtures
 

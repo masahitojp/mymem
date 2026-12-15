@@ -108,7 +108,95 @@ class ApplicationAccount(unittest.TestCase):
                 with snap.fork(timeout=10) as child:
                     self.assertEqual(child.connection_info()["user"], "app")
 
-    def check_local_infile(self, db, fixture, enabled):
+    def check_tls_readers(self, db, identities):
+        # Use separate users so one driver cannot warm the other's login.
+        for pure, user, host in ((True, "reader", "%"), (False, "other", "127.0.0.1")):
+            params = dict(db.connection_info(), user=user, password="sample7",
+                          use_pure=pure, connection_timeout=5)
+            with connector.connect(**params) as conn, conn.cursor() as cur:
+                cur.execute("SHOW SESSION STATUS LIKE 'Ssl_cipher'")
+                self.assertTrue(cur.fetchone()[1])
+                if pure:
+                    # The pinned pure driver exposes the peer via its SSL socket.
+                    leaf = conn._socket.sock.getpeercert(binary_form=True)
+                    self.assertTrue(leaf)
+                    self.assertNotIn(leaf, identities)
+                    identities.add(leaf)
+                cur.execute("SELECT CURRENT_USER(), n FROM items")
+                self.assertEqual(cur.fetchall(), [(user + "@" + host, 7)])
+                with self.assertRaises(connector.Error) as denied:
+                    cur.execute("INSERT INTO items VALUES (8)")
+                self.assertEqual(denied.exception.errno, 1142)
+                cur.execute("SELECT n FROM items")
+                self.assertEqual(cur.fetchall(), [(7,)])
+            with self.assertRaises(connector.Error) as wrong:
+                connector.connect(**dict(params, password="wrong"))
+            self.assertEqual(wrong.exception.errno, 1045)
+
+    def test_tls_defaults_off(self):
+        for options in ({}, {"tls": False}):
+            with mymem.start(**options) as db:
+                for pure in (True, False):
+                    with connector.connect(**db.connection_info(), use_pure=pure) as conn, conn.cursor() as cur:
+                        cur.execute("SHOW SESSION STATUS LIKE 'Ssl_cipher'")
+                        self.assertFalse(cur.fetchone()[1])
+
+    def test_sql_users_with_tls(self):
+        identities = set()
+        with mymem.start(tls=True, user="app", password="sample7", database="fixtures",
+                         server_options={"local_infile": "ON"}) as db:
+            with tempfile.TemporaryDirectory() as tmp:
+                fixture = Path(tmp) / "rows.csv"
+                fixture.write_bytes(b"7,a\n9,b\n")
+                self.check_local_infile(db, fixture, True, user="app")
+            with connector.connect(**db.connection_info(), ssl_disabled=True) as conn, conn.cursor() as cur:
+                cur.execute("SHOW SESSION STATUS LIKE 'Ssl_cipher'")
+                self.assertFalse(cur.fetchone()[1])
+            root = dict(db.connection_info(), user="root", password="")
+            with connector.connect(**root) as conn, conn.cursor() as cur:
+                cur.execute("CREATE TABLE items(n INT)")
+                cur.execute("INSERT INTO items VALUES (7)")
+                conn.commit()
+                for account in ("'reader'@'%'", "'other'@'127.0.0.1'"):
+                    cur.execute(f"CREATE USER {account} IDENTIFIED BY 'sample7'")
+                    cur.execute(f"GRANT SELECT ON fixtures.* TO {account}")
+            self.check_tls_readers(db, identities)
+            with connector.connect(**root) as conn, conn.cursor() as cur:
+                cur.execute("FLUSH PRIVILEGES")
+            self.check_tls_readers(db, set())
+            db.wait_disconnected()
+            with db.snapshot(max_forks=4) as snap:
+                with self.assertRaises(ValueError):
+                    snap.fork(tls=False)
+                with snap.fork() as child:
+                    self.check_tls_readers(child, identities)
+                with snap.live() as live:
+                    self.check_tls_readers(live, identities)
+                    live.reset()
+                    self.check_tls_readers(live, identities)
+                with tempfile.TemporaryDirectory() as tmp:
+                    source = Path(snap._session.binary)
+                    target = Path(tmp) / source.name
+                    shutil.copy2(source, target)
+                    with snap.fork(host_binary=target) as remote:
+                        self.check_tls_readers(remote, identities)
+            self.assertEqual(len(identities), 5)
+
+    def test_tls_transfer_rejects_old_host(self):
+        with mymem.start(tls=True) as db, db.snapshot(max_forks=1) as snap:
+            with mock.patch("mymem._session.Session") as target:
+                target.return_value.capabilities = ("fork-limit-v1", "application-account-v1")
+                with self.assertRaises(mymem.HostError) as error:
+                    snap.fork(host_binary=sys.executable)
+                self.assertEqual(error.exception.code, "unsupported")
+                target.return_value.release.assert_called_once()
+                target.return_value.request.assert_not_called()
+            with snap.fork(timeout=5) as child, connector.connect(**child.connection_info()) as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SHOW SESSION STATUS LIKE 'Ssl_cipher'")
+                    self.assertTrue(cur.fetchone()[1])
+
+    def check_local_infile(self, db, fixture, enabled, *, user="test"):
         for pure in (True, False):
             for client in ((True, False) if enabled else (True,)):
                 with self.subTest(pure=pure, server=enabled, client=client), connector.connect(
@@ -116,7 +204,7 @@ class ApplicationAccount(unittest.TestCase):
                     connection_timeout=5,
                 ) as conn, conn.cursor() as cursor:
                     cursor.execute("SELECT @@global.local_infile, CURRENT_USER()")
-                    self.assertEqual(cursor.fetchone(), (int(enabled), "test@127.0.0.1"))
+                    self.assertEqual(cursor.fetchone(), (int(enabled), user + "@127.0.0.1"))
                     with self.assertRaises(connector.Error) as denial:
                         cursor.execute("SET GLOBAL local_infile=1")
                     self.assertEqual(denial.exception.errno, 1227)
