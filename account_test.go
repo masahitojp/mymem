@@ -237,7 +237,7 @@ func TestApplicationLiveStandby(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	db, err := Start(ctx, Options{User: "app", Password: "sample7"})
+	db, err := Start(ctx, Options{User: "app", Password: "sample7", ServerOptions: map[string]string{"local_infile": "ON"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -277,6 +277,7 @@ func TestApplicationLiveStandby(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		checkLocalInfile(t, live.DSN(), true, nil)
 		pool, err := sql.Open("mysql", live.DSN())
 		if err != nil {
 			t.Fatal(err)
@@ -288,5 +289,111 @@ func TestApplicationLiveStandby(t *testing.T) {
 		if err != nil || port != want || user != "app@127.0.0.1" {
 			t.Fatalf("Live generation %d: got port %d, user %s: %v", i, port, user, err)
 		}
+	}
+}
+
+func checkLocalInfile(t *testing.T, dsn string, enabled bool, inMemory *Database) {
+	t.Helper()
+	ctx := t.Context()
+	file := filepath.ToSlash(filepath.Join(t.TempDir(), "rows.csv"))
+	if err := os.WriteFile(file, []byte("7,a\n9,b\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mysql.RegisterLocalFile(file)
+	defer mysql.DeregisterLocalFile(file)
+	cfg, err := mysql.ParseDSN(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inMemory != nil {
+		cfg.DialFunc = inMemory.DialContext
+	}
+	connector, err := mysql.NewConnector(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := sql.OpenDB(connector)
+	defer pool.Close()
+	conn, err := pool.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	var got bool
+	if err := conn.QueryRowContext(ctx, "SELECT @@global.local_infile").Scan(&got); err != nil || got != enabled {
+		t.Fatalf("local_infile=%v, want %v: %v", got, enabled, err)
+	}
+	_, err = conn.ExecContext(ctx, "SET GLOBAL local_infile=1")
+	var denial *mysql.MySQLError
+	if !errors.As(err, &denial) || denial.Number != 1227 {
+		t.Fatalf("expected SET GLOBAL denial: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, "CREATE TEMPORARY TABLE probe(n INT, s VARCHAR(8))"); err != nil {
+		t.Fatal(err)
+	}
+	_, err = conn.ExecContext(ctx, "LOAD DATA LOCAL INFILE '"+strings.ReplaceAll(file, "'", "''")+"' INTO TABLE probe FIELDS TERMINATED BY ','")
+	if enabled && err != nil {
+		t.Fatal(err)
+	}
+	if !enabled && (!errors.As(err, &denial) || denial.Number != 3948) {
+		t.Fatalf("expected disabled LOCAL: %v", err)
+	}
+	var rows string
+	want := ""
+	if enabled {
+		want = "7a,9b"
+	}
+	if err := conn.QueryRowContext(ctx, "SELECT COALESCE(GROUP_CONCAT(CONCAT(n,s) ORDER BY n),'') FROM probe").Scan(&rows); err != nil || rows != want {
+		t.Fatalf("rows=%q, want %q: %v", rows, want, err)
+	}
+}
+
+func TestLocalInfile(t *testing.T) {
+	if testing.Short() {
+		t.Skip("MySQL E2E")
+	}
+	ctx := t.Context()
+	start := func(options map[string]string) *Database {
+		t.Helper()
+		db, err := Start(ctx, Options{User: "app", Password: "sample7", ServerOptions: options})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return db
+	}
+	for _, prewarm := range []int{0, 1} {
+		opts := map[string]string{"local_infile": "ON", "innodb_snapshot_isolation": "OFF"}
+		db := start(opts)
+		defer db.Close()
+		opts["local_infile"] = "OFF"
+		if prewarm == 0 {
+			for _, settings := range []map[string]string{nil, {"local_infile": "OFF"}} {
+				other := start(settings)
+				checkLocalInfile(t, other.DSN(), false, nil)
+				other.Close()
+			}
+		}
+		checkLocalInfile(t, db.DSN(), true, db)
+		if err := db.WaitDisconnected(ctx); err != nil {
+			t.Fatal(err)
+		}
+		snap, err := db.Snapshot(ctx, SnapshotOptions{Prewarm: prewarm, MaxForks: 3})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer snap.Close()
+		var ready *Database
+		if prewarm > 0 {
+			ready = readyAccountChild(t, snap)
+		}
+		child, err := snap.Fork(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer child.Close()
+		if ready != nil && child != ready {
+			t.Fatal("missed prewarmed fork")
+		}
+		checkLocalInfile(t, child.DSN(), true, nil)
 	}
 }

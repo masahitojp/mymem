@@ -61,25 +61,30 @@ func TestStartRejectsInvalidServerOptionsBeforeCreatingLog(t *testing.T) {
 }
 
 func TestTransferStartRejectsInvalidServerOptions(t *testing.T) {
-	m := newManager()
-	res, err := m.call(context.Background(), Request{
-		Op:            "start",
-		TransferPath:  filepath.Join(t.TempDir(), "nonexistent"),
-		LogPath:       filepath.Join(t.TempDir(), "transfer.log"),
-		ServerOptions: map[string]string{"innodb_snapshot_isolation": "INVALID"},
-	})
-	var detail *diagnostic.Error
-	if !errors.As(err, &detail) || detail.Code != "invalid_options" || detail.Stage != "startup_options" {
-		t.Fatalf("err=%v, want invalid_options/startup_options", err)
-	}
-	if closed, _ := res["closed"].(bool); closed {
-		t.Fatalf("expected closed=false, got %v", res)
+	for _, key := range []string{"innodb_snapshot_isolation", "local_infile"} {
+		t.Run(key, func(t *testing.T) {
+			m := newManager()
+			res, err := m.call(context.Background(), Request{
+				Op:            "start",
+				TransferPath:  filepath.Join(t.TempDir(), "nonexistent"),
+				LogPath:       filepath.Join(t.TempDir(), "transfer.log"),
+				ServerOptions: map[string]string{key: "INVALID"},
+			})
+			var detail *diagnostic.Error
+			if !errors.As(err, &detail) || detail.Code != "invalid_options" || detail.Stage != "startup_options" {
+				t.Fatalf("err=%v, want invalid_options/startup_options", err)
+			}
+			if closed, _ := res["closed"].(bool); closed {
+				t.Fatalf("expected closed=false, got %v", res)
+			}
+		})
 	}
 }
 
 func TestForkRejectsServerOptionsOverride(t *testing.T) {
 	m := newManager()
 	for name, opts := range map[string]map[string]string{
+		"local":    {"local_infile": "ON"},
 		"nonempty": {"innodb_snapshot_isolation": "OFF"},
 		"empty":    {},
 	} {

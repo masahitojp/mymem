@@ -53,6 +53,47 @@ with mymem.start(user="app", password="sample7", database="app_test") as db:
   Existing sessions can remain open. Start a fresh instance or fork a snapshot
   with matching credentials. mymem does not automatically repair the cache.
 
+### Load local test fixtures
+
+`LOAD DATA LOCAL INFILE` requires both the instance and the client to allow
+local transfers. The server defaults to OFF. Set `local_infile` to `"ON"` or
+`"OFF"` at startup with a matching host binary. Snapshots, forks and Live resets
+inherit this setting. It applies to every connection to that instance and
+leaves the application's database grants unchanged.
+
+Only enable client transfers for a trusted test server. A server can request
+files readable by the client. Limit access to the required fixtures where
+possible. See [MySQL's LOCAL security guidance](https://dev.mysql.com/doc/refman/8.4/en/load-data-local-security.html).
+
+For Connector/Python, opt in on the connection used for seeding:
+
+```python
+with mymem.start(user="app", password="sample7", database="app_test",
+                 server_options={"local_infile": "ON"}) as db:
+    with mysql.connector.connect(**db.connection_info(), allow_local_infile=True) as conn:
+        with conn.cursor() as cur:
+            cur.execute("CREATE TABLE items (id INT, name VARCHAR(64))")
+            cur.execute("LOAD DATA LOCAL INFILE 'items.csv' INTO TABLE items FIELDS TERMINATED BY ','")
+        conn.commit()
+```
+
+In Go, register just the fixture path with `github.com/go-sql-driver/mysql`.
+The driver's file registration is process-wide, so remove it after seeding.
+
+```go
+db, err := mymem.Start(ctx, mymem.Options{
+    User: "app", Password: "sample7", Database: "app_test",
+    ServerOptions: map[string]string{"local_infile": "ON"},
+})
+if err != nil {
+    return err
+}
+defer db.Close()
+mysql.RegisterLocalFile("items.csv")
+defer mysql.DeregisterLocalFile("items.csv")
+// Use db.DSN() to create the table and load 'items.csv' as above.
+```
+
 ## Repository layout
 
 - Root Go module (`github.com/masahitojp/mymem`): guest-free public Go API
