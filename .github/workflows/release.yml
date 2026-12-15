@@ -8,7 +8,7 @@ on:
         type: choice
         required: true
         default: verify
-        options: [verify, release]
+        options: [verify, release, pypi-only]
       candidate_ref:
         description: "Exact Git source commit SHA (SHA-1 or SHA-256)"
         type: string
@@ -18,7 +18,7 @@ on:
         type: string
         required: true
       publish_pypi:
-        description: "Also upload wheels to PyPI via Trusted Publishing (only applies when operation=release)"
+        description: "Also upload wheels to PyPI via Trusted Publishing (applies to release and pypi-only)"
         type: boolean
         required: false
         default: false
@@ -74,7 +74,53 @@ jobs:
             done
           fi
 
+          if [[ "$OPERATION" == "pypi-only" ]]; then
+            for tag in "$VERSION" "internal/$VERSION" "internal/generatedgo/$VERSION" "internal/control/$VERSION"; do
+              test "$(git rev-parse "refs/tags/$tag^{commit}")" = "$CANDIDATE_REF"
+            done
+          fi
+
+  publish-existing-wheels:
+    name: Publish verified 0.1.0a3 release wheels to PyPI
+    needs: validate-candidate
+    if: >-
+      inputs.operation == 'pypi-only' && inputs.publish_pypi == true &&
+      inputs.version == 'v0.1.0-alpha.3' &&
+      inputs.candidate_ref == '1ff9e85c00e7d1ec876f77e7e42ce6fa66c1ef18ea353703c5cde0645471d364' &&
+      github.ref == 'refs/heads/release/pypi-0.1.0a3'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: pypi
+      url: https://pypi.org/project/mymem/0.1.0a3/
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    steps:
+      - name: Verify the original release run and all four wheel digests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          CANDIDATE: ${{ inputs.candidate_ref }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$REPO/actions/runs/49429143353" | jq -e --arg sha "$CANDIDATE" '
+            .head_sha == $sha and .head_branch == "main" and .conclusion == "success"
+            and .path == ".github/workflows/release.yml"'
+          gh release download v0.1.0-alpha.3 -R "$REPO" -p SHA256SUMS -p '*.whl'
+          echo '84d962a99ae751a7e574c477c857af65f988d31f3d1a465ff081e30ff2455da5  SHA256SUMS' | sha256sum -c -
+          grep -E '^[0-9a-f]{64}  mymem-0[.]1[.]0a3-[[:alnum:]_.-]+[.]whl$' SHA256SUMS > wheels.txt
+          test "$(wc -l < wheels.txt)" -eq 4
+          sha256sum --strict -c wheels.txt
+          mkdir pypi-dist
+          while read -r digest name; do mv -- "$name" pypi-dist/; done < wheels.txt
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: pypi-dist/
+
   qualify-and-build:
+    if: inputs.operation != 'pypi-only'
     name: Qualify & build (${{ matrix.platform }})
     needs: validate-candidate
     strategy:
