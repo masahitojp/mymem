@@ -52,3 +52,30 @@ GOTOOLCHAIN=go1.26.11 go test -v -count=1 .
 GOTOOLCHAIN=go1.26.11 go build -o build/mymem-host ./cmd/mymem-host
 PYTHONPATH=python MYMEM_HOST_BINARY="$PWD/build/mymem-host" python3 -m unittest discover -s python/tests -v
 ```
+
+## 5. Application account verification
+
+Run the dependency-free tests above first. In a separate venv, install
+the test driver and exercise the local host with both Connector/Python modes.
+On macOS use CPython 3.11 with OpenSSL 3. The suite checks the interpreter
+and the C extension's linked libraries.
+
+```bash
+python3.11 -m venv build/connector
+build/connector/bin/python -m pip install -r python/tests/requirements-connector.txt
+PYTHONPATH=python MYMEM_HOST_BINARY="$PWD/build/mymem-host" build/connector/bin/python python/tests/connector_account_e2e.py
+GOTOOLCHAIN=go1.26.11 go test -run '^$' -bench '^BenchmarkAccountLifecycle$' -benchtime=20x -count=1 -timeout 5m .
+```
+
+For wheel CI, build one native wheel in `dist/` and run
+`bash python/tests/run_connector_wheel.sh` with the chosen Python on PATH.
+Use Python 3.12 on Linux and 3.11 on macOS and Windows. The script installs
+the wheel into a separate venv and clears source and host overrides.
+On Linux the pinned Connector/Python 26.10.0 C extension requires the
+`OPENSSL_3.2.0` symbol version. If Python loads the system OpenSSL 3.0 first,
+Connector/Python may report `HAVE_CEXT=False`. The wheel test script puts the
+connector's own `mysql/vendor` directory first on `LD_LIBRARY_PATH` for its
+test process. The mymem package leaves your application's environment unchanged.
+
+The benchmark alternates default and configured runs, waits for ready
+standbys, verifies child identity and reports median and p95 milliseconds.

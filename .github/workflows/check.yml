@@ -95,3 +95,6 @@ jobs:
           python3 -m venv .venv-e2e
           .venv-e2e/bin/pip install --no-deps dist/mymem-*.whl
           env -u MYMEM_HOST_BINARY .venv-e2e/bin/python -m unittest discover -s python/tests -v
+      - name: Verify application accounts with both Connector/Python modes
+        shell: bash
+        run: bash python/tests/run_connector_wheel.sh

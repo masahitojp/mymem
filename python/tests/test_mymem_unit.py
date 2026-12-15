@@ -13,6 +13,32 @@ from mymem._artifacts import ArtifactError, resolve
 
 
 class TestMyMemPythonUnit(unittest.TestCase):
+    def test_account_validation_before_resolve(self):
+        with mock.patch("mymem.resolve", side_effect=AssertionError("resolved too early")):
+            for values in ({"user": "app"}, {"database": "db"}, {"password": "secret"},
+                           {"user": "Root", "password": "secret"},
+                           {"user": "x:y", "password": "secret"},
+                           {"user": "app", "password": None},
+                           {"user": "app", "password": "secret", "database": ""},
+                           {"user": "app", "password": "secret", "database": "Sys"},
+                           {"user": "app", "password": "secret", "database": "a%b"},
+                           {"user": "app", "password": "secret\n"},
+                           {"user": "app", "password": "a" * 129}):
+                with self.assertRaises(mymem.HostError) as exc:
+                    mymem.start(**values)
+                self.assertEqual(exc.exception.code, "invalid_options")
+                self.assertNotIn("secret", str(exc.exception))
+
+    def test_account_rejects_old_host(self):
+        with mock.patch("mymem.resolve", return_value={"host_binary": "unused"}), \
+                mock.patch("mymem._session.Session") as session:
+            session.return_value.capabilities = ()
+            with self.assertRaises(mymem.HostError) as exc:
+                mymem.start(user="app", password="secret")
+            self.assertEqual(exc.exception.code, "unsupported")
+            session.return_value.release.assert_called_once()
+            session.return_value.request.assert_not_called()
+
     def test_resolve_uses_env_host_binary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             fake = Path(tmp) / "mymem-host"

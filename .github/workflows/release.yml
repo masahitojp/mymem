@@ -136,6 +136,13 @@ jobs:
           fi
           "$VENV_PY" -m pip install --no-deps dist/mymem-*.whl
           env -u MYMEM_HOST_BINARY "$VENV_PY" -m unittest discover -s python/tests -v
+      - uses: actions/setup-python@v5
+        if: runner.os == 'macOS' || runner.os == 'Windows'
+        with:
+          python-version: '3.11'
+      - name: Verify application accounts with both Connector/Python modes
+        shell: bash
+        run: bash python/tests/run_connector_wheel.sh
       - uses: actions/upload-artifact@v4
         with:
           name: wheel-${{ matrix.platform }}

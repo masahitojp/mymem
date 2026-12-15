@@ -133,7 +133,8 @@ func (m *manager) createLive(ctx context.Context, r Request) (map[string]any, er
 	id := m.next()
 	m.lives[id] = live
 	m.mu.Unlock()
-	return map[string]any{"live": map[string]any{"handle": id, "host": "127.0.0.1", "port": live.Port(), "user": "root", "password": "", "database": "test"}, "status": live.Status(), "closed": false}, nil
+	a := base.account.Connection()
+	return map[string]any{"live": map[string]any{"handle": id, "host": "127.0.0.1", "port": live.Port(), "user": a.User, "password": a.Password, "database": a.Database}, "status": live.Status(), "closed": false}, nil
 }
 
 func removeLog(path string) error {

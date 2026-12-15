@@ -14,6 +14,11 @@ type ConnectionInfo struct {
 	User, Password, Database string
 }
 
+func (o Options) connectionInfo(port int) ConnectionInfo {
+	a := o.account().Connection()
+	return ConnectionInfo{Host: "127.0.0.1", Port: port, User: a.User, Password: a.Password, Database: a.Database}
+}
+
 // ConnectionInfo returns endpoint metadata for a MySQL client. The metadata
 // remains available after Close, but the endpoint is no longer usable.
 func (db *Database) ConnectionInfo() ConnectionInfo { return db.info }

@@ -43,12 +43,23 @@ import (
 
 // Options configures a database instance. Zero timeouts use documented defaults.
 type Options struct {
-	NativeDir       string            // Deprecated: legacy-only; a nonempty value is rejected.
-	StartupTimeout  time.Duration     // Zero defaults to 120 seconds.
-	ShutdownTimeout time.Duration     // Zero defaults to 30 seconds.
-	QueryTimeout    time.Duration     // Zero defaults to 30 seconds; expiry invalidates this instance.
-	SQLMode         *string           // Nil preserves MySQL 8.4's default; "" clears all modes.
-	ServerOptions   map[string]string // Allowlisted per-instance MySQL 8.4 options (for example, "innodb_snapshot_isolation": "OFF").
+	// User and Password opt into a disposable application account. Database
+	// defaults to test. Leave all three empty to use the built-in root account.
+	User, Password, Database string
+	NativeDir                string            // Deprecated: legacy-only; a nonempty value is rejected.
+	StartupTimeout           time.Duration     // Zero defaults to 120 seconds.
+	ShutdownTimeout          time.Duration     // Zero defaults to 30 seconds.
+	QueryTimeout             time.Duration     // Zero defaults to 30 seconds; expiry invalidates this instance.
+	SQLMode                  *string           // Nil preserves MySQL 8.4's default; "" clears all modes.
+	ServerOptions            map[string]string // Allowlisted per-instance MySQL 8.4 options (for example, "innodb_snapshot_isolation": "OFF").
+}
+
+func (o Options) account() host.Account {
+	a := host.Account{User: o.User, Password: o.Password, Database: o.Database}
+	if a != (host.Account{}) && a.Database == "" {
+		a.Database = "test"
+	}
+	return a
 }
 
 // SQLMode returns a fresh string pointer for Options.SQLMode.
@@ -136,6 +147,12 @@ func startLeased(ctx context.Context, opts Options, restore *stored.Owned, lease
 	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
+	account := opts.account()
+	if account != (host.Account{}) {
+		if err = account.Validate(); err != nil {
+			return nil, &HostError{Code: "invalid_options", Stage: "account", Err: err}
+		}
+	}
 	timing.Mark(ctx, "options_ready")
 	if opts.SQLMode != nil {
 		if _, err = serveropt.ValidateSQLMode(*opts.SQLMode); err != nil {
@@ -152,14 +169,14 @@ func startLeased(ctx context.Context, opts Options, restore *stored.Owned, lease
 	startup, cancel := context.WithTimeout(ctx, opts.StartupTimeout)
 	defer cancel()
 	timing.Mark(ctx, "host_starting")
-	s, err := startGeneratedHost(startup, restore, opts.QueryTimeout, &db.logs, host.StartOptions{SQLMode: opts.SQLMode, ServerOptions: opts.ServerOptions})
+	s, err := startGeneratedHost(startup, restore, opts.QueryTimeout, &db.logs, host.StartOptions{Account: account, SQLMode: opts.SQLMode, ServerOptions: opts.ServerOptions})
 	if err != nil {
 		closed := !(isSQLModeInvalid(err) && !cleanupPending(err))
 		return nil, hostError(err, "start", closed)
 	}
 	timing.Mark(ctx, "host_returned")
 	db.server = s
-	db.info = ConnectionInfo{Host: "127.0.0.1", Port: s.Port(), User: "root", Database: "test"}
+	db.info = opts.connectionInfo(s.Port())
 	go db.watch(s.Done())
 	timing.Mark(ctx, "database_ready")
 	return db, nil

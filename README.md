@@ -12,6 +12,47 @@ in-memory copy-on-write `BlockMemFS`.
 - **`Live` endpoint**: stable `127.0.0.1` TCP endpoint across `Live.Reset` for
   browser/HTTP/integration test suites.
 
+## Use your application's test account
+
+Pass a disposable username and password to keep the same application settings
+across Start, Snapshot, Fork and Live.Reset. Point the application at the returned
+host and port. Omitting all three settings preserves root with an empty password
+and the `test` database.
+
+```go
+db, err := mymem.Start(ctx, mymem.Options{
+    User: "app", Password: "sample7", Database: "app_test",
+})
+if err != nil {
+    return err
+}
+defer db.Close()
+info := db.ConnectionInfo()
+fmt.Println(info.Host, info.Port) // Or pass db.DSN() to go-sql-driver/mysql.
+```
+
+```python
+import mymem
+import mysql.connector
+
+with mymem.start(user="app", password="sample7", database="app_test") as db:
+    with mysql.connector.connect(**db.connection_info()) as connection:
+        print(connection.database)
+```
+
+- Supply user and password together. Database defaults to `test`. Use ASCII
+  letters, digits, underscores and hyphens for names (1–32 characters for users,
+  1–64 for databases). The user `root` and system schemas are reserved.
+  Passwords accept 1–128 printable ASCII characters, including spaces.
+- The application account has privileges on the selected database. Use only
+  disposable test credentials. The local passwordless administrator remains
+  available. Connection info and DSNs contain the password.
+- **Reconnection limit:** Each new server prepares the MySQL authentication
+  cache. After `FLUSH PRIVILEGES`, a password change or another cache invalidation,
+  new Connector/Python connections may fail even with valid credentials.
+  Existing sessions can remain open. Start a fresh instance or fork a snapshot
+  with matching credentials. mymem does not automatically repair the cache.
+
 ## Repository layout
 
 - Root Go module (`github.com/masahitojp/mymem`): guest-free public Go API
