@@ -81,6 +81,10 @@ GOTOOLCHAIN=go1.26.11 go test -run '^$' -bench '^BenchmarkColdFork$' \
 
 ## 5. Application account verification
 
+After Sakila, profile fresh TLS connections in both Connector/Python modes.
+The [TLS comparison and regeneration notes](../benchmarks/tls-connect/README.md)
+describe the additional checked rewrites and plaintext controls for #20.
+
 Run the dependency-free tests above first. In a separate venv, install
 the test driver and exercise the local host with both Connector/Python modes.
 On macOS use CPython 3.11 with OpenSSL 3. The suite checks the interpreter

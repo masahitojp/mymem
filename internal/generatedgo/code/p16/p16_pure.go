@@ -18428,19 +18428,19 @@ func Fn1435(m *base.Module, l0 int32, l1 int32, l2 int32) int32 {
 	_ = v29
 	var v30 int32
 	_ = v30
-	v5 = *(*int32)(unsafe.Add(mBase, base.MemoryEA(m, uint64(uint32(l1)), 12, 4)))
-	v6 = *(*int32)(unsafe.Add(mBase, base.MemoryEA(m, uint64(uint32(l2)), 12, 4)))
+	v5 = *(*int32)(unsafe.Add(mBase, base.MemoryEA32(m, uint32(l1), 12, 16)))
+	v6 = *(*int32)(unsafe.Add(mBase, base.MemoryEA32(m, uint32(l2), 12, 16)))
 	if v5 != v6 {
 		v12 = Fn1387(m, l1, l2)
 		mBase = m.M
 		if v12 < int32(1) {
 			if int32(-1) < v12 {
 				v23 = int32(0)
-				*(*int32)(unsafe.Add(mBase, base.MemoryEA(m, uint64(uint32(l0)), 4, 4))) = v23
-				*(*int32)(unsafe.Add(mBase, base.MemoryEA(m, uint64(uint32(l0)), 12, 4))) = v23
+				*(*int32)(unsafe.Add(mBase, base.MemoryEA32(m, uint32(l0), 4, 8))) = v23
+				*(*int32)(unsafe.Add(mBase, base.MemoryEA32(m, uint32(l0), 12, 16))) = v23
 				v29 = int32(1)
 				v30 = int32(0)
-				*(*int32)(unsafe.Add(mBase, base.MemoryEA(m, uint64(uint32(l0)), 12, 4))) = v30
+				*(*int32)(unsafe.Add(mBase, base.MemoryEA32(m, uint32(l0), 12, 16))) = v30
 				return v29
 			} else {
 				v20 = *(*int32)(unsafe.Add(mBase, uint64(uint32(l2))+12))
@@ -18452,7 +18452,7 @@ func Fn1435(m *base.Module, l0 int32, l1 int32, l2 int32) int32 {
 				} else {
 					v29 = v21
 					v30 = v20
-					*(*int32)(unsafe.Add(mBase, base.MemoryEA(m, uint64(uint32(l0)), 12, 4))) = v30
+					*(*int32)(unsafe.Add(mBase, base.MemoryEA32(m, uint32(l0), 12, 16))) = v30
 					return v29
 				}
 			}
@@ -18466,7 +18466,7 @@ func Fn1435(m *base.Module, l0 int32, l1 int32, l2 int32) int32 {
 			} else {
 				v29 = v16
 				v30 = v15
-				*(*int32)(unsafe.Add(mBase, base.MemoryEA(m, uint64(uint32(l0)), 12, 4))) = v30
+				*(*int32)(unsafe.Add(mBase, base.MemoryEA32(m, uint32(l0), 12, 16))) = v30
 				return v29
 			}
 		}
@@ -18479,7 +18479,7 @@ func Fn1435(m *base.Module, l0 int32, l1 int32, l2 int32) int32 {
 		} else {
 			v29 = v8
 			v30 = v5
-			*(*int32)(unsafe.Add(mBase, base.MemoryEA(m, uint64(uint32(l0)), 12, 4))) = v30
+			*(*int32)(unsafe.Add(mBase, base.MemoryEA32(m, uint32(l0), 12, 16))) = v30
 			return v29
 		}
 	}
