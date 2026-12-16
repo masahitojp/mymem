@@ -9,6 +9,7 @@ out="$repo/internal/generatedgo/code"
 guest="$work/mysql-wasix32/runtime_output_directory/mysqld"
 errmsg="$work/mysql-wasix32/share/english/errmsg.sys"
 converter="$work/wasm2go-fixed"
+mysql_version=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["mysql"]["version"])' <"$repo/guest/inputs.json")
 
 test -x "$converter"
 test -s "$guest"
@@ -34,7 +35,7 @@ package generatedgo
 
 import _ "embed"
 
-// GuestSHA256 identifies the translated MySQL 8.4.13 WASIX32 guest binary.
+// GuestSHA256 identifies the translated MySQL $mysql_version WASIX32 guest binary.
 const GuestSHA256 = "$guest_sha"
 
 //go:embed errmsg.sys
@@ -44,8 +45,8 @@ var embeddedErrmsgSys []byte
 var embeddedColdBaseline []byte
 EOF
 
-echo "[4/4] Generating embedded cold MySQL 8.4.13 baseline (cold_baseline.tar.gz)"
+echo "[4/4] Generating embedded cold MySQL $mysql_version baseline (cold_baseline.tar.gz)"
 (cd "$repo" && GOWORK=auto go run ./cmd/mymem-gen-baseline -out "$repo/internal/generatedgo/cold_baseline.tar.gz")
 
-echo "[done] Translated MySQL 8.4.13 ($guest_sha) into $out"
+echo "[done] Translated MySQL $mysql_version ($guest_sha) into $out"
 echo "Run tests with: go test ."

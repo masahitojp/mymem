@@ -1,14 +1,14 @@
 # mymem
 
-Disposable, in-process MySQL 8.4 (InnoDB) instances for Go and Python tests,
+Disposable, in-process MySQL 8.4.13.1 (InnoDB) instances for Go and Python tests,
 powered by pure Go translated from a pinned WASIX32 `mysqld` build over an
 in-memory copy-on-write `BlockMemFS`.
 
 - **Zero external daemon or container**: runs in-process without Docker, Wasmer,
   or a system MySQL service.
 - **Fast copy-on-write `Snapshot` and `Fork`**: cold-initialized and post-seed
-  `BlockMemFS` baselines boot forked MySQL 8.4.13 instances in ~420–570 ms on
-  Linux amd64.
+  `BlockMemFS` baselines let each test start an isolated server without repeating
+  initialization or loading fixtures again.
 - **`Live` endpoint**: stable `127.0.0.1` TCP endpoint across `Live.Reset` for
   browser/HTTP/integration test suites.
 
@@ -162,13 +162,13 @@ defer mysql.DeregisterLocalFile("items.csv")
 - `internal/`: engine-independent core (`BlockMemFS` storage via `prepared`,
   `snapshot`, `forklimit`, `live`, `host`, `control`, `disposal`, `serveropt`,
   `entropyfs`).
-- `internal/generatedgo/`: MySQL 8.4.13 WASIX32 host adapter and generated guest
+- `internal/generatedgo/`: MySQL 8.4.13.1 WASIX32 host adapter and generated guest
   target (`internal/generatedgo/code/`, emitted by `scripts/translate_guest.sh`).
 - `cmd/mymem-host/`: standalone/shared JSON control host binary backing the
   Python package.
 - `python/`: Python package (`mymem.start`, `Snapshot`, `Fork`, `Live`,
   `Live.reset`, `pytest` plugin, SQL routing; no Django integration).
-- `guest/`: pinned input digests (`guest/inputs.json`), unified MySQL 8.4.13
+- `guest/`: pinned input digests (`guest/inputs.json`), unified MySQL 8.4
   WASIX32 patches (`guest/patches/mysql84/`), `wasm2go` patches
   (`guest/patches/wasm2go/`), and `BlockMemFS` + WASIX32 socket overlay
   (`guest/baseoverlay/`).

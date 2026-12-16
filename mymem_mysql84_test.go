@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net"
 	"strconv"
-	"strings"
 	"testing"
 	"time"
 
@@ -32,16 +31,17 @@ func TestMySQL84EndToEndSnapshotForkLive(t *testing.T) {
 		_ = db.Close()
 		t.Fatal(err)
 	}
-	var version string
-	if err := sqlDB.QueryRowContext(ctx, "SELECT VERSION()").Scan(&version); err != nil {
+	// VERSION() intentionally omits MySQL's fourth (security update) component.
+	var version, fullVersion string
+	if err := sqlDB.QueryRowContext(ctx, "SELECT VERSION(), VERSION_WITH_UPDATE()").Scan(&version, &fullVersion); err != nil {
 		_ = sqlDB.Close()
 		_ = db.Close()
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(version, "8.4.13") {
+	if version != "8.4.13" || fullVersion != "8.4.13.1" {
 		_ = sqlDB.Close()
 		_ = db.Close()
-		t.Fatalf("version=%q, want 8.4.13*", version)
+		t.Fatalf("VERSION()=%q, VERSION_WITH_UPDATE()=%q, want 8.4.13 and 8.4.13.1", version, fullVersion)
 	}
 	for _, stmt := range []string{
 		"CREATE TABLE items (id INT PRIMARY KEY, label VARCHAR(64) NOT NULL) ENGINE=InnoDB",

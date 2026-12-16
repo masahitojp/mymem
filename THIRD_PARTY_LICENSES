@@ -1,12 +1,12 @@
 # Third-Party Licenses and Upstream Components
 
-`mymem` builds and embeds a translated MySQL 8.4.13 guest together with static
+`mymem` builds and embeds a translated MySQL 8.4.13.1 guest together with static
 support libraries. Complete redistribution notices must accompany any published
 generated guest module or Python wheel.
 
 | Component | Version / Pin | License |
 | --- | --- | --- |
-| MySQL Server | 8.4.13 (`8a180268d832300c09a375115dfa0ea77d83f1af`) | GPL-2.0-only (with FOSS License Exception) |
+| MySQL Server | 8.4.13.1 (`14f6f5119f993f74a8514352108d9337182d5be5`) | GPL-2.0-only (with FOSS License Exception) |
 | OpenSSL | 3.5.10 | Apache-2.0 |
 | ncurses | 6.5 | X11 / MIT-style |
 | wasix-libc | v2026-10-02.1 (`sysroot-eh`) | Apache-2.0 WITH LLVM-exception / MIT / BSD |

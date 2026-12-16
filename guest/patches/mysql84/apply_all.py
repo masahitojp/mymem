@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Apply the unified MySQL 8.4.13 WASIX32 patch set in deterministic order."""
+"""Apply the unified MySQL 8.4 WASIX32 patch set in deterministic order."""
 from pathlib import Path
 import subprocess
 import sys
@@ -61,6 +61,12 @@ def main() -> None:
     run("wasix-sql-gis-oz.py")
     run("wasix-fast-timer-init.py")
     run("wasix-fast-dd-restart.py")
+    for patch in (
+        "wasix-restart-system-tables.patch",
+        "wasix-master-shutdown.patch",
+        "wasix-purge-startup.patch",
+    ):
+        subprocess.run(["git", "apply", str(patches / patch)], cwd=mysql_dir, check=True)
 
 
 if __name__ == "__main__":

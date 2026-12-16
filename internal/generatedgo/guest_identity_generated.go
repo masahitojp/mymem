@@ -2,8 +2,8 @@ package generatedgo
 
 import _ "embed"
 
-// GuestSHA256 identifies the translated MySQL 8.4.13 WASIX32 guest binary.
-const GuestSHA256 = "c42b4177c8dff012d8d8427a7f17c2e957a4fa31bf38982de6372518ed5b6517"
+// GuestSHA256 identifies the translated MySQL 8.4.13.1 WASIX32 guest binary.
+const GuestSHA256 = "253b17e8e7005dffcbfeff6a9e527c81b454ee6eaa17cfa1bc4238bca0779e09"
 
 //go:embed errmsg.sys
 var embeddedErrmsgSys []byte

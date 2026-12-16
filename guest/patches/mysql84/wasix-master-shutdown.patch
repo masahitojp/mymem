@@ -1,0 +1,72 @@
+diff --git a/storage/innobase/include/srv0srv.h b/storage/innobase/include/srv0srv.h
+index 5821f38..cbb20bb 100644
+--- a/storage/innobase/include/srv0srv.h
++++ b/storage/innobase/include/srv0srv.h
+@@ -264,6 +264,12 @@ struct Srv_threads {
+   next phase (SRV_SHUTDOWN_PURGE) in which master thread is not allowed to
+   use system transactions or touch DD objects. */
+   os_event_t m_master_ready_for_dd_shutdown;
++
++#if defined(__wasi__) && defined(__wasm32__)
++  /** One-shot request to interrupt the master's normal sleep. This is not
++  the acknowledgement that the master has finished using the DD. */
++  os_event_t m_master_shutdown_requested;
++#endif
+ };
+
+ /** Check if given thread is still active. */
+diff --git a/storage/innobase/srv/srv0srv.cc b/storage/innobase/srv/srv0srv.cc
+index b7525f8..376dcd8 100644
+--- a/storage/innobase/srv/srv0srv.cc
++++ b/storage/innobase/srv/srv0srv.cc
+@@ -1125,6 +1125,9 @@ static void srv_init(void) {
+   ut_d(srv_threads.m_shutdown_cleanup_dbg = os_event_create());
+
+   srv_threads.m_master_ready_for_dd_shutdown = os_event_create();
++#if defined(__wasi__) && defined(__wasm32__)
++  srv_threads.m_master_shutdown_requested = os_event_create();
++#endif
+
+   srv_threads.m_purge_coordinator = {};
+
+@@ -1262,6 +1265,9 @@ void srv_free(void) {
+     srv_threads.m_purge_workers = nullptr;
+   }
+
++#if defined(__wasi__) && defined(__wasm32__)
++  os_event_destroy(srv_threads.m_master_shutdown_requested);
++#endif
+   os_event_destroy(srv_threads.m_master_ready_for_dd_shutdown);
+
+   ut_d(os_event_destroy(srv_threads.m_shutdown_cleanup_dbg));
+@@ -2645,7 +2651,14 @@ bool srv_enable_undo_encryption() {
+  checking the state of the server again */
+ static void srv_master_sleep(void) {
+   srv_main_thread_op_info = "sleeping";
++#if defined(__wasi__) && defined(__wasm32__)
++  /* Keep the normal tick. Never reset this event: PRE_DD may have started
++  between the loop's shutdown check and this wait. */
++  os_event_wait_time(srv_threads.m_master_shutdown_requested,
++                     std::chrono::seconds(1));
++#else
+   std::this_thread::sleep_for(std::chrono::seconds(1));
++#endif
+   srv_main_thread_op_info = "";
+ }
+
+diff --git a/storage/innobase/srv/srv0start.cc b/storage/innobase/srv/srv0start.cc
+index 4931884..a8d093c 100644
+--- a/storage/innobase/srv/srv0start.cc
++++ b/storage/innobase/srv/srv0start.cc
+@@ -2697,6 +2697,11 @@ void srv_pre_dd_shutdown() {
+   }
+
+   srv_shutdown_set_state(SRV_SHUTDOWN_PRE_DD_AND_SYSTEM_TRANSACTIONS);
++#if defined(__wasi__) && defined(__wasm32__)
++  /* Publish the phase before waking a sleeping master. Keep the suspended
++  slot wake and the separate DD completion barrier below. */
++  os_event_set(srv_threads.m_master_shutdown_requested);
++#endif
+
+   if (srv_start_state_is_set(SRV_START_STATE_STAT)) {
+     fts_optimize_shutdown();
