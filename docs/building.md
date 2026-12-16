@@ -59,6 +59,56 @@ GOTOOLCHAIN=go1.26.11 go test -count=1 -parallel=1 -run '^TestSakila$' \
 GOTOOLCHAIN=go1.26.11 python3 scripts/apply_hot_ea32.py build/guest-work/hot.cpu
 ```
 
+### Read guest names in CPU profiles
+
+Translation extracts the Wasm function names into a separate diagnostic map.
+Keep the map with the build that produced it. The generated Go module and
+Python wheels do not include it. If the name section is missing or malformed,
+translation warns and removes the stale map for that digest. To regenerate a
+map from an existing Wasm file, run the optional extraction command below.
+
+```bash
+export GOTOOLCHAIN=go1.26.11
+work=build/guest-work
+guest="$work/mysql-wasix32/runtime_output_directory/mysqld"
+sha=$(sha256sum "$guest" | awk '{print $1}')
+map="$work/diagnostics/$sha/functions.json"
+# Optional when translation already produced the map
+python3 scripts/guest_symbols.py "$guest" --expected-sha256 "$sha" --out "$map"
+```
+
+Run from the repository root. Use a new output directory for each capture.
+The temporary Go overlay records the compiled guest identity in the profiled
+process. Test flags after `--` go directly to the test binary. The wrapper
+owns `-test.cpuprofile`.
+
+```bash
+python3 scripts/guest_profile.py capture-test --map "$map" --out build/account-profile \
+  --package . -- -test.run '^TestApplicationAccount$'
+python3 scripts/guest_profile.py report --map "$map" build/account-profile
+python3 scripts/guest_profile.py report --map "$map" --cum build/account-profile
+```
+
+For Python, first set up the Connector environment in section 5.
+The sample makes 100 fresh TLS connections with the C extension. The report
+includes startup and shutdown. A custom command must use the supplied
+`MYMEM_HOST_BINARY`, launch exactly one host and wait for clean shutdown.
+
+```bash
+PYTHONPATH=python python3 scripts/guest_profile.py capture-host --map "$map" \
+  --out build/tls-profile -- build/connector/bin/python benchmarks/guest_profile/tls_connect.py
+python3 scripts/guest_profile.py report --map "$map" build/tls-profile
+```
+
+Keep `cpu.pprof`, `receipt.json` and the matching map together. Reporting
+verifies the guest, map and profile hashes and appends quoted names to
+`go tool pprof -symbolize=none -top` output. Missing indices appear as
+`[unresolved]`. The hashes guard against accidental mix-ups in trusted local
+builds. If a receipt is missing or mismatched, recover the matching files or
+recapture. Function numbers can change across builds, even at the same MySQL
+version. Never infer the identity of a saved profile from the checkout.
+Use the original `cpu.pprof` for `apply_hot_ea32.py` on the matching translation.
+
 ## 4. Test Go and Python with the generated MySQL 8.4 guest
 
 Use `SELECT VERSION_WITH_UPDATE()` to verify the full `8.4.13.1` update.

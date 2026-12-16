@@ -1,0 +1,36 @@
+// Added only by guest_profile.py to its private host build.
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"runtime/pprof"
+
+	"github.com/masahitojp/mymem/internal/generatedgo/binding"
+)
+
+func run() error {
+	dir, err := os.MkdirTemp(os.Getenv("MYMEM_PROFILE_DIR"), "producer-")
+	if err != nil {
+		return err
+	}
+	f, err := os.Create(filepath.Join(dir, "cpu.pprof"))
+	if err != nil {
+		return err
+	}
+	if err := pprof.StartCPUProfile(f); err != nil {
+		f.Close()
+		return err
+	}
+	err = runUnprofiled()
+	pprof.StopCPUProfile()
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	// The marker is absent after an interrupted shutdown.
+	return os.WriteFile(filepath.Join(dir, "guest"), []byte(binding.GuestSHA256), 0600)
+}
