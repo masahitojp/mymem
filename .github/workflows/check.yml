@@ -42,7 +42,9 @@ jobs:
           python-version: '3.12'
       - name: Script & version sanity checks
         run: |
-          bash -n scripts/build_guest.sh scripts/translate_guest.sh
+          bash -n scripts/build_guest.sh
+          bash -n scripts/translate_guest.sh
+          python3 -m unittest discover -s scripts -p 'test_guest_*.py' -v
           python3 -m py_compile scripts/*.py guest/patches/mysql84/*.py
           python3 scripts/check_version.py
       - name: Go core unit tests (-race)

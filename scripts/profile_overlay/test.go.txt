@@ -1,0 +1,19 @@
+// Added only by guest_profile.py to its private test build.
+package binding
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+)
+
+func init() {
+	dir, err := os.MkdirTemp(os.Getenv("MYMEM_PROFILE_DIR"), "producer-")
+	if err != nil {
+		panic(err)
+	}
+	marker := fmt.Sprintf("%d %s", os.Getpid(), GuestSHA256)
+	if err := os.WriteFile(filepath.Join(dir, "guest"), []byte(marker), 0600); err != nil {
+		panic(err)
+	}
+}

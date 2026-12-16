@@ -15,6 +15,7 @@ test -x "$converter"
 test -s "$guest"
 test -s "$errmsg"
 
+guest_sha="$(sha256sum "$guest" | awk '{print $1}')"
 rm -rf "$out"
 mkdir -p "$out"
 
@@ -29,7 +30,15 @@ python3 "$repo/scripts/attach_base.py" "$repo/guest/baseoverlay" "$out/base"
 echo "[3/4] Embedding errmsg.sys and recording guest SHA-256"
 cp "$errmsg" "$repo/internal/generatedgo/errmsg.sys"
 : > "$repo/internal/generatedgo/cold_baseline.tar.gz"
-guest_sha="$(sha256sum "$guest" | awk '{print $1}')"
+test "$guest_sha" = "$(sha256sum "$guest" | awk '{print $1}')" || {
+  echo "Guest changed during translation" >&2
+  exit 1
+}
+symbols="$work/diagnostics/$guest_sha/functions.json"
+if ! python3 "$repo/scripts/guest_symbols.py" "$guest" --expected-sha256 "$guest_sha" --out "$symbols"; then
+  rm -f "$symbols"
+  echo "Warning: function names unavailable for $guest_sha" >&2
+fi
 cat > "$repo/internal/generatedgo/guest_identity_generated.go" <<EOF
 package generatedgo
 
