@@ -157,8 +157,8 @@ func NewWithWASIReserve(wasi_snapshot_preview1 base.Wasi_snapshot_preview1Import
 	InitElemSeg_18_60(m)
 	InitElemSeg_18_61(m)
 	m.DataSegs = [][]byte{wasm2goData_data_bin[0:649], wasm2goData_data_bin[649:14750697], wasm2goData_data_bin[14750697:17640133]}
-	m.ThreadStart = Fn9548
-	Fn86(m)
+	m.ThreadStart = Fn9549
+	Fn87(m)
 	return m
 }
 // NewWithWASI constructs a *Module with a custom
@@ -326,8 +326,8 @@ func NewWithMemory(wasi_snapshot_preview1 base.Wasi_snapshot_preview1Imports, en
 	InitElemSeg_18_60(m)
 	InitElemSeg_18_61(m)
 	m.DataSegs = [][]byte{wasm2goData_data_bin[0:649], wasm2goData_data_bin[649:14750697], wasm2goData_data_bin[14750697:17640133]}
-	m.ThreadStart = Fn9548
-	Fn86(m)
+	m.ThreadStart = Fn9549
+	Fn87(m)
 	return m
 }
 func NewFromSnapshot(wasi_snapshot_preview1 base.Wasi_snapshot_preview1Imports, env base.EnvImports, wasix_32v1 base.Wasix_32v1Imports, memory []byte, memSize uint64, globals []uint64) *base.Module {
@@ -477,7 +477,7 @@ func NewFromSnapshot(wasi_snapshot_preview1 base.Wasi_snapshot_preview1Imports, 
 	InitElemSeg_18_60(m)
 	InitElemSeg_18_61(m)
 	m.DataSegs = [][]byte{wasm2goData_data_bin[0:649], wasm2goData_data_bin[649:14750697], wasm2goData_data_bin[14750697:17640133]}
-	m.ThreadStart = Fn9548
+	m.ThreadStart = Fn9549
 	base.RestoreGlobals(m, globals)
 	return m
 }
@@ -491,16 +491,16 @@ func InstallDataSegments(memory []byte) {
 	_ = m
 }
 func Start(m *base.Module) {
-	Fn88(m)
+	Fn89(m)
 }
 func WasmSignal(m *base.Module, l0 int32) {
-	Fn9326(m, l0)
+	Fn9327(m, l0)
 }
 func WasmSigaction(m *base.Module, l0 int32, l1 int32) int32 {
-	return Fn9334(m, l0, l1)
+	return Fn9335(m, l0, l1)
 }
 func WasiThreadStart(m *base.Module, l0 int32, l1 int32) {
-	Fn9548(m, l0, l1)
+	Fn9549(m, l0, l1)
 }
 func Memory(m *base.Module) []byte {
 	return m.Memory

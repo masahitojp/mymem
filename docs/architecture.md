@@ -34,6 +34,13 @@ Go caller (DialContext -> buffered in-memory pipe, zero OS TCP)
 
 ## Storage, Snapshot, and Fork
 
+- **Guest linear memory**: Each instance has a private 512 MiB address-space
+  reservation, not 512 MiB of committed RAM. On macOS, mymem prefers anonymous
+  memory to avoid file-backed heap faults during startup. This gives each live
+  guest its own copy of the initial data segments. If that mapping fails, or on
+  other platforms, mymem tries a private copy-on-write mapping of the shared
+  data image, then falls back to Go-managed memory. The guest still runs its
+  initializers, and mapped memory is released after its workers have exited.
 - **Embedded cold baseline**: `scripts/translate_guest.sh` pre-generates a
   compressed cold MySQL 8.4.13.1 datadir (`internal/generatedgo/cold_baseline.tar.gz`
   via `cmd/mymem-gen-baseline`) initialized with `--initialize-insecure`,
@@ -43,10 +50,16 @@ Go caller (DialContext -> buffered in-memory pipe, zero OS TCP)
   embedded blob is empty) and mounts a private copy-on-write view for every
   subsequent `Start`.
 - **Snapshot**: Cleanly shuts down the source `mysqld` via SQL `SHUTDOWN`
-  (`innodb_fast_shutdown=0`), joins all guest worker goroutines and WASI
-  descriptors, and freezes `/db/data` via `BlockMemFS.FreezeRootAt`.
+  (`innodb_fast_shutdown=1`), joins all guest workers, closes WASI descriptors,
+  and freezes `/db/data` via `BlockMemFS.FreezeRootAt`. During pre-DD shutdown,
+  a per-instance WASIX event interrupts the InnoDB master's one-second sleep.
+  The server still waits for the separate acknowledgement that the master has
+  finished using the data dictionary.
 - **Fork**: Mounts the frozen `prepared.Root` onto a fresh private `BlockMemFS`
   via `MapPreparedHandles` and starts `mysqld` directly without re-initializing.
+  During InnoDB startup, if the purge coordinator is still initializing, the
+  WASIX guest rechecks its state after 1 ms, then every 50 ms as upstream does.
+  The shorter first wait does not bypass the purge or SQL readiness checks.
 - **Disposable `Close()`**: Non-snapshot instances terminate cooperatively via
   `WasiStubs.Terminate(module)`, unwinding parked WASI/futex/poll waits in
   sub-millisecond time while still joining all guest goroutines cleanly.

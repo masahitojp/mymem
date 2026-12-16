@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"runtime"
 	"runtime/debug"
 	"strconv"
 	"sync"
@@ -190,6 +191,22 @@ func sharedLinearImage() *base.SharedImage {
 	})
 }
 
+// mapGuestMemory returns the reservation and the guest's logical initial size.
+// On Darwin, initializing private data segments is cheaper than faulting in
+// the sparse file-backed heap. Only build the shared image on fallback.
+func mapGuestMemory(mapAnonymous func(int) ([]byte, error)) ([]byte, uint64) {
+	if runtime.GOOS == "darwin" {
+		if mem, err := mapAnonymous(linearMemoryCeiling); err == nil {
+			return mem, code.InitialMemoryBytes
+		}
+	}
+	img := sharedLinearImage()
+	if mem, err := img.Memory(linearMemoryCeiling); err == nil {
+		return mem, img.Size()
+	}
+	return nil, 0
+}
+
 func runGuestSync(
 	fsys *base.BlockMemFS,
 	args []string,
@@ -224,14 +241,11 @@ func runGuestSync(
 		fdFlags:   map[int32]uint16{0: 0, 1: 0, 2: 0, 3: 0},
 	}
 	var module *base.Module
-	var unmapMem []byte
-	if img := sharedLinearImage(); img.Err() == nil {
-		if mem, mapErr := img.Memory(linearMemoryCeiling); mapErr == nil {
-			unmapMem = mem
-			module = code.NewWithMemory(wasi, nil, adapter, mem, img.Size())
-		}
-	}
-	if module == nil {
+	if mem, size := mapGuestMemory(base.MapMemory); mem != nil {
+		// Register before construction; the worker join below runs first.
+		defer base.UnmapMemory(mem)
+		module = code.NewWithMemory(wasi, nil, adapter, mem, size)
+	} else {
 		module = code.NewWithWASI(wasi, nil, adapter)
 	}
 	if onReady != nil {
@@ -253,9 +267,6 @@ func runGuestSync(
 			if worker := module.Threads.WaitThreads(); worker != nil {
 				err = errors.Join(err, fmt.Errorf("mysqld worker trapped (%T): %v", worker, worker))
 			}
-		}
-		if unmapMem != nil {
-			_ = base.UnmapMemory(unmapMem)
 		}
 	}()
 	code.Start(module)

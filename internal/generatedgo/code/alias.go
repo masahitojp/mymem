@@ -4,16 +4,16 @@ import (
 	base "github.com/masahitojp/mymem/internal/generatedgo/code/base"
 	_ "unsafe"
 )
-//go:linkname Fn86 github.com/masahitojp/mymem/internal/generatedgo/code/p16.Fn86
-func Fn86(m *base.Module)
-//go:linkname Fn88 github.com/masahitojp/mymem/internal/generatedgo/code/p17.Fn88
-func Fn88(m *base.Module)
-//go:linkname Fn9326 github.com/masahitojp/mymem/internal/generatedgo/code/p15.Fn9326
-func Fn9326(m *base.Module, l0 int32)
-//go:linkname Fn9334 github.com/masahitojp/mymem/internal/generatedgo/code/p16.Fn9334
-func Fn9334(m *base.Module, l0 int32, l1 int32) int32
-//go:linkname Fn9548 github.com/masahitojp/mymem/internal/generatedgo/code/p18.Fn9548
-func Fn9548(m *base.Module, l0 int32, l1 int32)
+//go:linkname Fn87 github.com/masahitojp/mymem/internal/generatedgo/code/p16.Fn87
+func Fn87(m *base.Module)
+//go:linkname Fn89 github.com/masahitojp/mymem/internal/generatedgo/code/p17.Fn89
+func Fn89(m *base.Module)
+//go:linkname Fn9327 github.com/masahitojp/mymem/internal/generatedgo/code/p15.Fn9327
+func Fn9327(m *base.Module, l0 int32)
+//go:linkname Fn9335 github.com/masahitojp/mymem/internal/generatedgo/code/p16.Fn9335
+func Fn9335(m *base.Module, l0 int32, l1 int32) int32
+//go:linkname Fn9549 github.com/masahitojp/mymem/internal/generatedgo/code/p18.Fn9549
+func Fn9549(m *base.Module, l0 int32, l1 int32)
 //go:linkname InitElemSeg_0_0 github.com/masahitojp/mymem/internal/generatedgo/code/p0.InitElemSeg_0_0
 func InitElemSeg_0_0(m *base.Module)
 //go:linkname InitElemSeg_10_0 github.com/masahitojp/mymem/internal/generatedgo/code/p10.InitElemSeg_10_0

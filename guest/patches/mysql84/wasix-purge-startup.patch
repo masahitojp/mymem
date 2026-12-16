@@ -1,0 +1,30 @@
+diff --git a/storage/innobase/srv/srv0start.cc b/storage/innobase/srv/srv0start.cc
+index a8d093c..87b1da0 100644
+--- a/storage/innobase/srv/srv0start.cc
++++ b/storage/innobase/srv/srv0start.cc
+@@ -1220,6 +1220,12 @@ static void srv_start_wait_for_purge_to_start() {
+
+   ut_a(state != PURGE_STATE_DISABLED);
+
++#if defined(__wasi__) && defined(__wasm32__)
++  /* The coordinator often becomes runnable just after the first check.
++  Retry early once, then keep the usual polling interval for slow starts. */
++  auto retry_delay = std::chrono::milliseconds(1);
++#endif
++
+   while (srv_shutdown_state.load() < SRV_SHUTDOWN_PURGE &&
+          srv_force_recovery < SRV_FORCE_NO_BACKGROUND &&
+          state == PURGE_STATE_INIT) {
+@@ -1231,7 +1237,12 @@ static void srv_start_wait_for_purge_to_start() {
+       case PURGE_STATE_INIT:
+         ib::info(ER_IB_MSG_1097);
+
++#if defined(__wasi__) && defined(__wasm32__)
++        std::this_thread::sleep_for(retry_delay);
++        retry_delay = std::chrono::milliseconds(50);
++#else
+         std::this_thread::sleep_for(std::chrono::milliseconds(50));
++#endif
+         break;
+
+       case PURGE_STATE_EXIT:

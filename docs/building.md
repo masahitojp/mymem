@@ -70,6 +70,15 @@ GOTOOLCHAIN=go1.26.11 go build -o build/mymem-host ./cmd/mymem-host
 PYTHONPATH=python MYMEM_HOST_BINARY="$PWD/build/mymem-host" python3 -m unittest discover -s python/tests -v
 ```
 
+For serial cold Fork latency, seed Sakila once and use a fresh child for each
+iteration. `ns/op` includes opening the in-memory client and the first `SELECT 1`;
+`fork-ms/op` measures only `Snapshot.Fork`. Fixture checks and cleanup are untimed.
+
+```bash
+GOTOOLCHAIN=go1.26.11 go test -run '^$' -bench '^BenchmarkColdFork$' \
+  -benchtime=20x -count=1 ./benchmarks/sakila-modelcase
+```
+
 ## 5. Application account verification
 
 Run the dependency-free tests above first. In a separate venv, install
