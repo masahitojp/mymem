@@ -65,6 +65,7 @@ def main() -> None:
         "wasix-restart-system-tables.patch",
         "wasix-master-shutdown.patch",
         "wasix-purge-startup.patch",
+        "wasix-redo-link-init.patch",
     ):
         subprocess.run(["git", "apply", str(patches / patch)], cwd=mysql_dir, check=True)
 

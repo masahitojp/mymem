@@ -57,9 +57,18 @@ Go caller (DialContext -> buffered in-memory pipe, zero OS TCP)
   finished using the data dictionary.
 - **Fork**: Mounts the frozen `prepared.Root` onto a fresh private `BlockMemFS`
   via `MapPreparedHandles` and starts `mysqld` directly without re-initializing.
-  During InnoDB startup, if the purge coordinator is still initializing, the
+  During InnoDB startup, the WASIX32 guest constructs each 64-bit atomic in
+  the `recent_written` and `recent_closed` redo rings once. C++20 value
+  initialization zeros every slot, even on reused storage, before the rings
+  are published. The capacities and live atomic operations are unchanged.
+  If the purge coordinator is still initializing, the
   WASIX guest rechecks its state after 1 ms, then every 50 ms as upstream does.
   The shorter first wait does not bypass the purge or SQL readiness checks.
+- **Dictionary restart**: During a full, normal restart, `create_tables()` can
+  reuse the parsed outer `SYSTEM_TABLES` property within the same MySQL thread.
+  Each lookup still fetches the current value and checks its length and every
+  byte before reuse. The WASIX guest compares complete eight-byte chunks and
+  then any remaining bytes. A mismatch triggers a fresh parse.
 - **Disposable `Close()`**: Non-snapshot instances terminate cooperatively via
   `WasiStubs.Terminate(module)`, unwinding parked WASI/futex/poll waits in
   sub-millisecond time while still joining all guest goroutines cleanly.
