@@ -32,6 +32,15 @@ compatibility (InnoDB, MyISAM, MEMORY, TempTable, CSV, JSON, CTE/Window, GIS, ng
 while keeping the generated Go module at ~386 MiB uncompressed, below Go's
 500 MiB `MaxZipFile` ceiling.
 
+`wasix-redo-link-init.patch` relies on the `ut::Count` overload of
+`ut::new_arr_withkey` placement-constructing every element with `T{}`. When
+updating MySQL or the toolchain, verify that this still initializes every
+`std::atomic<uint64_t>` to zero before the link buffer is moved into the log.
+The patch retains the upstream store loop without C++20 atomic value
+initialization support. In the optimized translation, check `log_sys_init`
+for both full zero fills and no second per-slot store pass. Run
+`go test -count=3 -run '^TestMySQL84RedoRestart$' .` after translation.
+
 ## 3. Translate into `internal/generatedgo/code`
 
 ```bash

@@ -1,0 +1,29 @@
+diff --git a/storage/innobase/include/ut0link_buf.h b/storage/innobase/include/ut0link_buf.h
+--- a/storage/innobase/include/ut0link_buf.h
++++ b/storage/innobase/include/ut0link_buf.h
+@@ -47,6 +47,7 @@
+
+ #include <atomic>
+ #include <cstdint>
++#include <type_traits>
+
+ #include "ut0counter.h"
+ #include "ut0dbg.h"
+@@ -207,6 +208,17 @@ Link_buf<Position>::Link_buf(size_t capacity)
+   m_links = ut::new_arr_withkey<std::atomic<Distance>>(UT_NEW_THIS_FILE_PSI_KEY,
+                                                        ut::Count{capacity});
+
++#if defined(__wasi__) && defined(__wasm32__) && __cplusplus >= 202002L && \
++    defined(__cpp_lib_atomic_value_initialization) &&                      \
++    __cpp_lib_atomic_value_initialization >= 201911L
++  /* The Count overload placement-constructs each atomic with T{}, so even
++  reused storage starts at zero. The redo links are still private to this
++  constructor; the second pass does not publish them. */
++  if constexpr (std::is_same_v<Distance, uint64_t>) {
++    return;
++  }
++#endif
++
+   for (size_t i = 0; i < capacity; ++i) {
+     m_links[i].store(0);
+   }
