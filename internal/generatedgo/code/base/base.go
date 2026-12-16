@@ -906,6 +906,22 @@ func AtomicRmw32At(m *Module, ea uint64, op func(old uint32) uint32) int32 {
 }
 
 //go:noinline
+func AtomicRmw64At(m *Module, ea uint64, op func(old uint64) uint64) int64 {
+	p := AtomicPtr64At(m, ea)
+	if !AtomicsContended(m) {
+		cur := *p
+		*p = op(cur)
+		return int64(cur)
+	}
+	for {
+		cur := atomic.LoadUint64(p)
+		if atomic.CompareAndSwapUint64(p, cur, op(cur)) {
+			return int64(cur)
+		}
+	}
+}
+
+//go:noinline
 func AtomicRmwAdd32At(m *Module, ea uint64, v int32) int32 {
 	p := AtomicPtr32At(m, ea)
 	if !AtomicsContended(m) {
@@ -1135,6 +1151,11 @@ func AtomicRmwSub64(m *Module, addr, offset int32, v int64) int64 {
 }
 
 //go:noinline
+func AtomicRmwOr64(m *Module, addr, offset int32, v int64) int64 {
+	return AtomicRmw64At(m, AtomicEA(m, addr, offset, 8), func(o uint64) uint64 { return o | uint64(v) })
+}
+
+//go:noinline
 func AtomicRmwCmpxchg64(m *Module, addr, offset int32, expected, replacement int64) int64 {
 	return AtomicRmwCmpxchg64At(m, AtomicEA(m, addr, offset, 8), expected, replacement)
 }
@@ -1352,7 +1373,11 @@ func ThreadLaunch(m *Module, body func(child *Module, tid int32)) int32 {
 					m.Threads.trap = r
 				}
 				m.Threads.trapMu.Unlock()
-				m.Threads.stop(r)
+				if w, ok := m.Wasi_snapshot_preview1.(*WasiStubs); ok {
+					w.Terminate(m)
+				} else {
+					m.Threads.stop(r)
+				}
 			}
 		}()
 		body(child, tid)

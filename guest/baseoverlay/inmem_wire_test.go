@@ -279,3 +279,91 @@ func TestWorkerTrapWakesAtomicWait(t *testing.T) {
 		t.Fatalf("WaitThreads = %v, want boom-worker-trap", trap)
 	}
 }
+
+func TestWorkerTrapWakesPollOneoffAndAtomicWait(t *testing.T) {
+	mem := make([]byte, 4096)
+	sz := &atomic.Uint64{}
+	sz.Store(uint64(len(mem)))
+
+	wasi := NewWASI(WASIConfig{NetAccess: func(string) bool { return true }})
+	bridge := NewInMemSocketBridge(3306)
+	AttachInMemSocketBridge(wasi, bridge)
+	defer DetachInMemSocketBridge(wasi)
+	defer wasi.CloseDescriptors()
+	defer bridge.Close()
+
+	parked := make(chan uint64, 1)
+	m := &Module{
+		Memory:                 mem,
+		M:                      unsafe.Pointer(unsafe.SliceData(mem)),
+		MemSize:                sz,
+		MemShared:              true,
+		Wasi_snapshot_preview1: wasi,
+		Threads: &ThreadPool{
+			parkedHook: parked,
+		},
+	}
+
+	if errno := wasi.WasixSockOpen(m, 1, 1, 0, 256); errno != 0 {
+		t.Fatalf("WasixSockOpen: %d", errno)
+	}
+	listenFD := int32(binary.LittleEndian.Uint32(mem[256:260]))
+	mem[300] = 1
+	binary.LittleEndian.PutUint16(mem[302:304], 3306)
+	copy(mem[304:308], []byte{127, 0, 0, 1})
+	if errno := wasi.WasixSockBind(m, listenFD, 300); errno != 0 {
+		t.Fatalf("WasixSockBind: %d", errno)
+	}
+	if errno := wasi.WasixSockListen(m, listenFD, 16); errno != 0 {
+		t.Fatalf("WasixSockListen: %d", errno)
+	}
+
+	binary.LittleEndian.PutUint64(mem[512:520], 42)
+	mem[520] = 1
+	binary.LittleEndian.PutUint32(mem[528:532], uint32(listenFD))
+
+	release := make(chan struct{})
+	ThreadLaunch(m, func(_ *Module, _ int32) {
+		<-release
+		panic("boom-poll-trap")
+	})
+
+	pollDone := make(chan any, 1)
+	go func() {
+		defer func() { pollDone <- recover() }()
+		errno := wasi.Poll_oneoff(m, 512, 640, 1, 700)
+		pollDone <- errno
+	}()
+
+	waitDone := make(chan any, 1)
+	go func() {
+		defer func() { waitDone <- recover() }()
+		AtomicWait32At(m, 0, 0, -1)
+	}()
+
+	<-parked
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+
+	select {
+	case got := <-pollDone:
+		if _, ok := got.(*WasiExitError); !ok {
+			t.Fatalf("Poll_oneoff returned/recovered %T(%v), want *WasiExitError", got, got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Poll_oneoff deadlocked after worker trap")
+	}
+
+	select {
+	case got := <-waitDone:
+		if _, ok := got.(*WasiExitError); !ok {
+			t.Fatalf("AtomicWait recovered %T(%v), want *WasiExitError", got, got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("AtomicWait deadlocked after worker trap")
+	}
+
+	if trap := m.Threads.WaitThreads(); trap != "boom-poll-trap" {
+		t.Fatalf("WaitThreads = %v, want boom-poll-trap", trap)
+	}
+}

@@ -174,7 +174,7 @@ type mysql84Service struct {
 	disposed           bool
 	closeOnce          sync.Once
 	closeErr           error
-	guestExit          chan error
+	exitErr            error
 }
 
 var _ host.Service = (*mysql84Service)(nil)
@@ -416,7 +416,6 @@ func StartMySQL84(
 		failed:           make(chan struct{}),
 		disconnectChange: make(chan struct{}),
 		conns:            map[*serverTrackedConn]struct{}{},
-		guestExit:        make(chan error, 1),
 	}
 
 	go svc.serveTCP()
@@ -428,6 +427,7 @@ func StartMySQL84(
 		<-svc.acceptDone
 		runErr = errors.Join(runErr, maps.Close())
 		svc.mu.Lock()
+		svc.exitErr = runErr
 		if !svc.closed {
 			if runErr != nil {
 				svc.failure = runErr
@@ -442,7 +442,6 @@ func StartMySQL84(
 		}
 		svc.disposed = true
 		svc.mu.Unlock()
-		svc.guestExit <- runErr
 		close(svc.done)
 	}()
 
@@ -715,15 +714,16 @@ func (s *mysql84Service) stopGuest(ctx context.Context, cleanForSnapshot bool) e
 			}
 		}
 		select {
-		case exitErr := <-s.guestExit:
+		case <-s.done:
+			s.mu.Lock()
+			exitErr := s.exitErr
+			s.mu.Unlock()
 			if exitErr != nil {
 				if detail := s.stderrTail.String(); detail != "" {
 					exitErr = fmt.Errorf("%w\nstderr tail:\n%s", exitErr, detail)
 				}
 			}
 			s.closeErr = errors.Join(shutErr, exitErr)
-		case <-s.done:
-			s.closeErr = shutErr
 		case <-ctx.Done():
 			s.requestTerminate()
 			s.closeErr = errors.Join(shutErr, fmt.Errorf("mysql84 shutdown wait: %w", ctx.Err()))

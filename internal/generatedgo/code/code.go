@@ -26,8 +26,8 @@ func NewWithWASIReserve(wasi_snapshot_preview1 base.Wasi_snapshot_preview1Import
 	m.MemShared = true
 	m.M = unsafe.Pointer(unsafe.SliceData(m.Memory))
 	m.MaxMem = 536870912
-	m.T0 = make([]any, 28874)
-	m.G0 = int32(24065200)
+	m.T0 = make([]any, 28876)
+	m.G0 = int32(24055024)
 	m.G1 = int32(0)
 	m.G2 = int32(649)
 	m.G3 = int32(64)
@@ -92,8 +92,6 @@ func NewWithWASIReserve(wasi_snapshot_preview1 base.Wasi_snapshot_preview1Import
 	InitElemSeg_17_17(m)
 	InitElemSeg_17_18(m)
 	InitElemSeg_17_19(m)
-	InitElemSeg_17_20(m)
-	InitElemSeg_17_21(m)
 	InitElemSeg_18_0(m)
 	InitElemSeg_18_1(m)
 	InitElemSeg_18_2(m)
@@ -156,8 +154,10 @@ func NewWithWASIReserve(wasi_snapshot_preview1 base.Wasi_snapshot_preview1Import
 	InitElemSeg_18_59(m)
 	InitElemSeg_18_60(m)
 	InitElemSeg_18_61(m)
-	m.DataSegs = [][]byte{wasm2goData_data_bin[0:649], wasm2goData_data_bin[649:14750697], wasm2goData_data_bin[14750697:17640133]}
-	m.ThreadStart = Fn9549
+	InitElemSeg_18_62(m)
+	InitElemSeg_18_63(m)
+	m.DataSegs = [][]byte{wasm2goData_data_bin[0:649], wasm2goData_data_bin[649:14742601], wasm2goData_data_bin[14742601:17632037]}
+	m.ThreadStart = Fn9560
 	Fn87(m)
 	return m
 }
@@ -195,8 +195,8 @@ func NewWithMemory(wasi_snapshot_preview1 base.Wasi_snapshot_preview1Imports, en
 	m.MemShared = true
 	m.M = unsafe.Pointer(unsafe.SliceData(m.Memory))
 	m.MaxMem = uint64(len(memory))
-	m.T0 = make([]any, 28874)
-	m.G0 = int32(24065200)
+	m.T0 = make([]any, 28876)
+	m.G0 = int32(24055024)
 	m.G1 = int32(0)
 	m.G2 = int32(649)
 	m.G3 = int32(64)
@@ -261,8 +261,6 @@ func NewWithMemory(wasi_snapshot_preview1 base.Wasi_snapshot_preview1Imports, en
 	InitElemSeg_17_17(m)
 	InitElemSeg_17_18(m)
 	InitElemSeg_17_19(m)
-	InitElemSeg_17_20(m)
-	InitElemSeg_17_21(m)
 	InitElemSeg_18_0(m)
 	InitElemSeg_18_1(m)
 	InitElemSeg_18_2(m)
@@ -325,8 +323,10 @@ func NewWithMemory(wasi_snapshot_preview1 base.Wasi_snapshot_preview1Imports, en
 	InitElemSeg_18_59(m)
 	InitElemSeg_18_60(m)
 	InitElemSeg_18_61(m)
-	m.DataSegs = [][]byte{wasm2goData_data_bin[0:649], wasm2goData_data_bin[649:14750697], wasm2goData_data_bin[14750697:17640133]}
-	m.ThreadStart = Fn9549
+	InitElemSeg_18_62(m)
+	InitElemSeg_18_63(m)
+	m.DataSegs = [][]byte{wasm2goData_data_bin[0:649], wasm2goData_data_bin[649:14742601], wasm2goData_data_bin[14742601:17632037]}
+	m.ThreadStart = Fn9560
 	Fn87(m)
 	return m
 }
@@ -346,8 +346,8 @@ func NewFromSnapshot(wasi_snapshot_preview1 base.Wasi_snapshot_preview1Imports, 
 	m.MemShared = true
 	m.M = unsafe.Pointer(unsafe.SliceData(m.Memory))
 	m.MaxMem = uint64(len(memory))
-	m.T0 = make([]any, 28874)
-	m.G0 = int32(24065200)
+	m.T0 = make([]any, 28876)
+	m.G0 = int32(24055024)
 	m.G1 = int32(0)
 	m.G2 = int32(649)
 	m.G3 = int32(64)
@@ -412,8 +412,6 @@ func NewFromSnapshot(wasi_snapshot_preview1 base.Wasi_snapshot_preview1Imports, 
 	InitElemSeg_17_17(m)
 	InitElemSeg_17_18(m)
 	InitElemSeg_17_19(m)
-	InitElemSeg_17_20(m)
-	InitElemSeg_17_21(m)
 	InitElemSeg_18_0(m)
 	InitElemSeg_18_1(m)
 	InitElemSeg_18_2(m)
@@ -476,8 +474,10 @@ func NewFromSnapshot(wasi_snapshot_preview1 base.Wasi_snapshot_preview1Imports, 
 	InitElemSeg_18_59(m)
 	InitElemSeg_18_60(m)
 	InitElemSeg_18_61(m)
-	m.DataSegs = [][]byte{wasm2goData_data_bin[0:649], wasm2goData_data_bin[649:14750697], wasm2goData_data_bin[14750697:17640133]}
-	m.ThreadStart = Fn9549
+	InitElemSeg_18_62(m)
+	InitElemSeg_18_63(m)
+	m.DataSegs = [][]byte{wasm2goData_data_bin[0:649], wasm2goData_data_bin[649:14742601], wasm2goData_data_bin[14742601:17632037]}
+	m.ThreadStart = Fn9560
 	base.RestoreGlobals(m, globals)
 	return m
 }
@@ -494,13 +494,13 @@ func Start(m *base.Module) {
 	Fn89(m)
 }
 func WasmSignal(m *base.Module, l0 int32) {
-	Fn9327(m, l0)
+	Fn9329(m, l0)
 }
 func WasmSigaction(m *base.Module, l0 int32, l1 int32) int32 {
-	return Fn9335(m, l0, l1)
+	return Fn9337(m, l0, l1)
 }
 func WasiThreadStart(m *base.Module, l0 int32, l1 int32) {
-	Fn9549(m, l0, l1)
+	Fn9560(m, l0, l1)
 }
 func Memory(m *base.Module) []byte {
 	return m.Memory
