@@ -5,6 +5,8 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -251,6 +253,117 @@ class ApplicationAccount(unittest.TestCase):
 
     def test_cext(self):
         self.lifecycle(False)
+
+    def run_concurrent_logins(self, info, accounts, *, pure, cycles=25, tls_mode=False):
+        n = len(accounts)
+        counts = [0] * n
+        errors = []
+        barrier = threading.Barrier(n)
+        deadline = time.monotonic() + 30.0
+
+        def worker(idx, user, password):
+            for _ in range(cycles):
+                if time.monotonic() >= deadline:
+                    errors.append(f"worker {idx}: exceeded deadline")
+                    return
+                try:
+                    barrier.wait(timeout=10.0)
+                    params = dict(
+                        host=info["host"],
+                        port=info["port"],
+                        user=user,
+                        password=password,
+                        database=info["database"],
+                        use_pure=pure,
+                        connection_timeout=5,
+                    )
+                    if not tls_mode:
+                        params["ssl_disabled"] = True
+                    with connector.connect(**params) as conn, conn.cursor() as cur:
+                        cur.execute("SELECT CURRENT_USER(), 1")
+                        row = cur.fetchone()
+                        if row != (user + "@127.0.0.1", 1):
+                            errors.append(f"worker {idx}: unexpected row {row!r}")
+                            barrier.abort()
+                            return
+                        if tls_mode:
+                            cur.execute("SHOW SESSION STATUS LIKE 'Ssl_cipher'")
+                            if not cur.fetchone()[1]:
+                                errors.append(f"worker {idx}: missing Ssl_cipher")
+                                barrier.abort()
+                                return
+                    counts[idx] += 1
+                except Exception as exc:
+                    errors.append(f"worker {idx}: {exc!r}")
+                    barrier.abort()
+                    return
+
+        threads = [
+            threading.Thread(target=worker, args=(i, user, pw), daemon=True)
+            for i, (user, pw) in enumerate(accounts)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(max(0.0, deadline - time.monotonic()))
+        hung = sum(t.is_alive() for t in threads)
+        self.assertEqual(hung, 0, f"hung workers={hung}, counts={counts}, errors={errors[:3]}")
+        self.assertEqual(errors, [], f"errors={errors[:3]}, counts={counts}")
+        for idx, count in enumerate(counts):
+            self.assertEqual(count, cycles, f"worker {idx} completed {count}/{cycles}: counts={counts}")
+
+        # Verify a fresh connection still succeeds after the concurrent burst.
+        user0, pw0 = accounts[0]
+        params = dict(
+            host=info["host"],
+            port=info["port"],
+            user=user0,
+            password=pw0,
+            database=info["database"],
+            use_pure=pure,
+            connection_timeout=5,
+        )
+        if not tls_mode:
+            params["ssl_disabled"] = True
+        with connector.connect(**params) as conn, conn.cursor() as cur:
+            cur.execute("SELECT CURRENT_USER(), 1")
+            self.assertEqual(cur.fetchone(), (user0 + "@127.0.0.1", 1))
+
+    def test_concurrent_password_logins(self):
+        # 1. Warmed non-TLS: same account with 2 and 3 workers in both driver modes.
+        with mymem.start(user="test", password="test", database="app_test") as db:
+            info = db.connection_info()
+            for pure in (False, True):
+                for workers in (2, 3):
+                    with self.subTest(mode="same-nontls", pure=pure, workers=workers):
+                        self.run_concurrent_logins(
+                            info,
+                            [("test", "test")] * workers,
+                            pure=pure,
+                            cycles=25,
+                            tls_mode=False,
+                        )
+
+        # 2. TLS on + distinct accounts (first TLS concurrent, then warmed non-TLS concurrent).
+        with mymem.start(user="test", password="test", database="app_test", tls=True) as db:
+            info = db.connection_info()
+            distinct = [("u1", "pw-u1"), ("u2", "pw-u2"), ("u3", "pw-u3")]
+            with connector.connect(
+                host=info["host"], port=info["port"], user="root", password="",
+                database="app_test", use_pure=True, connection_timeout=5,
+            ) as root, root.cursor() as cur:
+                for u, pw in distinct:
+                    cur.execute(f"CREATE USER '{u}'@'127.0.0.1' IDENTIFIED BY '{pw}'")
+                    cur.execute(f"GRANT SELECT ON app_test.* TO '{u}'@'127.0.0.1'")
+            for pure in (False, True):
+                with self.subTest(mode="distinct-tls", pure=pure):
+                    self.run_concurrent_logins(
+                        info, distinct, pure=pure, cycles=8, tls_mode=True,
+                    )
+                with self.subTest(mode="distinct-warmed-nontls", pure=pure):
+                    self.run_concurrent_logins(
+                        info, distinct, pure=pure, cycles=25, tls_mode=False,
+                    )
 
 
 if __name__ == "__main__":

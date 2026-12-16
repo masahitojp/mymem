@@ -116,7 +116,11 @@ def main() -> None:
 \t\t\t\t\tm.Threads.trap = r
 \t\t\t\t}
 \t\t\t\tm.Threads.trapMu.Unlock()
-\t\t\t\tm.Threads.stop(r)
+\t\t\t\tif w, ok := m.Wasi_snapshot_preview1.(*WasiStubs); ok {
+\t\t\t\t\tw.Terminate(m)
+\t\t\t\t} else {
+\t\t\t\t\tm.Threads.stop(r)
+\t\t\t\t}
 \t\t\t}"""
     if trap_after not in text:
         if text.count(trap_before) != 1:

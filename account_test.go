@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -395,5 +396,131 @@ func TestLocalInfile(t *testing.T) {
 			t.Fatal("missed prewarmed fork")
 		}
 		checkLocalInfile(t, child.DSN(), true, nil)
+	}
+}
+
+func TestConcurrentApplicationAccountLogins(t *testing.T) {
+	if testing.Short() {
+		t.Skip("MySQL E2E")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+
+	db, err := Start(ctx, Options{User: "app", Password: "sample7", Database: "app_test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// Create two additional accounts for distinct-account concurrency testing.
+	root, err := sql.Open("mysql", (&Database{info: Options{}.connectionInfo(db.info.Port)}).DSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range []string{"user_a", "user_b"} {
+		if _, err := root.ExecContext(ctx, "CREATE USER '"+u+"'@'127.0.0.1' IDENTIFIED BY 'pass-"+u+"'"); err != nil {
+			root.Close()
+			t.Fatal(err)
+		}
+		if _, err := root.ExecContext(ctx, "GRANT SELECT ON app_test.* TO '"+u+"'@'127.0.0.1'"); err != nil {
+			root.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := root.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	type cred struct{ user, pass string }
+	cases := []struct {
+		name     string
+		inMemory bool
+		creds    []cred
+	}{
+		{
+			name:     "same-account-tcp",
+			inMemory: false,
+			creds:    []cred{{"app", "sample7"}, {"app", "sample7"}, {"app", "sample7"}},
+		},
+		{
+			name:     "same-account-inmem",
+			inMemory: true,
+			creds:    []cred{{"app", "sample7"}, {"app", "sample7"}, {"app", "sample7"}},
+		},
+		{
+			name:     "distinct-accounts-tcp",
+			inMemory: false,
+			creds:    []cred{{"app", "sample7"}, {"user_a", "pass-user_a"}, {"user_b", "pass-user_b"}},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			const cyclesPerWorker = 10
+			var wg sync.WaitGroup
+			errCh := make(chan error, len(tc.creds))
+			counts := make([]int, len(tc.creds))
+
+			for i, cr := range tc.creds {
+				wg.Add(1)
+				go func(idx int, c cred) {
+					defer wg.Done()
+					cfg, err := mysql.ParseDSN(db.DSN())
+					if err != nil {
+						errCh <- err
+						return
+					}
+					cfg.User = c.user
+					cfg.Passwd = c.pass
+					cfg.AllowNativePasswords = true
+					if tc.inMemory {
+						cfg.DialFunc = db.DialContext
+					}
+					for k := 0; k < cyclesPerWorker; k++ {
+						conn, err := mysql.NewConnector(cfg)
+						if err != nil {
+							errCh <- err
+							return
+						}
+						pool := sql.OpenDB(conn)
+						pool.SetMaxIdleConns(0)
+						var gotUser string
+						var one int
+						err = pool.QueryRowContext(ctx, "SELECT CURRENT_USER(), 1").Scan(&gotUser, &one)
+						_ = pool.Close()
+						if err != nil {
+							errCh <- err
+							return
+						}
+						if gotUser != c.user+"@127.0.0.1" || one != 1 {
+							errCh <- errors.New("unexpected identity or query result: " + gotUser)
+							return
+						}
+						counts[idx]++
+					}
+				}(i, cr)
+			}
+			wg.Wait()
+			close(errCh)
+			for err := range errCh {
+				t.Fatalf("concurrent login worker failed: %v", err)
+			}
+			for i, n := range counts {
+				if n != cyclesPerWorker {
+					t.Fatalf("worker %d completed %d cycles, want %d", i, n, cyclesPerWorker)
+				}
+			}
+		})
+	}
+
+	// Verify the instance still accepts a fresh connection after the workload.
+	postDB, err := sql.Open("mysql", db.DSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer postDB.Close()
+	var gotUser string
+	if err := postDB.QueryRowContext(ctx, "SELECT CURRENT_USER()").Scan(&gotUser); err != nil || gotUser != "app@127.0.0.1" {
+		t.Fatalf("post-workload fresh login failed: user=%q err=%v", gotUser, err)
 	}
 }
