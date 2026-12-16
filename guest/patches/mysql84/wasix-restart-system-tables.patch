@@ -65,16 +65,46 @@ index 229ed11c..21c38f07 100644
      Decide whether we should create actual or target tables. For plain
      restart and initialize, we create the target tables. For the second
 diff --git a/sql/dd/impl/tables/dd_properties.cc b/sql/dd/impl/tables/dd_properties.cc
-index 72435c44..a1685529 100644
+index 72435c44..1a00b37f 100644
 --- a/sql/dd/impl/tables/dd_properties.cc
 +++ b/sql/dd/impl/tables/dd_properties.cc
-@@ -287,6 +287,29 @@ bool DD_properties::set(THD *thd, const String_type &key,
+@@ -24,6 +24,8 @@
+ #include "sql/dd/impl/tables/dd_properties.h"
+
+ #include <assert.h>
++#include <stdint.h>
++#include <cstring>
+ #include <string>
+
+ #include "my_base.h"
+@@ -287,6 +289,50 @@ bool DD_properties::set(THD *thd, const String_type &key,
    return unchecked_set(thd, key, value);
  }
 
 +#ifdef __wasi__
 +thread_local DD_properties::Restart_tables *DD_properties::restart_tables =
 +    nullptr;
++
++// The WASIX libc compares one byte at a time. Compare complete words without
++// assuming alignment or reading past either string, including on a short tail.
++static bool same_system_tables(const String_type &lhs, const String_type &rhs) {
++  const size_t size = lhs.size();
++  if (size != rhs.size()) return false;
++
++  const char *a = lhs.data();
++  const char *b = rhs.data();
++  size_t i = 0;
++  for (; size - i >= sizeof(uint64_t); i += sizeof(uint64_t)) {
++    uint64_t x, y;
++    std::memcpy(&x, a + i, sizeof(x));
++    std::memcpy(&y, b + i, sizeof(y));
++    if (x != y) return false;
++  }
++  for (; i < size; ++i) {
++    if (a[i] != b[i]) return false;
++  }
++  return true;
++}
 +
 +bool DD_properties::Restart_tables::lookup(const String_type &name,
 +                                           String_type *value) {
@@ -86,7 +116,7 @@ index 72435c44..a1685529 100644
 +                                              &exists) ||
 +      !exists)
 +    return true;
-+  if (!parsed || current != raw) {
++  if (!parsed || !same_system_tables(current, raw)) {
 +    parsed.reset(Properties::parse_properties(current.c_str()));
 +    if (!parsed) return true;
 +    raw.swap(current);

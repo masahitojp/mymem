@@ -23,6 +23,7 @@ func InitElemSeg_14_0(m *base.Module) {
 	m.T0[206] = Fn808
 	m.T0[209] = Fn752
 	m.T0[213] = Fn775
+	m.T0[224] = Fn776
 	m.T0[228] = Fn828
 	m.T0[246] = Fn761
 	m.T0[264] = Fn850
@@ -30,6 +31,7 @@ func InitElemSeg_14_0(m *base.Module) {
 	m.T0[266] = Fn849
 	m.T0[269] = Fn853
 	m.T0[270] = Fn792
+	m.T0[275] = Fn759
 	m.T0[277] = Fn783
 	m.T0[279] = Fn764
 	m.T0[282] = Fn822
@@ -262,10 +264,10 @@ func InitElemSeg_14_0(m *base.Module) {
 	m.T0[6763] = Fn12216
 	m.T0[7002] = Fn12333
 	m.T0[7009] = Fn12331
-	m.T0[7021] = Fn12243
-	m.T0[7029] = Fn12245
 }
 func InitElemSeg_14_1(m *base.Module) {
+	m.T0[7021] = Fn12243
+	m.T0[7029] = Fn12245
 	m.T0[7103] = Fn12058
 	m.T0[7107] = Fn12056
 	m.T0[7217] = Fn13135
@@ -520,10 +522,10 @@ func InitElemSeg_14_1(m *base.Module) {
 	m.T0[11780] = Fn20185
 	m.T0[11818] = Fn20172
 	m.T0[11836] = Fn20258
-	m.T0[11874] = Fn20294
-	m.T0[11922] = Fn20328
 }
 func InitElemSeg_14_2(m *base.Module) {
+	m.T0[11874] = Fn20294
+	m.T0[11922] = Fn20328
 	m.T0[11956] = Fn20370
 	m.T0[11989] = Fn20461
 	m.T0[12008] = Fn20486
@@ -778,10 +780,10 @@ func InitElemSeg_14_2(m *base.Module) {
 	m.T0[22742] = Fn52534
 	m.T0[22752] = Fn52546
 	m.T0[22769] = Fn52669
-	m.T0[22773] = Fn52814
-	m.T0[22774] = Fn52815
 }
 func InitElemSeg_14_3(m *base.Module) {
+	m.T0[22773] = Fn52814
+	m.T0[22774] = Fn52815
 	m.T0[22832] = Fn52936
 	m.T0[22889] = Fn55678
 	m.T0[22925] = Fn52989
@@ -1036,10 +1038,10 @@ func InitElemSeg_14_3(m *base.Module) {
 	m.T0[27868] = Fn64812
 	m.T0[27925] = Fn64354
 	m.T0[27959] = Fn27264
-	m.T0[27966] = Fn64295
-	m.T0[27980] = Fn64484
 }
 func InitElemSeg_14_4(m *base.Module) {
+	m.T0[27966] = Fn64295
+	m.T0[27980] = Fn64484
 	m.T0[27983] = Fn64489
 	m.T0[27985] = Fn64491
 	m.T0[27988] = Fn64502

@@ -15,11 +15,9 @@ func InitElemSeg_13_0(m *base.Module) {
 	m.T0[142] = Fn633
 	m.T0[159] = Fn671
 	m.T0[193] = Fn647
-	m.T0[224] = Fn776
 	m.T0[229] = Fn837
 	m.T0[235] = Fn758
 	m.T0[237] = Fn818
-	m.T0[275] = Fn759
 	m.T0[298] = Fn787
 	m.T0[305] = Fn770
 	m.T0[325] = Fn880
@@ -264,10 +262,10 @@ func InitElemSeg_13_0(m *base.Module) {
 	m.T0[11196] = Fn19574
 	m.T0[11198] = Fn19576
 	m.T0[11204] = Fn19582
-}
-func InitElemSeg_13_1(m *base.Module) {
 	m.T0[11206] = Fn19584
 	m.T0[11208] = Fn19586
+}
+func InitElemSeg_13_1(m *base.Module) {
 	m.T0[11213] = Fn19592
 	m.T0[11239] = Fn19621
 	m.T0[11247] = Fn19629
@@ -522,10 +520,10 @@ func InitElemSeg_13_1(m *base.Module) {
 	m.T0[21592] = Fn50494
 	m.T0[21598] = Fn50497
 	m.T0[21604] = Fn50500
-}
-func InitElemSeg_13_2(m *base.Module) {
 	m.T0[21611] = Fn50501
 	m.T0[21615] = Fn50505
+}
+func InitElemSeg_13_2(m *base.Module) {
 	m.T0[21620] = Fn50507
 	m.T0[21627] = Fn50508
 	m.T0[21632] = Fn50513
