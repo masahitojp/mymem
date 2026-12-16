@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: "verify (qualification only, no publication) or release (qualify, tag, publish, public smoke)"
+        description: "verify (qualification only), release (qualify, tag, publish, smoke), or publish-pypi (upload already-released GitHub Release wheels to PyPI)"
         type: choice
         required: true
         default: verify
-        options: [verify, release]
+        options: [verify, release, publish-pypi]
       candidate_ref:
         description: "Exact Git source commit SHA (SHA-1 or SHA-256)"
         type: string
@@ -72,11 +72,14 @@ jobs:
                 exit 1
               fi
             done
+          elif [[ "$OPERATION" == "publish-pypi" ]]; then
+            test "$(git rev-parse "refs/tags/$VERSION^{commit}")" = "$CANDIDATE_REF"
           fi
 
   qualify-and-build:
     name: Qualify & build (${{ matrix.platform }})
     needs: validate-candidate
+    if: inputs.operation != 'publish-pypi'
     strategy:
       fail-fast: false
       matrix:
@@ -283,6 +286,37 @@ jobs:
         run: |
           mkdir -p pypi-dist
           cp dist/mymem-*.whl pypi-dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: pypi-dist/
+
+  publish-pypi-existing:
+    name: Publish existing release wheels to PyPI (OIDC)
+    needs: validate-candidate
+    if: inputs.operation == 'publish-pypi'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: pypi
+      url: https://pypi.org/p/mymem
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Download and verify wheels from GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p pypi-dist
+          gh release download "$VERSION" --repo "$GITHUB_REPOSITORY" \
+            --pattern 'mymem-*.whl' --pattern 'SHA256SUMS' --dir pypi-dist
+          cd pypi-dist
+          test "$(ls -1 mymem-*.whl | wc -l)" -eq 4
+          grep '\.whl$' SHA256SUMS | sha256sum -c
+          rm -f SHA256SUMS
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: pypi-dist/
