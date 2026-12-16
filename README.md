@@ -155,6 +155,83 @@ defer mysql.DeregisterLocalFile("items.csv")
 // Use db.DSN() to create the table and load 'items.csv' as above.
 ```
 
+## Isolate pytest tests with `@pytest.mark.shadow_mysql`
+
+Keep your application's normal `mysql.connector.connect()` call. The bundled
+pytest plugin prepares a database once per session (once per worker with
+xdist), takes a snapshot, and routes each marked test to a fresh fork.
+Committed changes stay in that test's fork.
+
+Install mymem, pytest and the driver in a virtual environment. On macOS, use
+CPython 3.11 with OpenSSL 3.
+
+```sh
+python -m pip install --pre mymem
+python -m pip install pytest "mysql-connector-python>=9,<27"
+```
+
+In `pytest.ini`, register one test endpoint without credentials. Match the
+host, port and database used by the application. Set the driver explicitly
+because the plugin defaults to PyMySQL.
+
+```ini
+[pytest]
+mymem_route_profiles =
+    app = db.example.invalid:3306/app_test
+mymem_route_drivers = mysql.connector
+```
+
+In `conftest.py`, choose the same database name and return a setup function
+from `mymem_prepare`. Use the source database's connection details for setup.
+Commit any seed data and close all connections before the function returns.
+
+```python
+import mysql.connector
+import pytest
+
+
+@pytest.fixture(scope="session")
+def mymem_options():
+    return dict(user="app", password="sample7", database="app_test")
+
+
+@pytest.fixture(scope="session")
+def mymem_prepare():
+    def prepare(db):
+        with mysql.connector.connect(**db.connection_info()) as conn:
+            with conn.cursor() as cur:
+                cur.execute("CREATE TABLE items (id INT PRIMARY KEY, label VARCHAR(20))")
+
+    return prepare
+```
+
+Save this as `test_items.py` and run `python -m pytest -q`. Both cases can
+commit the same primary key because each starts with the empty table.
+
+```python
+import mysql.connector
+import pytest
+
+
+@pytest.mark.shadow_mysql
+@pytest.mark.parametrize("value", ["first", "second"])
+def test_insert(value):
+    with mysql.connector.connect(
+        host="db.example.invalid", port=3306, database="app_test",
+        user="app", password="sample7",
+    ) as conn:
+        with conn.cursor() as cur:
+            cur.execute("INSERT INTO items VALUES (1, %s)", (value,))
+            conn.commit()
+            cur.execute("SELECT label FROM items")
+            assert cur.fetchall() == [(value,)]
+```
+
+Use `pytestmark = pytest.mark.shadow_mysql` to mark an entire module.
+Open new, unpooled connections inside each test. The marker takes no
+arguments. Connections to other hosts or ports are unaffected, so keep
+your application configured for testing.
+
 ## Repository layout
 
 - Root Go module (`github.com/masahitojp/mymem`): guest-free public Go API
