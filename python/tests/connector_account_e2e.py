@@ -368,89 +368,119 @@ class ApplicationAccount(unittest.TestCase):
                     )
 
     def test_client_tcp_disconnect_keeps_instance_healthy(self):
-        large_result_sql = (
-            "WITH RECURSIVE seq(n) AS ("
-            "SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 500"
-            ") "
-            "SELECT REPEAT('a', 4096) FROM seq a "
-            "CROSS JOIN (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4) b"
-        )
-        linger_reset = struct.pack("ii", 1, 0)
-
+        script = str(Path(__file__).resolve())
         for pure in (False, True):
             for mode in ("normal_close", "handshake_abort", "result_delivery_abort"):
                 with self.subTest(pure=pure, mode=mode):
-                    deadline = time.monotonic() + 60.0
-                    with mymem.start() as db:
-                        info = db.connection_info()
-                        params = dict(
-                            host=info["host"],
-                            port=info["port"],
-                            user=info["user"],
-                            password=info["password"],
-                            database=info["database"],
-                            use_pure=pure,
-                            connection_timeout=3,
-                            ssl_disabled=True,
+                    try:
+                        proc = subprocess.run(
+                            [sys.executable, script, "--tcp-disconnect-case", mode, "1" if pure else "0"],
+                            timeout=60,
+                            capture_output=True,
+                            text=True,
+                            check=False,
                         )
-                        held = connector.connect(**params)
-                        try:
-                            with held.cursor() as cur:
-                                cur.execute("SELECT CONNECTION_ID()")
-                                held_id = cur.fetchone()[0]
-                                cur.execute("SET @py_tcp_marker = 'alive'")
+                    except subprocess.TimeoutExpired as exc:
+                        self.fail(
+                            f"tcp disconnect case timed out (pure={pure}, mode={mode}): "
+                            f"stdout={exc.stdout!r} stderr={exc.stderr!r}"
+                        )
+                    if proc.returncode != 0:
+                        self.fail(
+                            f"tcp disconnect case failed (pure={pure}, mode={mode}, rc={proc.returncode}): "
+                            f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+                        )
 
-                            if mode == "normal_close":
-                                with connector.connect(**params) as ctrl, ctrl.cursor() as cur:
-                                    cur.execute("SELECT 1")
-                                    self.assertEqual(cur.fetchone(), (1,))
-                            elif mode == "handshake_abort":
-                                for _ in range(5):
-                                    sock = socket.create_connection((info["host"], info["port"]), timeout=3)
-                                    try:
-                                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger_reset)
-                                    finally:
-                                        sock.close()
-                            elif mode == "result_delivery_abort":
-                                abort_conn = connector.connect(**params)
-                                try:
-                                    cur = abort_conn.cursor(buffered=False)
-                                    cur.execute(large_result_sql)
-                                    first = cur.fetchone()
-                                    self.assertIsNotNone(first)
-                                    if pure:
-                                        raw_sock = abort_conn._socket.sock
-                                        raw_sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger_reset)
-                                        raw_sock.close()
-                                    else:
-                                        abort_conn.disconnect()
-                                finally:
-                                    try:
-                                        abort_conn.close()
-                                    except Exception:
-                                        pass
 
-                            self.assertLess(time.monotonic(), deadline, f"{mode} exceeded outer deadline")
+def _run_tcp_disconnect_case(mode, pure):
+    large_result_sql = (
+        "WITH RECURSIVE seq(n) AS ("
+        "SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 500"
+        ") "
+        "SELECT REPEAT('a', 4096) FROM seq a "
+        "CROSS JOIN (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4) b"
+    )
+    # Winsock LINGER uses two u_short fields ("HH"); POSIX struct linger uses two int fields ("ii").
+    linger_reset = struct.pack("HH" if sys.platform == "win32" else "ii", 1, 0)
 
-                            # The held session must retain its exact connection ID and session state.
-                            with held.cursor() as cur:
-                                cur.execute("SELECT CONNECTION_ID(), @py_tcp_marker, 1")
-                                self.assertEqual(cur.fetchone(), (held_id, "alive", 1))
+    with mymem.start() as db:
+        info = db.connection_info()
+        params = dict(
+            host=info["host"],
+            port=info["port"],
+            user=info["user"],
+            password=info["password"],
+            database=info["database"],
+            use_pure=pure,
+            connection_timeout=3,
+            ssl_disabled=True,
+        )
+        held = connector.connect(**params)
+        try:
+            with held.cursor() as cur:
+                cur.execute("SELECT CONNECTION_ID()")
+                held_id = cur.fetchone()[0]
+                cur.execute("SET @py_tcp_marker = 'alive'")
 
-                            # A genuinely new connection must also succeed on the same instance.
-                            with connector.connect(**params) as fresh, fresh.cursor() as cur:
-                                cur.execute("SELECT CONNECTION_ID(), 1")
-                                fresh_id, one = cur.fetchone()
-                                self.assertNotEqual(fresh_id, held_id)
-                                self.assertEqual(one, 1)
-                        finally:
-                            held.close()
+            if mode == "normal_close":
+                with connector.connect(**params) as ctrl, ctrl.cursor() as cur:
+                    cur.execute("SELECT 1")
+                    row = cur.fetchone()
+                    if row != (1,):
+                        raise AssertionError(f"normal_close SELECT 1 = {row!r}, want (1,)")
+            elif mode == "handshake_abort":
+                for _ in range(5):
+                    sock = socket.create_connection((info["host"], info["port"]), timeout=3)
+                    try:
+                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger_reset)
+                    finally:
+                        sock.close()
+            elif mode == "result_delivery_abort":
+                abort_conn = connector.connect(**params)
+                try:
+                    cur = abort_conn.cursor(buffered=False)
+                    cur.execute(large_result_sql)
+                    first = cur.fetchone()
+                    if first is None:
+                        raise AssertionError("expected at least one row before result_delivery_abort")
+                    if pure:
+                        raw_sock = abort_conn._socket.sock
+                        raw_sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger_reset)
+                        raw_sock.close()
+                    else:
+                        abort_conn.disconnect()
+                finally:
+                    try:
+                        abort_conn.close()
+                    except Exception:
+                        pass
+            else:
+                raise ValueError(f"unknown mode: {mode}")
 
-                        remaining = max(1.0, deadline - time.monotonic())
-                        db.wait_disconnected(timeout=min(10.0, remaining))
-                    self.assertLess(time.monotonic(), deadline, f"{mode} cleanup exceeded outer deadline")
+            # The held session must retain its exact connection ID and session state.
+            with held.cursor() as cur:
+                cur.execute("SELECT CONNECTION_ID(), @py_tcp_marker, 1")
+                got = cur.fetchone()
+                if got != (held_id, "alive", 1):
+                    raise AssertionError(f"held session = {got!r}, want {(held_id, 'alive', 1)!r}")
+
+            # A genuinely new connection must also succeed on the same instance.
+            with connector.connect(**params) as fresh, fresh.cursor() as cur:
+                cur.execute("SELECT CONNECTION_ID(), 1")
+                fresh_id, one = cur.fetchone()
+                if fresh_id == held_id or one != 1:
+                    raise AssertionError(
+                        f"fresh session = {(fresh_id, one)!r}, want distinct ID from {held_id} and 1"
+                    )
+        finally:
+            held.close()
+
+        db.wait_disconnected(timeout=10.0)
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[1] == "--tcp-disconnect-case":
+        _run_tcp_disconnect_case(sys.argv[2], sys.argv[3] == "1")
+        sys.exit(0)
     result = unittest.main(exit=False, verbosity=2).result
     sys.exit(not result.wasSuccessful() or bool(result.skipped) or result.testsRun < 2)
