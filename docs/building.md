@@ -41,6 +41,14 @@ initialization support. In the optimized translation, check `log_sys_init`
 for both full zero fills and no second per-slot store pass. Run
 `go test -count=3 -run '^TestMySQL84RedoRestart$' .` after translation.
 
+`wasix-dd-static-option-keys.patch` depends on the clean restart scope in
+`wasix-restart-system-tables.patch`. When updating MySQL, verify that the
+three `default_valid_option_keys` sets are still static and immutable, and
+that `Properties_impl` accesses the active set for every key check. Builds
+with `EXTRA_CODE_FOR_UNIT_TESTING` must keep mutable, owned sets. After
+translation, check that the restart path avoids rebuilding those sets and run
+`go test -count=3 -run '^TestMySQL84ConcurrentRestartMetadata$' .`.
+
 ## 3. Translate into `internal/generatedgo/code`
 
 ```bash

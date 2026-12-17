@@ -63,6 +63,7 @@ def main() -> None:
     run("wasix-fast-dd-restart.py")
     for patch in (
         "wasix-restart-system-tables.patch",
+        "wasix-dd-static-option-keys.patch",
         "wasix-master-shutdown.patch",
         "wasix-purge-startup.patch",
         "wasix-redo-link-init.patch",

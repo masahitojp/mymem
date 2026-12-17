@@ -69,6 +69,11 @@ Go caller (DialContext -> buffered in-memory pipe, zero OS TCP)
   Each lookup still fetches the current value and checks its length and every
   byte before reuse. The WASIX guest compares complete eight-byte chunks and
   then any remaining bytes. A mismatch triggers a fresh parse.
+  Outside that lookup, table, column and index options created by the same
+  restart thread can refer to their guest's immutable sets of permitted key
+  names. Clones retain those references, not pointers to the source object.
+  Option values and non-static key sets remain independently owned, and key
+  validation is unchanged.
 - **Disposable `Close()`**: Non-snapshot instances terminate cooperatively via
   `WasiStubs.Terminate(module)`, unwinding parked WASI/futex/poll waits in
   sub-millisecond time while still joining all guest goroutines cleanly.

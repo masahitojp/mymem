@@ -1,0 +1,163 @@
+diff --git a/sql/dd/impl/properties_impl.h b/sql/dd/impl/properties_impl.h
+index a158f613..ab25381e 100644
+--- a/sql/dd/impl/properties_impl.h
++++ b/sql/dd/impl/properties_impl.h
+@@ -82,12 +82,36 @@ class Properties_impl : public Properties {
+   /* Set containing the valid keys. An empty set means any key is valid. */
+   std::set<String_type> m_keys;
+
++#if defined(__wasi__) && defined(__wasm32__) && !defined(EXTRA_CODE_FOR_UNIT_TESTING)
++  // Only guest-static option names may outlive their source object. Clones
++  // still own their values and any non-static keys, never a pointer to m_keys.
++  const std::set<String_type> *m_static_keys{nullptr};
++  static bool use_restart_option_keys();
++#endif
++
+  public:
+   Properties_impl() = default;
+
+   /* Constructor accepting a set of valid keys. */
+   Properties_impl(const std::set<String_type> &keys) : m_keys(keys) {}
+
++  // A reference template argument rules out borrowing a temporary or local set.
++  template <const std::set<String_type> &Keys>
++  struct Static_option_keys {};
++
++  template <const std::set<String_type> &Keys>
++  explicit Properties_impl(Static_option_keys<Keys>)
++#if defined(__wasi__) && defined(__wasm32__) && !defined(EXTRA_CODE_FOR_UNIT_TESTING)
++  {
++    if (use_restart_option_keys())
++      m_static_keys = &Keys;
++    else
++      m_keys = Keys;
++  }
++#else
++      : Properties_impl(Keys) {}
++#endif
++
+   virtual const Properties_impl *impl() const { return this; }
+
+   iterator begin() override { return m_map.begin(); }
+@@ -105,7 +129,12 @@ class Properties_impl : public Properties {
+   void clear() override { return m_map.clear(); }
+
+   bool valid_key(const String_type &key) const override {
+-    return (m_keys.empty() || m_keys.find(key) != m_keys.end());
++#if defined(__wasi__) && defined(__wasm32__) && !defined(EXTRA_CODE_FOR_UNIT_TESTING)
++    const auto &keys = m_static_keys ? *m_static_keys : m_keys;
++#else
++    const auto &keys = m_keys;
++#endif
++    return keys.empty() || keys.find(key) != keys.end();
+   }
+
+   bool exists(const String_type &key) const override {
+diff --git a/sql/dd/impl/tables/dd_properties.cc b/sql/dd/impl/tables/dd_properties.cc
+index 1a00b37f..8ce1a1a7 100644
+--- a/sql/dd/impl/tables/dd_properties.cc
++++ b/sql/dd/impl/tables/dd_properties.cc
+@@ -23,6 +23,12 @@
+
+ #include "sql/dd/impl/tables/dd_properties.h"
+
++#ifdef __wasi__
++#include "scope_guard.h"
++#include "sql/current_thd.h"
++#include "sql/dd/impl/properties_impl.h"
++#endif
++
+ #include <assert.h>
+ #include <stdint.h>
+ #include <cstring>
+@@ -316,6 +322,8 @@ static bool same_system_tables(const String_type &lhs, const String_type &rhs) {
+
+ bool DD_properties::Restart_tables::lookup(const String_type &name,
+                                            String_type *value) {
++  Variable_scope_guard restore_lookup(in_lookup);
++  in_lookup = true;
+   // Keep the original lookup and error path. Reuse only a byte-identical
+   // outer property; nested table/index/column metadata is still read normally.
+   String_type current;
+@@ -365,4 +373,12 @@ bool DD_properties::remove(THD *thd, const String_type &key) {
+ }
+
+ }  // namespace tables
++
++#if defined(__wasi__) && defined(__wasm32__) && !defined(EXTRA_CODE_FOR_UNIT_TESTING)
++bool Properties_impl::use_restart_option_keys() {
++  const auto *scope = tables::DD_properties::restart_tables;
++  return scope && !scope->in_lookup && scope->owner == current_thd;
++}
++#endif
++
+ }  // namespace dd
+diff --git a/sql/dd/impl/tables/dd_properties.h b/sql/dd/impl/tables/dd_properties.h
+index 919f676a..db2175bc 100644
+--- a/sql/dd/impl/tables/dd_properties.h
++++ b/sql/dd/impl/tables/dd_properties.h
+@@ -53,6 +53,7 @@ class DD_properties : public Object_table_impl {
+     THD *owner;
+     String_type raw;
+     std::unique_ptr<Properties> parsed;
++    bool in_lookup{false};
+
+     bool lookup(const String_type &name, String_type *value);
+   };
+diff --git a/sql/dd/impl/types/abstract_table_impl.cc b/sql/dd/impl/types/abstract_table_impl.cc
+index c1037087..f13a99c9 100644
+--- a/sql/dd/impl/types/abstract_table_impl.cc
++++ b/sql/dd/impl/types/abstract_table_impl.cc
+@@ -101,7 +101,7 @@ Abstract_table_impl::Abstract_table_impl()
+       m_created(0),
+       m_last_altered(0),
+       m_hidden(HT_VISIBLE),
+-      m_options(default_valid_option_keys),
++      m_options(Properties_impl::Static_option_keys<default_valid_option_keys>{}),
+       m_columns(),
+       m_schema_id(INVALID_OBJECT_ID) {}
+
+diff --git a/sql/dd/impl/types/column_impl.cc b/sql/dd/impl/types/column_impl.cc
+index 5e4c9910..2b7937c8 100644
+--- a/sql/dd/impl/types/column_impl.cc
++++ b/sql/dd/impl/types/column_impl.cc
+@@ -90,7 +90,7 @@ Column_impl::Column_impl()
+       m_has_no_default(false),
+       m_default_value_null(true),
+       m_default_value_utf8_null(true),
+-      m_options(default_valid_option_keys),
++      m_options(Properties_impl::Static_option_keys<default_valid_option_keys>{}),
+       m_se_private_data(),
+       m_table(nullptr),
+       m_elements(),
+@@ -116,7 +116,7 @@ Column_impl::Column_impl(Abstract_table_impl *table)
+       m_has_no_default(false),
+       m_default_value_null(true),
+       m_default_value_utf8_null(true),
+-      m_options(default_valid_option_keys),
++      m_options(Properties_impl::Static_option_keys<default_valid_option_keys>{}),
+       m_se_private_data(),
+       m_table(table),
+       m_elements(),
+diff --git a/sql/dd/impl/types/index_impl.cc b/sql/dd/impl/types/index_impl.cc
+index 6c06e3e5..9d533b39 100644
+--- a/sql/dd/impl/types/index_impl.cc
++++ b/sql/dd/impl/types/index_impl.cc
+@@ -76,7 +76,7 @@ Index_impl::Index_impl()
+     : m_hidden(false),
+       m_is_generated(false),
+       m_ordinal_position(0),
+-      m_options(default_valid_option_keys),
++      m_options(Properties_impl::Static_option_keys<default_valid_option_keys>{}),
+       m_se_private_data(),
+       m_type(IT_MULTIPLE),
+       m_algorithm(IA_BTREE),
+@@ -90,7 +90,7 @@ Index_impl::Index_impl(Table_impl *table)
+     : m_hidden(false),
+       m_is_generated(false),
+       m_ordinal_position(0),
+-      m_options(default_valid_option_keys),
++      m_options(Properties_impl::Static_option_keys<default_valid_option_keys>{}),
+       m_se_private_data(),
+       m_type(IT_MULTIPLE),
+       m_algorithm(IA_BTREE),
