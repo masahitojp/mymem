@@ -31,9 +31,15 @@ func TestMySQL84ConcurrentRestartMetadata(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer seed.Close()
-			if _, err := seed.ExecContext(ctx, "CREATE TABLE restart_meta (id "+typ+" PRIMARY KEY) ENGINE=InnoDB"); err != nil {
+			if _, err := seed.ExecContext(ctx, `CREATE TABLE restart_meta (
+				id `+typ+` PRIMARY KEY,
+				kind ENUM('`+typ+`','other') NOT NULL DEFAULT '`+typ+`',
+				flags BIT(5) NOT NULL DEFAULT b'10101',
+				KEY by_kind (kind) COMMENT '`+typ+`' INVISIBLE
+			) ENGINE=InnoDB ROW_FORMAT=DYNAMIC`); err != nil {
 				t.Fatal(err)
 			}
+			wantDDL := restartTableDDL(t, ctx, seed)
 			if err := seed.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -46,13 +52,22 @@ func TestMySQL84ConcurrentRestartMetadata(t *testing.T) {
 			}
 			defer snap.Close()
 			for range 2 {
-				checkRestartMetadata(t, ctx, snap, typ)
+				checkRestartMetadata(t, ctx, snap, typ, wantDDL)
 			}
 		})
 	}
 }
 
-func checkRestartMetadata(t *testing.T, ctx context.Context, snap *mymem.Snapshot, typ string) {
+func restartTableDDL(t *testing.T, ctx context.Context, db *sql.DB) string {
+	t.Helper()
+	var name, ddl string
+	if err := db.QueryRowContext(ctx, "SHOW CREATE TABLE restart_meta").Scan(&name, &ddl); err != nil {
+		t.Fatal(err)
+	}
+	return ddl
+}
+
+func checkRestartMetadata(t *testing.T, ctx context.Context, snap *mymem.Snapshot, typ, wantDDL string) {
 	t.Helper()
 	child, err := snap.Fork(ctx)
 	if err != nil {
@@ -70,7 +85,19 @@ func checkRestartMetadata(t *testing.T, ctx context.Context, snap *mymem.Snapsho
 	if err != nil || got != typ || key != "PRI" {
 		t.Fatalf("id = %s %s, want %s PRI: %v", got, key, typ, err)
 	}
-	if _, err := conn.ExecContext(ctx, "ALTER TABLE restart_meta ADD COLUMN child_only INT"); err != nil {
+	if ddl := restartTableDDL(t, ctx, conn); ddl != wantDDL {
+		t.Fatalf("restarted definition:\n%s\nwant:\n%s", ddl, wantDDL)
+	}
+	if _, err := conn.ExecContext(ctx, "INSERT INTO restart_meta (id) VALUES (1)"); err != nil {
+		t.Fatal(err)
+	}
+	var kind string
+	var flags int
+	err = conn.QueryRowContext(ctx, "SELECT kind, flags+0 FROM restart_meta WHERE id=1").Scan(&kind, &flags)
+	if err != nil || kind != typ || flags != 21 {
+		t.Fatalf("defaults = %s %d, want %s 21: %v", kind, flags, typ, err)
+	}
+	if _, err := conn.ExecContext(ctx, "ALTER TABLE restart_meta ADD COLUMN child_only INT, ALTER INDEX by_kind VISIBLE"); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -238,6 +238,8 @@ func InitElemSeg_18_61(m *base.Module)
 func InitElemSeg_18_62(m *base.Module)
 //go:linkname InitElemSeg_18_63 github.com/masahitojp/mymem/internal/generatedgo/code/p18.InitElemSeg_18_63
 func InitElemSeg_18_63(m *base.Module)
+//go:linkname InitElemSeg_18_64 github.com/masahitojp/mymem/internal/generatedgo/code/p18.InitElemSeg_18_64
+func InitElemSeg_18_64(m *base.Module)
 //go:linkname InitElemSeg_18_7 github.com/masahitojp/mymem/internal/generatedgo/code/p18.InitElemSeg_18_7
 func InitElemSeg_18_7(m *base.Module)
 //go:linkname InitElemSeg_18_8 github.com/masahitojp/mymem/internal/generatedgo/code/p18.InitElemSeg_18_8
