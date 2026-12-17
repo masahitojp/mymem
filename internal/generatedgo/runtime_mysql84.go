@@ -227,6 +227,7 @@ func runGuestSync(
 	if bridge != nil {
 		cfg.NetAccess = func(string) bool { return true }
 		cfg.Resolve = loopbackResolveAllowed
+		cfg.TakeSignal = base.IgnoreSIGPIPE
 	}
 	wasi := base.NewWASI(cfg)
 	if bridge != nil {

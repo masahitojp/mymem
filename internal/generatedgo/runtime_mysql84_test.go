@@ -2,18 +2,23 @@ package generatedgo
 
 import (
 	"context"
+	"database/sql"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 	"unsafe"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/masahitojp/mymem/internal/generatedgo/code/base"
+	"github.com/masahitojp/mymem/internal/host"
 )
 
 // startSyntheticTrapService creates a mysql84Service backed by a real TCP
@@ -244,4 +249,353 @@ func TestStopGuestDeterministicallyPreservesExitErr(t *testing.T) {
 			t.Fatalf("iter %d: Close() = %v, want error containing %q", i, err, want)
 		}
 	}
+}
+
+type epipeInjectConn struct {
+	net.Conn
+	armNextWrite atomic.Bool
+	injected     atomic.Bool
+}
+
+func (c *epipeInjectConn) Write(p []byte) (int, error) {
+	if c.armNextWrite.CompareAndSwap(true, false) {
+		c.injected.Store(true)
+		_ = c.Conn.Close()
+		return 0, syscall.EPIPE
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *epipeInjectConn) CloseRead() error {
+	if sh, ok := c.Conn.(interface{ CloseRead() error }); ok {
+		return sh.CloseRead()
+	}
+	return nil
+}
+
+func (c *epipeInjectConn) CloseWrite() error {
+	if sh, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return sh.CloseWrite()
+	}
+	return nil
+}
+
+func openInjectedTestDB(
+	svc *mysql84Service,
+	armOnConnect bool,
+) (*sql.DB, func() *epipeInjectConn, error) {
+	var current atomic.Pointer[epipeInjectConn]
+	cfg := mysql.NewConfig()
+	cfg.User = "root"
+	cfg.Passwd = ""
+	cfg.Net = "tcp"
+	cfg.Addr = net.JoinHostPort("127.0.0.1", strconv.Itoa(svc.port))
+	cfg.DBName = "test"
+	cfg.Timeout = 5 * time.Second
+	cfg.ReadTimeout = 5 * time.Second
+	cfg.WriteTimeout = 5 * time.Second
+	cfg.Logger = discardMySQLLogger{}
+	cfg.DialFunc = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := svc.admitActive(); err != nil {
+			return nil, err
+		}
+		localAddr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: svc.port}
+		remoteAddr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: allocVirtualPort()}
+		client, server := base.NewBufferedPipe(localAddr, remoteAddr)
+		inj := &epipeInjectConn{Conn: server}
+		if armOnConnect {
+			inj.armNextWrite.Store(true)
+		}
+		current.Store(inj)
+		wrapped := &serverTrackedConn{
+			Conn: inj,
+			svc:  svc,
+		}
+		svc.registerConn(wrapped)
+		if err := svc.bridge.Listener().Enqueue(wrapped); err != nil {
+			_ = wrapped.Close()
+			_ = client.Close()
+			return nil, &host.Rejected{Code: "closed", Message: "mysql84 service closed"}
+		}
+		return client, nil
+	}
+	connector, err := mysql.NewConnector(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	db := sql.OpenDB(connector)
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	return db, current.Load, nil
+}
+
+func waitServiceDisconnected(ctx context.Context, svc *mysql84Service) error {
+	for {
+		active, ch, failed, done := svc.DisconnectState()
+		if active == 0 {
+			return nil
+		}
+		select {
+		case <-ch:
+		case <-failed:
+			return fmt.Errorf("service failed while waiting for disconnect: %v", svc.Failure())
+		case <-done:
+			return fmt.Errorf("service exited while waiting for disconnect: %v", svc.Failure())
+		case <-ctx.Done():
+			return fmt.Errorf("timed out waiting for active=%d to reach 0: %w", active, ctx.Err())
+		}
+	}
+}
+
+func TestClientBrokenPipeIsolatesSession(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real MySQL 8.4 broken-pipe regression in -short mode")
+	}
+
+	cases := []struct {
+		name string
+		mode string
+	}{
+		{name: "normal_close", mode: "normal"},
+		{name: "greeting_write_epipe", mode: "greeting"},
+		{name: "result_write_epipe", mode: "result"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+			defer cancel()
+
+			rawSvc, err := StartMySQL84(ctx, nil, 0, io.Discard, host.StartOptions{})
+			if err != nil {
+				t.Fatalf("StartMySQL84: %v", err)
+			}
+			svc := rawSvc.(*mysql84Service)
+			closed := false
+			defer func() {
+				if !closed {
+					closeCtx, closeCancel := context.WithTimeout(context.Background(), 15*time.Second)
+					defer closeCancel()
+					_ = svc.Close(closeCtx)
+				}
+			}()
+
+			// Open a pinned independent session and store session-local state.
+			heldDB, err := sql.Open("mysql", fmt.Sprintf("root:@tcp(127.0.0.1:%d)/test?timeout=5s&readTimeout=5s&writeTimeout=5s", svc.Port()))
+			if err != nil {
+				t.Fatalf("open heldDB: %v", err)
+			}
+			heldDB.SetMaxOpenConns(1)
+			defer heldDB.Close()
+
+			heldConn, err := heldDB.Conn(ctx)
+			if err != nil {
+				t.Fatalf("heldDB.Conn: %v", err)
+			}
+			defer heldConn.Close()
+
+			var heldID uint64
+			if err := heldConn.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&heldID); err != nil {
+				t.Fatalf("held CONNECTION_ID: %v", err)
+			}
+			if _, err := heldConn.ExecContext(ctx, "SET @mymem_session_marker = 'alive'"); err != nil {
+				t.Fatalf("held SET marker: %v", err)
+			}
+
+			// Exercise the target connection path.
+			testDB, getInj, err := openInjectedTestDB(svc, tc.mode == "greeting")
+			if err != nil {
+				t.Fatalf("openInjectedTestDB: %v", err)
+			}
+
+			opCtx, opCancel := context.WithTimeout(ctx, 10*time.Second)
+			switch tc.mode {
+			case "normal":
+				var one int
+				if err := testDB.QueryRowContext(opCtx, "SELECT 1").Scan(&one); err != nil || one != 1 {
+					opCancel()
+					_ = testDB.Close()
+					t.Fatalf("control SELECT 1: val=%d err=%v", one, err)
+				}
+				if inj := getInj(); inj == nil || inj.injected.Load() {
+					opCancel()
+					_ = testDB.Close()
+					t.Fatalf("control unexpectedly injected EPIPE (inj=%v)", inj)
+				}
+			case "greeting":
+				pingErr := testDB.PingContext(opCtx)
+				if pingErr == nil {
+					opCancel()
+					_ = testDB.Close()
+					t.Fatal("greeting EPIPE was unexpectedly swallowed; client PingContext succeeded")
+				}
+				if inj := getInj(); inj == nil || !inj.injected.Load() {
+					opCancel()
+					_ = testDB.Close()
+					t.Fatalf("greeting EPIPE was not reached (inj=%v, pingErr=%v)", inj, pingErr)
+				}
+			case "result":
+				testConn, err := testDB.Conn(opCtx)
+				if err != nil {
+					opCancel()
+					_ = testDB.Close()
+					t.Fatalf("result testDB.Conn: %v", err)
+				}
+				if err := testConn.PingContext(opCtx); err != nil {
+					opCancel()
+					_ = testConn.Close()
+					_ = testDB.Close()
+					t.Fatalf("result pre-query ping: %v", err)
+				}
+				inj := getInj()
+				if inj == nil {
+					opCancel()
+					_ = testConn.Close()
+					_ = testDB.Close()
+					t.Fatal("result injector handle is nil")
+				}
+				inj.armNextWrite.Store(true)
+				var payload string
+				queryErr := testConn.QueryRowContext(opCtx, "SELECT REPEAT('x', 4096)").Scan(&payload)
+				_ = testConn.Close()
+				if queryErr == nil {
+					opCancel()
+					_ = testDB.Close()
+					t.Fatal("result EPIPE was unexpectedly swallowed; query succeeded")
+				}
+				if !inj.injected.Load() {
+					opCancel()
+					_ = testDB.Close()
+					t.Fatalf("result EPIPE was not reached (queryErr=%v)", queryErr)
+				}
+			}
+			opCancel()
+			_ = testDB.Close()
+
+			// The service must remain healthy with no recorded failure.
+			if fail := svc.Failure(); fail != nil {
+				t.Fatalf("service failed after %s: %v", tc.name, fail)
+			}
+
+			// The pinned session must retain its exact CONNECTION_ID and session state.
+			var gotID uint64
+			var marker string
+			var one int
+			if err := heldConn.QueryRowContext(ctx, "SELECT CONNECTION_ID(), @mymem_session_marker, 1").Scan(&gotID, &marker, &one); err != nil {
+				t.Fatalf("held session query after %s: %v (svc.Failure=%v)", tc.name, err, svc.Failure())
+			}
+			if gotID != heldID || marker != "alive" || one != 1 {
+				t.Fatalf("held session state = (%d, %q, %d), want (%d, %q, 1)", gotID, marker, one, heldID, "alive")
+			}
+
+			// A genuinely new connection must also succeed on the same instance.
+			newDB, err := sql.Open("mysql", fmt.Sprintf("root:@tcp(127.0.0.1:%d)/test?timeout=5s&readTimeout=5s&writeTimeout=5s", svc.Port()))
+			if err != nil {
+				t.Fatalf("open newDB: %v", err)
+			}
+			newDB.SetMaxOpenConns(1)
+			var newID uint64
+			var newOne int
+			if err := newDB.QueryRowContext(ctx, "SELECT CONNECTION_ID(), 1").Scan(&newID, &newOne); err != nil {
+				_ = newDB.Close()
+				t.Fatalf("new session query after %s: %v (svc.Failure=%v)", tc.name, err, svc.Failure())
+			}
+			if newID == heldID || newOne != 1 {
+				_ = newDB.Close()
+				t.Fatalf("new session = (%d, %d), want distinct ID from %d and 1", newID, newOne, heldID)
+			}
+
+			// Close all clients and verify bounded disconnect accounting + clean teardown.
+			if err := newDB.Close(); err != nil {
+				t.Fatalf("newDB.Close: %v", err)
+			}
+			if err := heldConn.Close(); err != nil {
+				t.Fatalf("heldConn.Close: %v", err)
+			}
+			if err := heldDB.Close(); err != nil {
+				t.Fatalf("heldDB.Close: %v", err)
+			}
+
+			waitCtx, waitCancel := context.WithTimeout(ctx, 10*time.Second)
+			defer waitCancel()
+			if err := waitServiceDisconnected(waitCtx, svc); err != nil {
+				t.Fatalf("waitServiceDisconnected: %v", err)
+			}
+
+			if fail := svc.Failure(); fail != nil {
+				t.Fatalf("service failure before Close: %v", fail)
+			}
+			closeCtx, closeCancel := context.WithTimeout(ctx, 15*time.Second)
+			defer closeCancel()
+			closed = true
+			if err := svc.Close(closeCtx); err != nil {
+				t.Fatalf("svc.Close: %v", err)
+			}
+		})
+	}
+}
+
+func TestIgnoreSIGPIPEPreservesUnrelatedSignals(t *testing.T) {
+	const (
+		wasiSIGPIPE int32 = 13
+		wasiSIGTERM int32 = 15
+	)
+	newMod := func(w *base.WasiStubs) *base.Module {
+		mem := make([]byte, 4096)
+		sz := &atomic.Uint64{}
+		sz.Store(uint64(len(mem)))
+		return &base.Module{
+			Memory:                 mem,
+			M:                      unsafe.Pointer(unsafe.SliceData(mem)),
+			MemSize:                sz,
+			MemShared:              true,
+			Wasi_snapshot_preview1: w,
+			Threads:                &base.ThreadPool{},
+		}
+	}
+
+	t.Run("default raises SIGPIPE", func(t *testing.T) {
+		w := base.NewWASI(base.WASIConfig{})
+		defer w.CloseDescriptors()
+		m := newMod(w)
+
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			_ = w.Proc_raise(m, wasiSIGPIPE)
+		}()
+		sigErr, ok := recovered.(*base.WasiSignalError)
+		if !ok || sigErr.Signal != wasiSIGPIPE {
+			t.Fatalf("recovered = %T(%v), want *base.WasiSignalError{Signal: %d}", recovered, recovered, wasiSIGPIPE)
+		}
+	})
+
+	t.Run("IgnoreSIGPIPE takes SIGPIPE and leaves SIGTERM intact", func(t *testing.T) {
+		w := base.NewWASI(base.WASIConfig{TakeSignal: base.IgnoreSIGPIPE})
+		defer w.CloseDescriptors()
+		m := newMod(w)
+
+		if taken, err := base.IgnoreSIGPIPE(w, wasiSIGPIPE); err != nil || !taken {
+			t.Fatalf("IgnoreSIGPIPE(SIGPIPE) = (%v, %v), want (true, nil)", taken, err)
+		}
+		if taken, err := base.IgnoreSIGPIPE(w, wasiSIGTERM); err != nil || taken {
+			t.Fatalf("IgnoreSIGPIPE(SIGTERM) = (%v, %v), want (false, nil)", taken, err)
+		}
+		if rc := w.Proc_raise(m, wasiSIGPIPE); rc != 0 {
+			t.Fatalf("Proc_raise(SIGPIPE) = %d, want 0", rc)
+		}
+
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			_ = w.Proc_raise(m, wasiSIGTERM)
+		}()
+		sigErr, ok := recovered.(*base.WasiSignalError)
+		if !ok || sigErr.Signal != wasiSIGTERM {
+			t.Fatalf("SIGTERM recovered = %T(%v), want *base.WasiSignalError{Signal: %d}", recovered, recovered, wasiSIGTERM)
+		}
+	})
 }

@@ -4,8 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -438,4 +440,227 @@ func TestMySQL84FastDDRestartMetadata(t *testing.T) {
 	}
 	defer fork.Close()
 	verifyMetadata(t, "Snapshot()->Fork()", fork.DSN(), true)
+}
+
+func TestMySQL84ClientTCPDisconnectKeepsInstanceHealthy(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping MySQL 8.4 E2E in -short mode")
+	}
+
+	const largeResultSQL = `WITH RECURSIVE seq(n) AS (
+		SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 500
+	)
+	SELECT REPEAT('a', 4096) FROM seq a
+	CROSS JOIN (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4) b`
+
+	cases := []struct {
+		name string
+		mode string
+	}{
+		{name: "normal_close", mode: "normal"},
+		{name: "handshake_abort", mode: "handshake"},
+		{name: "result_delivery_abort", mode: "result"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+			defer cancel()
+
+			db, err := mymem.Start(ctx, mymem.Options{})
+			if err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			closed := false
+			defer func() {
+				if !closed {
+					_ = db.Close()
+				}
+			}()
+
+			info := db.ConnectionInfo()
+			endpoint := net.JoinHostPort(info.Host, strconv.Itoa(info.Port))
+
+			openBoundedDB := func(dialNet string) (*sql.DB, error) {
+				cfg, err := mysql.ParseDSN(db.DSN())
+				if err != nil {
+					return nil, err
+				}
+				cfg.Timeout = 5 * time.Second
+				cfg.ReadTimeout = 5 * time.Second
+				cfg.WriteTimeout = 5 * time.Second
+				if dialNet != "" {
+					cfg.Net = dialNet
+					cfg.Addr = endpoint
+				}
+				connector, err := mysql.NewConnector(cfg)
+				if err != nil {
+					return nil, err
+				}
+				return sql.OpenDB(connector), nil
+			}
+
+			// Pin an independent session with session-local state before triggering disconnects.
+			heldDB, err := openBoundedDB("")
+			if err != nil {
+				t.Fatalf("open heldDB: %v", err)
+			}
+			heldDB.SetMaxOpenConns(1)
+			defer heldDB.Close()
+
+			heldConn, err := heldDB.Conn(ctx)
+			if err != nil {
+				t.Fatalf("heldDB.Conn: %v", err)
+			}
+			defer heldConn.Close()
+
+			var heldID uint64
+			if err := heldConn.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&heldID); err != nil {
+				t.Fatalf("held CONNECTION_ID: %v", err)
+			}
+			if _, err := heldConn.ExecContext(ctx, "SET @mymem_tcp_marker = 'alive'"); err != nil {
+				t.Fatalf("held SET marker: %v", err)
+			}
+
+			opCtx, opCancel := context.WithTimeout(ctx, 15*time.Second)
+			switch tc.mode {
+			case "normal":
+				ctrlDB, err := openBoundedDB("")
+				if err != nil {
+					opCancel()
+					t.Fatalf("open ctrlDB: %v", err)
+				}
+				var one int
+				if err := ctrlDB.QueryRowContext(opCtx, "SELECT 1").Scan(&one); err != nil || one != 1 {
+					_ = ctrlDB.Close()
+					opCancel()
+					t.Fatalf("control SELECT 1: val=%d err=%v", one, err)
+				}
+				if err := ctrlDB.Close(); err != nil {
+					opCancel()
+					t.Fatalf("ctrlDB.Close: %v", err)
+				}
+			case "handshake":
+				for i := 0; i < 5; i++ {
+					rawConn, err := (&net.Dialer{Timeout: 3 * time.Second}).DialContext(opCtx, "tcp4", endpoint)
+					if err != nil {
+						opCancel()
+						t.Fatalf("handshake raw dial %d: %v", i, err)
+					}
+					if tcpConn, ok := rawConn.(*net.TCPConn); ok {
+						_ = tcpConn.SetLinger(0)
+					}
+					_ = rawConn.Close()
+				}
+			case "result":
+				var activeTCP atomic.Pointer[net.TCPConn]
+				dialNet := fmt.Sprintf("mymem-tcp-abort-%d", time.Now().UnixNano())
+				mysql.RegisterDialContext(dialNet, func(dctx context.Context, addr string) (net.Conn, error) {
+					conn, err := (&net.Dialer{Timeout: 3 * time.Second}).DialContext(dctx, "tcp4", addr)
+					if err != nil {
+						return nil, err
+					}
+					if tcpConn, ok := conn.(*net.TCPConn); ok {
+						activeTCP.Store(tcpConn)
+					}
+					return conn, nil
+				})
+				abortDB, err := openBoundedDB(dialNet)
+				if err != nil {
+					opCancel()
+					t.Fatalf("open abortDB: %v", err)
+				}
+				abortDB.SetMaxOpenConns(1)
+
+				rows, err := abortDB.QueryContext(opCtx, largeResultSQL)
+				if err != nil {
+					_ = abortDB.Close()
+					opCancel()
+					t.Fatalf("start large result query: %v", err)
+				}
+				if !rows.Next() {
+					rowErr := rows.Err()
+					_ = rows.Close()
+					_ = abortDB.Close()
+					opCancel()
+					t.Fatalf("expected at least one row before abort, err=%v", rowErr)
+				}
+				var sample string
+				if err := rows.Scan(&sample); err != nil {
+					_ = rows.Close()
+					_ = abortDB.Close()
+					opCancel()
+					t.Fatalf("scan first row: %v", err)
+				}
+				// Reset the TCP socket while the server is still streaming unread result packets.
+				if tcpConn := activeTCP.Load(); tcpConn != nil {
+					_ = tcpConn.SetLinger(0)
+					_ = tcpConn.Close()
+				} else {
+					_ = rows.Close()
+					_ = abortDB.Close()
+					opCancel()
+					t.Fatal("missing underlying *net.TCPConn for result abort")
+				}
+				_ = rows.Close()
+				_ = abortDB.Close()
+			}
+			opCancel()
+
+			if err := db.Err(); err != nil {
+				t.Fatalf("db.Err() after %s: %v", tc.name, err)
+			}
+
+			// Verify the pinned session kept its exact connection ID and session state.
+			var gotID uint64
+			var marker string
+			var one int
+			if err := heldConn.QueryRowContext(ctx, "SELECT CONNECTION_ID(), @mymem_tcp_marker, 1").Scan(&gotID, &marker, &one); err != nil {
+				t.Fatalf("held session after %s: %v (db.Err=%v)", tc.name, err, db.Err())
+			}
+			if gotID != heldID || marker != "alive" || one != 1 {
+				t.Fatalf("held session = (%d, %q, %d), want (%d, %q, 1)", gotID, marker, one, heldID, "alive")
+			}
+
+			// Verify a genuinely new TCP connection succeeds on the same instance.
+			freshDB, err := openBoundedDB("")
+			if err != nil {
+				t.Fatalf("open freshDB: %v", err)
+			}
+			freshDB.SetMaxOpenConns(1)
+			var freshID uint64
+			var freshOne int
+			if err := freshDB.QueryRowContext(ctx, "SELECT CONNECTION_ID(), 1").Scan(&freshID, &freshOne); err != nil {
+				_ = freshDB.Close()
+				t.Fatalf("fresh session after %s: %v (db.Err=%v)", tc.name, err, db.Err())
+			}
+			if freshID == heldID || freshOne != 1 {
+				_ = freshDB.Close()
+				t.Fatalf("fresh session = (%d, %d), want distinct ID from %d and 1", freshID, freshOne, heldID)
+			}
+
+			if err := freshDB.Close(); err != nil {
+				t.Fatalf("freshDB.Close: %v", err)
+			}
+			if err := heldConn.Close(); err != nil {
+				t.Fatalf("heldConn.Close: %v", err)
+			}
+			if err := heldDB.Close(); err != nil {
+				t.Fatalf("heldDB.Close: %v", err)
+			}
+
+			waitCtx, waitCancel := context.WithTimeout(ctx, 10*time.Second)
+			defer waitCancel()
+			if err := db.WaitDisconnected(waitCtx); err != nil {
+				t.Fatalf("WaitDisconnected after %s: %v", tc.name, err)
+			}
+			if err := db.Err(); err != nil {
+				t.Fatalf("db.Err() before Close: %v", err)
+			}
+			closed = true
+			if err := db.Close(); err != nil {
+				t.Fatalf("db.Close after %s: %v", tc.name, err)
+			}
+		})
+	}
 }
