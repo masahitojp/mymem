@@ -3,9 +3,12 @@ package mymem_test
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
+	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -305,6 +308,29 @@ type discardMySQLLogger struct{}
 
 func (discardMySQLLogger) Print(...any) {}
 
+func isExpectedCancellationOrCapacityErr(qctx context.Context, err error) bool {
+	if qctx.Err() != nil {
+		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
+		errors.Is(err, mysql.ErrInvalidConn) || errors.Is(err, driver.ErrBadConn) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	var mysqlErr *mysql.MySQLError
+	if errors.As(err, &mysqlErr) && mysqlErr.Number == 1040 {
+		// ER_CON_COUNT_ERROR: expected when cancellation backlog fills max_connections.
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "unexpected EOF") || strings.Contains(msg, "invalid connection")
+}
+
 // Verify that concurrent dual-LAG + GROUP BY + LEFT JOIN queries with rapid
 // client cancellations drain cleanly after disk spills without wedging in
 // InnoDB buf_LRU_get_free_block starvation (#46).
@@ -312,11 +338,15 @@ func TestMySQL84CancellationSpillDrainsWithoutBufferPoolStarvation(t *testing.T)
 	if testing.Short() {
 		t.Skip("MySQL E2E")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+	const (
+		overallTimeout = 90 * time.Second
+		drainTimeout   = 75 * time.Second
+	)
+	ctx, cancel := context.WithTimeout(t.Context(), overallTimeout)
 	defer cancel()
 
 	db, err := mymem.Start(ctx, mymem.Options{
-		QueryTimeout:    4 * time.Minute,
+		QueryTimeout:    overallTimeout,
 		ShutdownTimeout: 10 * time.Second,
 	})
 	if err != nil {
@@ -363,11 +393,33 @@ func TestMySQL84CancellationSpillDrainsWithoutBufferPoolStarvation(t *testing.T)
 		vals = append(vals, fmt.Sprintf("(%d,%d)", i, i%10))
 	}
 	exec("INSERT INTO entities VALUES " + strings.Join(vals, ","))
+
+	// Seed 20,000 events in ascending ts order and compute exact expected totals per entity.
 	const totalEvents = 20000
+	expectedTotals := make(map[int]int64, 100)
+	prevX := make([]int, 100)
+	prevY := make([]int, 100)
+	seen := make([]bool, 100)
+	absInt := func(v int) int64 {
+		if v < 0 {
+			return int64(-v)
+		}
+		return int64(v)
+	}
 	for done := 0; done < totalEvents; {
 		vals = vals[:0]
 		for j := 0; j < 1000 && done < totalEvents; j, done = j+1, done+1 {
-			vals = append(vals, fmt.Sprintf("(%d,%d,%d,NOW(6) - INTERVAL %d SECOND)", done%100, done%37, done%41, totalEvents-done))
+			eid := done % 100
+			x := done % 37
+			y := done % 41
+			if seen[eid] {
+				expectedTotals[eid] += absInt(x-prevX[eid]) + absInt(y-prevY[eid])
+			} else {
+				seen[eid] = true
+			}
+			prevX[eid] = x
+			prevY[eid] = y
+			vals = append(vals, fmt.Sprintf("(%d,%d,%d,NOW(6) - INTERVAL %d SECOND)", eid, x, y, totalEvents-done))
 		}
 		exec("INSERT INTO entity_events (entity_id, x, y, ts) VALUES " + strings.Join(vals, ","))
 	}
@@ -382,6 +434,35 @@ FROM entities e LEFT JOIN (
   GROUP BY entity_id) d ON d.entity_id = e.id
 WHERE e.group_id = ?`
 
+	verifyGroupResult := func(label string, target *sql.DB, groupID int) {
+		t.Helper()
+		rows, err := target.QueryContext(ctx, dualLagSQL, groupID)
+		if err != nil {
+			t.Fatalf("%s query: %v", label, err)
+		}
+		defer rows.Close()
+		got := make(map[int]int64, 10)
+		for rows.Next() {
+			var id int
+			var total int64
+			if err := rows.Scan(&id, &total); err != nil {
+				t.Fatalf("%s scan: %v", label, err)
+			}
+			got[id] = total
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("%s rows.Err: %v", label, err)
+		}
+		if len(got) != 10 {
+			t.Fatalf("%s row count = %d, want 10", label, len(got))
+		}
+		for id := groupID; id < 100; id += 10 {
+			if got[id] != expectedTotals[id] {
+				t.Fatalf("%s entity %d total = %d, want %d", label, id, got[id], expectedTotals[id])
+			}
+		}
+	}
+
 	// Pin an observer connection before starting the cancellation burst.
 	obs, err := openQuiet()
 	if err != nil {
@@ -394,23 +475,51 @@ WHERE e.group_id = ?`
 		t.Fatalf("observer ping: %v", err)
 	}
 
-	// Warm up once and verify the query runs cleanly without cancellation.
-	if rows, err := pool.QueryContext(ctx, dualLagSQL, 1); err != nil {
-		t.Fatalf("warmup query: %v", err)
-	} else {
-		for rows.Next() {
-		}
-		if err := rows.Close(); err != nil {
-			t.Fatalf("warmup close: %v", err)
-		}
-	}
+	// Warm up and verify exact 10-row aggregate output before the burst.
+	verifyGroupResult("pre-burst", pool, 1)
 
 	const (
 		workers   = 32
-		burstDur  = 5 * time.Second
+		burstDur  = 3 * time.Second
 		maxCancel = 300 // ms
 	)
 	stopAt := time.Now().Add(burstDur)
+	var (
+		cancelledCount atomic.Int64
+		unexpectedErr  atomic.Value
+		peakRunning    atomic.Int32
+		stopSampler    = make(chan struct{})
+		samplerWG      sync.WaitGroup
+	)
+	samplerWG.Add(1)
+	go func() {
+		defer samplerWG.Done()
+		ticker := time.NewTicker(200 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopSampler:
+				return
+			case <-ticker.C:
+				probeCtx, probeCancel := context.WithTimeout(ctx, 5*time.Second)
+				var name string
+				var running int32
+				err := obs.QueryRowContext(probeCtx, "SHOW GLOBAL STATUS LIKE 'Threads_running'").Scan(&name, &running)
+				probeCancel()
+				if err != nil {
+					unexpectedErr.CompareAndSwap(nil, fmt.Errorf("observer during burst: %w", err))
+					return
+				}
+				for {
+					prev := peakRunning.Load()
+					if running <= prev || peakRunning.CompareAndSwap(prev, running) {
+						break
+					}
+				}
+			}
+		}
+	}()
+
 	var wg sync.WaitGroup
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
@@ -420,20 +529,46 @@ WHERE e.group_id = ?`
 			for time.Now().Before(stopAt) {
 				qctx, qcancel := context.WithTimeout(ctx, time.Duration(rng.Intn(maxCancel*1000))*time.Microsecond)
 				rows, err := pool.QueryContext(qctx, dualLagSQL, id%10)
-				if err == nil {
-					for rows.Next() {
+				if err != nil {
+					if !isExpectedCancellationOrCapacityErr(qctx, err) {
+						unexpectedErr.CompareAndSwap(nil, fmt.Errorf("worker %d unexpected query error: %w", id, err))
+					} else if qctx.Err() != nil {
+						cancelledCount.Add(1)
 					}
-					_ = rows.Close()
+					qcancel()
+					continue
 				}
+				for rows.Next() {
+				}
+				if rerr := rows.Err(); rerr != nil {
+					if !isExpectedCancellationOrCapacityErr(qctx, rerr) {
+						unexpectedErr.CompareAndSwap(nil, fmt.Errorf("worker %d unexpected rows.Err: %w", id, rerr))
+					} else if qctx.Err() != nil {
+						cancelledCount.Add(1)
+					}
+				}
+				_ = rows.Close()
 				qcancel()
 			}
 		}(i)
 	}
 	wg.Wait()
+	close(stopSampler)
+	samplerWG.Wait()
 	_ = pool.Close()
 
-	// Poll observer until all server-side queries drain; fail if observer stalls or drain exceeds 4m.
-	drainDeadline := time.Now().Add(4 * time.Minute)
+	if errVal := unexpectedErr.Load(); errVal != nil {
+		t.Fatalf("unexpected error during cancellation burst: %v", errVal)
+	}
+	if cancelledCount.Load() == 0 {
+		t.Fatal("expected at least one cancelled query during burst")
+	}
+	if peak := peakRunning.Load(); peak < 32 {
+		t.Fatalf("peak Threads_running during burst = %d, want >= 32", peak)
+	}
+
+	// Poll observer until all server-side queries drain; fail if observer stalls or drain exceeds drainTimeout.
+	drainDeadline := time.Now().Add(drainTimeout)
 	for {
 		probeCtx, probeCancel := context.WithTimeout(ctx, 10*time.Second)
 		var name string
@@ -447,7 +582,7 @@ WHERE e.group_id = ?`
 			break
 		}
 		if time.Now().After(drainDeadline) {
-			t.Fatalf("queries did not drain within 2m: Threads_running=%d", running)
+			t.Fatalf("queries did not drain within %v: Threads_running=%d", drainTimeout, running)
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
@@ -485,6 +620,8 @@ WHERE e.group_id = ?`
 		_ = fresh.Close()
 		t.Fatalf("fresh SELECT 1 after drain: val=%d err=%v", one, err)
 	}
+	// Verify exact 10-row aggregate output again on a fresh connection after recovery.
+	verifyGroupResult("post-drain", fresh, 1)
 	if err := fresh.Close(); err != nil {
 		t.Fatalf("fresh.Close: %v", err)
 	}
