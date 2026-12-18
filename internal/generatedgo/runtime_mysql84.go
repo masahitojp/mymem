@@ -290,6 +290,10 @@ func baseMysqldOptions() []string {
 		"--event-scheduler=OFF",
 		"--innodb-buffer-pool-size=12M",
 		"--innodb-log-buffer-size=1M",
+		// Keep TempTable RAM well below linearMemoryCeiling (512 MiB) so concurrent
+		// aggregates spill to disk instead of exhausting Wasm memory and causing
+		// Error 1041 / Error 1135 (errno 6) in pthread_create.
+		"--temptable-max-ram=134217728",
 		"--innodb-buffer-pool-dump-at-shutdown=OFF",
 		"--innodb-buffer-pool-load-at-startup=OFF",
 		"--innodb-doublewrite=OFF",

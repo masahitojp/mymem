@@ -3,9 +3,12 @@ package mymem_test
 import (
 	"context"
 	"database/sql"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/masahitojp/mymem"
 )
 
@@ -69,5 +72,224 @@ func TestMySQL84TempTableSpill(t *testing.T) {
 		if diskTables() <= before {
 			t.Fatalf("%s: expected spill to disk", tc.query)
 		}
+	}
+}
+
+// Default temptable_max_ram (128 MiB) must stay well below the 512 MiB Wasm
+// linear memory ceiling so concurrent wide window aggregates spill cleanly
+// instead of triggering Error 1041 OOM or Error 1135 (errno 6) on new threads.
+func TestMySQL84TempTableDefaultRamPreventsOOMAnd1135(t *testing.T) {
+	if testing.Short() {
+		t.Skip("MySQL E2E")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+
+	db, err := mymem.Start(ctx, mymem.Options{ShutdownTimeout: 10 * time.Second})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = db.Close()
+		}
+	}()
+
+	openBounded := func(rwTimeout time.Duration) (*sql.DB, error) {
+		cfg, err := mysql.ParseDSN(db.DSN())
+		if err != nil {
+			return nil, err
+		}
+		cfg.Timeout = 5 * time.Second
+		cfg.ReadTimeout = rwTimeout
+		cfg.WriteTimeout = rwTimeout
+		connector, err := mysql.NewConnector(cfg)
+		if err != nil {
+			return nil, err
+		}
+		return sql.OpenDB(connector), nil
+	}
+
+	obsDB, err := openBounded(15 * time.Second)
+	if err != nil {
+		t.Fatalf("open obsDB: %v", err)
+	}
+	obsDB.SetMaxOpenConns(1)
+	defer obsDB.Close()
+
+	var maxRAM int64
+	if err := obsDB.QueryRowContext(ctx, "SELECT @@GLOBAL.temptable_max_ram").Scan(&maxRAM); err != nil {
+		t.Fatalf("read @@GLOBAL.temptable_max_ram: %v", err)
+	}
+	const wantMaxRAM = 128 * 1024 * 1024
+	if maxRAM != wantMaxRAM {
+		t.Fatalf("@@GLOBAL.temptable_max_ram = %d, want %d", maxRAM, wantMaxRAM)
+	}
+
+	for _, stmt := range []string{
+		"CREATE TABLE t_wide (id INT PRIMARY KEY, a INT, b VARCHAR(256))",
+		"SET SESSION cte_max_recursion_depth = 20000",
+		`INSERT INTO t_wide WITH RECURSIVE seq(j) AS (
+			SELECT 0 UNION ALL SELECT j+1 FROM seq WHERE j < 19999
+		) SELECT j, j % 997, REPEAT(MD5(j), 7) FROM seq`,
+	} {
+		if _, err := obsDB.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("seed %q: %v", stmt, err)
+		}
+	}
+
+	const (
+		workerCount = 48
+		probeCount  = 20 // exceeds default thread_cache_size (9) to exercise pthread_create
+		wideSQL     = `SELECT COUNT(*), SUM(LENGTH(prev_b)) FROM (
+			SELECT b, LAG(b) OVER (PARTITION BY a % 50 ORDER BY id) AS prev_b
+			FROM t_wide
+		) w`
+	)
+
+	workerPool, err := openBounded(90 * time.Second)
+	if err != nil {
+		t.Fatalf("open workerPool: %v", err)
+	}
+	workerPool.SetMaxOpenConns(workerCount)
+	workerPool.SetMaxIdleConns(workerCount)
+	defer workerPool.Close()
+
+	workers := make([]*sql.Conn, 0, workerCount)
+	for i := 0; i < workerCount; i++ {
+		c, err := workerPool.Conn(ctx)
+		if err != nil {
+			t.Fatalf("pre-open worker %d: %v", i, err)
+		}
+		workers = append(workers, c)
+	}
+
+	startGate := make(chan struct{})
+	stopProbe := make(chan struct{})
+	var probeErr atomic.Value
+	var probeOpened atomic.Int32
+	var probeWG sync.WaitGroup
+	probeWG.Add(1)
+	go func() {
+		defer probeWG.Done()
+		probePool, err := openBounded(10 * time.Second)
+		if err != nil {
+			probeErr.Store(err)
+			return
+		}
+		probePool.SetMaxOpenConns(probeCount)
+		defer probePool.Close()
+
+		held := make([]*sql.Conn, 0, probeCount)
+		defer func() {
+			for _, c := range held {
+				_ = c.Close()
+			}
+		}()
+		<-startGate
+		for len(held) < probeCount {
+			select {
+			case <-stopProbe:
+				return
+			default:
+			}
+			c, err := probePool.Conn(ctx)
+			if err != nil {
+				probeErr.Store(err)
+				return
+			}
+			var one int
+			if err := c.QueryRowContext(ctx, "SELECT 1").Scan(&one); err != nil || one != 1 {
+				_ = c.Close()
+				probeErr.Store(err)
+				return
+			}
+			held = append(held, c)
+			probeOpened.Add(1)
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+
+	var queryErrs sync.Map
+	var workerWG sync.WaitGroup
+	for i, c := range workers {
+		workerWG.Add(1)
+		go func(idx int, conn *sql.Conn) {
+			defer workerWG.Done()
+			<-startGate
+			var cnt int
+			var sumLen int64
+			if err := conn.QueryRowContext(ctx, wideSQL).Scan(&cnt, &sumLen); err != nil {
+				queryErrs.Store(idx, err)
+				return
+			}
+			if cnt != 20000 || sumLen <= 0 {
+				queryErrs.Store(idx, sql.ErrNoRows)
+			}
+		}(i, c)
+	}
+
+	close(startGate)
+	workerWG.Wait()
+	close(stopProbe)
+	probeWG.Wait()
+
+	for _, c := range workers {
+		_ = c.Close()
+	}
+	_ = workerPool.Close()
+
+	if errVal := probeErr.Load(); errVal != nil {
+		t.Fatalf("concurrent new-connection probe failed (opened=%d): %v", probeOpened.Load(), errVal)
+	}
+	queryErrs.Range(func(k, v any) bool {
+		t.Fatalf("worker %v failed under default 128 MiB temptable_max_ram: %v", k, v)
+		return false
+	})
+
+	var statusName string
+	var diskTables, connErrsInternal int
+	if err := obsDB.QueryRowContext(ctx, "SHOW GLOBAL STATUS LIKE 'Created_tmp_disk_tables'").Scan(&statusName, &diskTables); err != nil {
+		t.Fatalf("read Created_tmp_disk_tables: %v", err)
+	}
+	if diskTables == 0 {
+		t.Fatalf("Created_tmp_disk_tables = 0, expected TempTable spill under 128 MiB cap")
+	}
+	if err := obsDB.QueryRowContext(ctx, "SHOW GLOBAL STATUS LIKE 'Connection_errors_internal'").Scan(&statusName, &connErrsInternal); err != nil {
+		t.Fatalf("read Connection_errors_internal: %v", err)
+	}
+	if connErrsInternal != 0 {
+		t.Fatalf("Connection_errors_internal = %d, want 0", connErrsInternal)
+	}
+
+	if err := obsDB.Close(); err != nil {
+		t.Fatalf("obsDB.Close: %v", err)
+	}
+	waitCtx, waitCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer waitCancel()
+	if err := db.WaitDisconnected(waitCtx); err != nil {
+		t.Fatalf("WaitDisconnected: %v", err)
+	}
+
+	// Verify a fresh connection succeeds after quiescence.
+	freshDB, err := openBounded(5 * time.Second)
+	if err != nil {
+		t.Fatalf("open freshDB: %v", err)
+	}
+	var one int
+	if err := freshDB.QueryRowContext(ctx, "SELECT 1").Scan(&one); err != nil || one != 1 {
+		_ = freshDB.Close()
+		t.Fatalf("fresh SELECT 1 after pressure: val=%d err=%v", one, err)
+	}
+	if err := freshDB.Close(); err != nil {
+		t.Fatalf("freshDB.Close: %v", err)
+	}
+	if err := db.WaitDisconnected(waitCtx); err != nil {
+		t.Fatalf("final WaitDisconnected: %v", err)
+	}
+	closed = true
+	if err := db.Close(); err != nil {
+		t.Fatalf("db.Close: %v", err)
 	}
 }
