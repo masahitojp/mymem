@@ -129,20 +129,6 @@ type Module struct {
 	G3                     int32
 	G4                     int32
 	G5                     int32
-	G6                     int32
-	G7                     int32
-	G8                     int32
-	G9                     int32
-	G10                    int32
-	G11                    int32
-	G12                    int32
-	G13                    int32
-	G14                    int32
-	G15                    int32
-	G16                    int32
-	G17                    int32
-	G18                    int32
-	G19                    int32
 	Wasi_snapshot_preview1 Wasi_snapshot_preview1Imports
 	Env                    EnvImports
 	Wasix_32v1             Wasix_32v1Imports
@@ -1396,6 +1382,9 @@ func ThreadLaunch(m *Module, body func(child *Module, tid int32)) int32 {
 			}
 		}()
 		body(child, tid)
+		if child.ExcPending != 0 {
+			panic(fmt.Sprintf("wasi thread %d exited with uncaught wasm exception (tag=%d, val=%#x)", tid, child.ExcTag, child.ExcVals[0]))
+		}
 	}()
 	return tid
 }
@@ -1515,8 +1504,8 @@ func SaveGlobals(m *Module) []uint64 {
 	g := make([]uint64, 4)
 	g[0] = uint64(uint32(m.G0))
 	g[1] = uint64(uint32(m.G1))
-	g[2] = uint64(uint32(m.G12))
-	g[3] = uint64(uint32(m.G19))
+	g[2] = uint64(uint32(m.G4))
+	g[3] = uint64(uint32(m.G5))
 	return g
 }
 
@@ -1530,8 +1519,8 @@ func RestoreGlobals(m *Module, g []uint64) {
 	}
 	m.G0 = int32(uint32(g[0]))
 	m.G1 = int32(uint32(g[1]))
-	m.G12 = int32(uint32(g[2]))
-	m.G19 = int32(uint32(g[3]))
+	m.G4 = int32(uint32(g[2]))
+	m.G5 = int32(uint32(g[3]))
 }
 
 // WasiExitError is the panic value of a guest that called Proc_exit(). A

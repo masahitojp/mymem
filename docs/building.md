@@ -29,16 +29,17 @@ unused storage engines (`ARCHIVE`, `BLACKHOLE`, `FEDERATED`) / profiling / clien
 protocol tracing disabled, and 21 `DISABLE_PSI_*=ON` flags (`DISABLE_PSI_THREAD=OFF`
 is retained for `service_pfs_resource_group.cc`). This keeps full MySQL 8.4 feature
 compatibility (InnoDB, MyISAM, MEMORY, TempTable, CSV, JSON, CTE/Window, GIS, ngram)
-while keeping the generated Go module at ~388 MiB uncompressed, below Go's
+while keeping the generated Go module at ~425 MiB uncompressed, below Go's
 500 MiB `MaxZipFile` ceiling.
 
-The TempTable target alone opts out of ThinLTO in `wasix-temptable-eh.patch`.
-With the pinned linker, ThinLTO can drop the typed catch in `Table::insert`.
-Compiling that target directly to Wasm with `-fwasm-exceptions` lets MySQL
-handle `RECORD_FILE_FULL` and move the temporary table to disk. After changing
-the toolchain or link flags, run
-`go test -count=1 -timeout=1m -run '^TestMySQL84TempTableSpill$' .`
-to verify disk spill and session reuse.
+The ThinLTO link passes `-Wl,--mllvm=-exception-model=wasm,--mllvm=-wasm-enable-eh`
+so clang's link-time backend preserves C++ Wasm exception catches across all targets
+(including `storage/temptable` and `sql_gis`). Without both linker flags, ThinLTO
+drops typed catches and allows exceptions such as `RECORD_FILE_FULL` or
+`gis::not_implemented_exception` to escape the guest worker. After changing the
+toolchain or link flags, run
+`go test -count=1 -timeout=1m -run '^TestMySQL84(TempTableSpill|GISExceptionDoesNotStrandConnection)$' .`
+to verify disk spill, GIS exception handling, and session reuse.
 
 `wasix-redo-link-init.patch` relies on the `ut::Count` overload of
 `ut::new_arr_withkey` placement-constructing every element with `T{}`. When

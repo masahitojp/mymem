@@ -127,6 +127,18 @@ def main() -> None:
             raise RuntimeError("unexpected generated ThreadLaunch trap handler in base.go")
         text = text.replace(trap_before, trap_after, 1)
 
+    exc_before = """\t\tbody(child, tid)
+\t}()"""
+    exc_after = """\t\tbody(child, tid)
+\t\tif child.ExcPending != 0 {
+\t\t\tpanic(fmt.Sprintf("wasi thread %d exited with uncaught wasm exception (tag=%d, val=%#x)", tid, child.ExcTag, child.ExcVals[0]))
+\t\t}
+\t}()"""
+    if exc_after not in text:
+        if text.count(exc_before) != 1:
+            raise RuntimeError("unexpected generated ThreadLaunch body call in base.go")
+        text = text.replace(exc_before, exc_after, 1)
+
     cached_field_before = "\tM                      unsafe.Pointer\n"
     cached_field_after = (
         "\tM                      unsafe.Pointer\n"

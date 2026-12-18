@@ -599,3 +599,149 @@ func TestIgnoreSIGPIPEPreservesUnrelatedSignals(t *testing.T) {
 		}
 	})
 }
+
+func TestWorkerUncaughtWasmExceptionTriggersTrap(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	bridge := base.NewInMemSocketBridge(port)
+	fsys := base.NewBlockMemFS()
+	if err := fsys.MkdirAll("db/data", 0755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	svc := &mysql84Service{
+		build:            GuestSHA256,
+		port:             port,
+		capacity:         defaultMySQLCapacity,
+		ln:               ln,
+		acceptDone:       make(chan struct{}),
+		bridge:           bridge,
+		fsys:             fsys,
+		stderrTail:       &tailBuffer{max: 4096, out: io.Discard},
+		done:             make(chan struct{}),
+		failed:           make(chan struct{}),
+		disconnectChange: make(chan struct{}),
+		conns:            map[*serverTrackedConn]struct{}{},
+	}
+
+	go svc.serveTCP()
+
+	triggerExc := make(chan struct{})
+	ready := make(chan struct{})
+
+	go func() {
+		runErr := func() (err error) {
+			wasi := base.NewWASI(base.WASIConfig{NetAccess: func(string) bool { return true }})
+			base.AttachInMemSocketBridge(wasi, bridge)
+			defer base.DetachInMemSocketBridge(wasi)
+			defer func() { err = errors.Join(err, wasi.CloseDescriptors()) }()
+
+			mem := make([]byte, 4096)
+			sz := &atomic.Uint64{}
+			sz.Store(uint64(len(mem)))
+			m := &base.Module{
+				Memory:                 mem,
+				M:                      unsafe.Pointer(unsafe.SliceData(mem)),
+				MemSize:                sz,
+				MemShared:              true,
+				Wasi_snapshot_preview1: wasi,
+				Threads:                &base.ThreadPool{},
+			}
+			svc.bindTerminate(func() { wasi.Terminate(m) })
+
+			defer func() {
+				root := recover()
+				switch value := root.(type) {
+				case nil:
+				case *base.WasiExitError:
+					if value.Code != 0 {
+						err = fmt.Errorf("mysqld exited with code %d", value.Code)
+					}
+				default:
+					err = fmt.Errorf("mysqld trapped (%T): %v", value, value)
+				}
+				if worker := m.Threads.WaitThreads(); worker != nil {
+					err = errors.Join(err, fmt.Errorf("mysqld worker trapped (%T): %v", worker, worker))
+				}
+			}()
+
+			if errno := wasi.WasixSockOpen(m, 1, 1, 0, 256); errno != 0 {
+				return fmt.Errorf("WasixSockOpen: %d", errno)
+			}
+			listenFD := int32(binary.LittleEndian.Uint32(mem[256:260]))
+			mem[300] = 1
+			binary.LittleEndian.PutUint16(mem[302:304], uint16(port))
+			copy(mem[304:308], []byte{127, 0, 0, 1})
+			if errno := wasi.WasixSockBind(m, listenFD, 300); errno != 0 {
+				return fmt.Errorf("WasixSockBind: %d", errno)
+			}
+			if errno := wasi.WasixSockListen(m, listenFD, 16); errno != 0 {
+				return fmt.Errorf("WasixSockListen: %d", errno)
+			}
+
+			// Simulate a guest worker returning normally with an uncaught Wasm exception.
+			base.ThreadLaunch(m, func(child *base.Module, _ int32) {
+				<-triggerExc
+				child.ExcPending = 1
+				child.ExcTag = 0
+				child.ExcVals[0] = 135
+			})
+
+			close(ready)
+
+			binary.LittleEndian.PutUint64(mem[512:520], 1)
+			mem[520] = 1 // EVENTTYPE_FD_READ
+			binary.LittleEndian.PutUint32(mem[528:532], uint32(listenFD))
+			for {
+				if errno := wasi.Poll_oneoff(m, 512, 640, 1, 700); errno != 0 {
+					return fmt.Errorf("Poll_oneoff: %d", errno)
+				}
+				_ = wasi.WasixSockAcceptV2(m, listenFD, 0, 720, 740)
+			}
+		}()
+
+		_ = ln.Close()
+		_ = bridge.Close()
+		<-svc.acceptDone
+		svc.mu.Lock()
+		svc.exitErr = runErr
+		if !svc.closed {
+			if runErr != nil {
+				svc.failure = runErr
+			} else {
+				svc.failure = errors.New("mysql84 server exited unexpectedly")
+			}
+			select {
+			case <-svc.failed:
+			default:
+				close(svc.failed)
+			}
+		}
+		svc.disposed = true
+		svc.mu.Unlock()
+		close(svc.done)
+	}()
+
+	<-ready
+	close(triggerExc)
+
+	select {
+	case <-svc.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("service did not exit promptly after uncaught worker wasm exception")
+	}
+
+	fail := svc.Failure()
+	if fail == nil || !strings.Contains(fail.Error(), "uncaught wasm exception") || !strings.Contains(fail.Error(), "val=0x87") {
+		t.Fatalf("Failure() = %v, want error containing uncaught wasm exception and val=0x87", fail)
+	}
+
+	closeCtx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if closeErr := svc.Close(closeCtx); closeErr == nil || !strings.Contains(closeErr.Error(), "uncaught wasm exception") {
+		t.Fatalf("Close() = %v, want error containing uncaught wasm exception", closeErr)
+	}
+}
