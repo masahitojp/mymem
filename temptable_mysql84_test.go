@@ -4,6 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"math/rand"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -76,9 +79,9 @@ func TestMySQL84TempTableSpill(t *testing.T) {
 	}
 }
 
-// Default temptable_max_ram (128 MiB) must stay well below the 512 MiB Wasm
-// linear memory ceiling so concurrent wide window aggregates spill cleanly
-// instead of triggering Error 1041 OOM or Error 1135 (errno 6) on new threads.
+// Default temptable_max_ram (112 MiB) and innodb_buffer_pool_size (24 MiB) must
+// stay balanced below the 512 MiB Wasm linear memory ceiling so concurrent wide
+// window aggregates spill cleanly without Error 1041 OOM or Error 1135 (errno 6).
 func TestMySQL84TempTableDefaultRamPreventsOOMAnd1135(t *testing.T) {
 	if testing.Short() {
 		t.Skip("MySQL E2E")
@@ -119,13 +122,16 @@ func TestMySQL84TempTableDefaultRamPreventsOOMAnd1135(t *testing.T) {
 	obsDB.SetMaxOpenConns(1)
 	defer obsDB.Close()
 
-	var maxRAM int64
-	if err := obsDB.QueryRowContext(ctx, "SELECT @@GLOBAL.temptable_max_ram").Scan(&maxRAM); err != nil {
-		t.Fatalf("read @@GLOBAL.temptable_max_ram: %v", err)
+	var maxRAM, bpSize int64
+	if err := obsDB.QueryRowContext(ctx, "SELECT @@GLOBAL.temptable_max_ram, @@GLOBAL.innodb_buffer_pool_size").Scan(&maxRAM, &bpSize); err != nil {
+		t.Fatalf("read memory defaults: %v", err)
 	}
-	const wantMaxRAM = 128 * 1024 * 1024
-	if maxRAM != wantMaxRAM {
-		t.Fatalf("@@GLOBAL.temptable_max_ram = %d, want %d", maxRAM, wantMaxRAM)
+	const (
+		wantMaxRAM = 112 * 1024 * 1024
+		wantBPSize = 24 * 1024 * 1024
+	)
+	if maxRAM != wantMaxRAM || bpSize != wantBPSize {
+		t.Fatalf("defaults (temptable_max_ram=%d, innodb_buffer_pool_size=%d), want (%d, %d)", maxRAM, bpSize, wantMaxRAM, wantBPSize)
 	}
 
 	for _, stmt := range []string{
@@ -288,6 +294,205 @@ func TestMySQL84TempTableDefaultRamPreventsOOMAnd1135(t *testing.T) {
 	}
 	if err := db.WaitDisconnected(waitCtx); err != nil {
 		t.Fatalf("final WaitDisconnected: %v", err)
+	}
+	closed = true
+	if err := db.Close(); err != nil {
+		t.Fatalf("db.Close: %v", err)
+	}
+}
+
+type discardMySQLLogger struct{}
+
+func (discardMySQLLogger) Print(...any) {}
+
+// Verify that concurrent dual-LAG + GROUP BY + LEFT JOIN queries with rapid
+// client cancellations drain cleanly after disk spills without wedging in
+// InnoDB buf_LRU_get_free_block starvation (#46).
+func TestMySQL84CancellationSpillDrainsWithoutBufferPoolStarvation(t *testing.T) {
+	if testing.Short() {
+		t.Skip("MySQL E2E")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+	defer cancel()
+
+	db, err := mymem.Start(ctx, mymem.Options{
+		QueryTimeout:    4 * time.Minute,
+		ShutdownTimeout: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = db.Close()
+		}
+	}()
+
+	openQuiet := func() (*sql.DB, error) {
+		cfg, err := mysql.ParseDSN(db.DSN())
+		if err != nil {
+			return nil, err
+		}
+		cfg.Timeout = 5 * time.Second
+		cfg.Logger = discardMySQLLogger{}
+		connector, err := mysql.NewConnector(cfg)
+		if err != nil {
+			return nil, err
+		}
+		return sql.OpenDB(connector), nil
+	}
+
+	pool, err := openQuiet()
+	if err != nil {
+		t.Fatalf("open pool: %v", err)
+	}
+	pool.SetMaxIdleConns(34)
+	defer pool.Close()
+
+	exec := func(stmt string) {
+		t.Helper()
+		if _, err := pool.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("exec %q: %v", stmt, err)
+		}
+	}
+	exec("CREATE TABLE entities (id INT PRIMARY KEY, group_id INT, KEY(group_id))")
+	exec("CREATE TABLE entity_events (id INT AUTO_INCREMENT PRIMARY KEY, entity_id INT, x INT, y INT, ts DATETIME(6))")
+	var vals []string
+	for i := 0; i < 100; i++ {
+		vals = append(vals, fmt.Sprintf("(%d,%d)", i, i%10))
+	}
+	exec("INSERT INTO entities VALUES " + strings.Join(vals, ","))
+	const totalEvents = 20000
+	for done := 0; done < totalEvents; {
+		vals = vals[:0]
+		for j := 0; j < 1000 && done < totalEvents; j, done = j+1, done+1 {
+			vals = append(vals, fmt.Sprintf("(%d,%d,%d,NOW(6) - INTERVAL %d SECOND)", done%100, done%37, done%41, totalEvents-done))
+		}
+		exec("INSERT INTO entity_events (entity_id, x, y, ts) VALUES " + strings.Join(vals, ","))
+	}
+
+	const dualLagSQL = `SELECT e.id, IFNULL(d.total, 0)
+FROM entities e LEFT JOIN (
+  SELECT entity_id, SUM(IFNULL(dist, 0)) AS total, MAX(ts) AS last_at
+  FROM (SELECT entity_id, ts,
+               ABS(x - LAG(x) OVER (PARTITION BY entity_id ORDER BY ts)) +
+               ABS(y - LAG(y) OVER (PARTITION BY entity_id ORDER BY ts)) AS dist
+        FROM entity_events) t
+  GROUP BY entity_id) d ON d.entity_id = e.id
+WHERE e.group_id = ?`
+
+	// Pin an observer connection before starting the cancellation burst.
+	obs, err := openQuiet()
+	if err != nil {
+		t.Fatalf("open observer: %v", err)
+	}
+	obs.SetMaxOpenConns(1)
+	obs.SetMaxIdleConns(1)
+	defer obs.Close()
+	if err := obs.PingContext(ctx); err != nil {
+		t.Fatalf("observer ping: %v", err)
+	}
+
+	// Warm up once and verify the query runs cleanly without cancellation.
+	if rows, err := pool.QueryContext(ctx, dualLagSQL, 1); err != nil {
+		t.Fatalf("warmup query: %v", err)
+	} else {
+		for rows.Next() {
+		}
+		if err := rows.Close(); err != nil {
+			t.Fatalf("warmup close: %v", err)
+		}
+	}
+
+	const (
+		workers   = 32
+		burstDur  = 5 * time.Second
+		maxCancel = 300 // ms
+	)
+	stopAt := time.Now().Add(burstDur)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			rng := rand.New(rand.NewSource(int64(id + 1)))
+			for time.Now().Before(stopAt) {
+				qctx, qcancel := context.WithTimeout(ctx, time.Duration(rng.Intn(maxCancel*1000))*time.Microsecond)
+				rows, err := pool.QueryContext(qctx, dualLagSQL, id%10)
+				if err == nil {
+					for rows.Next() {
+					}
+					_ = rows.Close()
+				}
+				qcancel()
+			}
+		}(i)
+	}
+	wg.Wait()
+	_ = pool.Close()
+
+	// Poll observer until all server-side queries drain; fail if observer stalls or drain exceeds 4m.
+	drainDeadline := time.Now().Add(4 * time.Minute)
+	for {
+		probeCtx, probeCancel := context.WithTimeout(ctx, 10*time.Second)
+		var name string
+		var running int
+		err := obs.QueryRowContext(probeCtx, "SHOW GLOBAL STATUS LIKE 'Threads_running'").Scan(&name, &running)
+		probeCancel()
+		if err != nil {
+			t.Fatalf("observer SHOW GLOBAL STATUS failed during drain: %v (db.Err=%v)", err, db.Err())
+		}
+		if running <= 1 {
+			break
+		}
+		if time.Now().After(drainDeadline) {
+			t.Fatalf("queries did not drain within 2m: Threads_running=%d", running)
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+
+	var name string
+	var diskTables, connErrsInternal int
+	if err := obs.QueryRowContext(ctx, "SHOW GLOBAL STATUS LIKE 'Created_tmp_disk_tables'").Scan(&name, &diskTables); err != nil {
+		t.Fatalf("read Created_tmp_disk_tables: %v", err)
+	}
+	if diskTables == 0 {
+		t.Fatalf("Created_tmp_disk_tables = 0, expected on-disk TempTable spills during burst")
+	}
+	if err := obs.QueryRowContext(ctx, "SHOW GLOBAL STATUS LIKE 'Connection_errors_internal'").Scan(&name, &connErrsInternal); err != nil {
+		t.Fatalf("read Connection_errors_internal: %v", err)
+	}
+	if connErrsInternal != 0 {
+		t.Fatalf("Connection_errors_internal = %d, want 0", connErrsInternal)
+	}
+	if err := obs.Close(); err != nil {
+		t.Fatalf("obs.Close: %v", err)
+	}
+
+	waitCtx, waitCancel := context.WithTimeout(ctx, 15*time.Second)
+	defer waitCancel()
+	if err := db.WaitDisconnected(waitCtx); err != nil {
+		t.Fatalf("WaitDisconnected: %v", err)
+	}
+
+	fresh, err := openQuiet()
+	if err != nil {
+		t.Fatalf("open fresh: %v", err)
+	}
+	var one int
+	if err := fresh.QueryRowContext(ctx, "SELECT 1").Scan(&one); err != nil || one != 1 {
+		_ = fresh.Close()
+		t.Fatalf("fresh SELECT 1 after drain: val=%d err=%v", one, err)
+	}
+	if err := fresh.Close(); err != nil {
+		t.Fatalf("fresh.Close: %v", err)
+	}
+	if err := db.WaitDisconnected(waitCtx); err != nil {
+		t.Fatalf("final WaitDisconnected: %v", err)
+	}
+	if err := db.Err(); err != nil {
+		t.Fatalf("db.Err() before Close: %v", err)
 	}
 	closed = true
 	if err := db.Close(); err != nil {
