@@ -480,14 +480,16 @@ WHERE e.group_id = ?`
 
 	const (
 		workers = 32
-		// Fill the 151-session server, reserving one session for the observer.
-		queries   = 150
+		// Submit one wave at startup and one per second across the three-second
+		// burst. Preconnecting removes the pacing formerly provided by dials.
+		waves     = 4
+		burstDur  = 3 * time.Second
 		maxCancel = 300 * time.Millisecond
 	)
 	// Preconnect every attempt. On Windows a dial can consume the entire
 	// query deadline, and concurrent redials can overflow the TCP backlog.
 	// Each session runs exactly one query so a cancelled connection is never reused.
-	conns := make([]*sql.Conn, queries)
+	conns := make([]*sql.Conn, workers*waves)
 	for i := range conns {
 		c, err := pool.Conn(ctx)
 		if err != nil {
@@ -498,6 +500,7 @@ WHERE e.group_id = ?`
 	}
 
 	start := make(chan struct{})
+	var started time.Time
 	var (
 		cancelledCount atomic.Int64
 		unexpectedErr  atomic.Value
@@ -542,10 +545,12 @@ WHERE e.group_id = ?`
 			defer wg.Done()
 			rng := rand.New(rand.NewSource(int64(id + 1)))
 			<-start
-			for i := id; i < len(conns); i += workers {
+			for wave := 0; wave < waves; wave++ {
+				i := wave*workers + id
 				// Give the first wave a full window so the observer can sample it.
 				timeout := maxCancel
-				if i >= workers {
+				if wave > 0 {
+					time.Sleep(time.Until(started.Add(time.Duration(wave) * burstDur / (waves - 1))))
 					timeout = time.Duration(rng.Intn(int(maxCancel/time.Microsecond))) * time.Microsecond
 				}
 				qctx, qcancel := context.WithTimeout(ctx, timeout)
@@ -573,6 +578,7 @@ WHERE e.group_id = ?`
 			}
 		}(i)
 	}
+	started = time.Now()
 	close(start)
 	wg.Wait()
 	close(stopSampler)
