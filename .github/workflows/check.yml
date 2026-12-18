@@ -19,7 +19,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - name: Checkout SHA-256 repository
+      - &checkout
+        name: Checkout SHA-256 repository
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -33,7 +34,8 @@ jobs:
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
             -c protocol.version=2 fetch --no-tags --depth=1 origin "$CHECKOUT_REF"
           git checkout --detach FETCH_HEAD
-      - uses: actions/setup-go@v5
+      - &setup-go
+        uses: actions/setup-go@v5
         with:
           go-version: '1.26.11'
           cache: true
@@ -63,24 +65,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-      - name: Checkout SHA-256 repository
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CHECKOUT_REF: ${{ github.event_name == 'pull_request' && github.ref || github.sha }}
-        run: |
-          set -euo pipefail
-          git init --object-format=sha256 -q
-          git config --local core.autocrlf false
-          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
-          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
-            -c protocol.version=2 fetch --no-tags --depth=1 origin "$CHECKOUT_REF"
-          git checkout --detach FETCH_HEAD
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.26.11'
-          cache: true
+      - *checkout
+      - *setup-go
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -100,3 +86,19 @@ jobs:
       - name: Verify application accounts with both Connector/Python modes
         shell: bash
         run: bash python/tests/run_connector_wheel.sh
+
+  spill-recovery:
+    name: Cancellation spill recovery (${{ matrix.runner }})
+    if: github.event_name == 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2025, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - *checkout
+      - *setup-go
+      - name: Repeat the release regression on native runners
+        shell: bash
+        run: go test -v -count=2 -timeout=4m -run '^TestMySQL84CancellationSpillDrainsWithoutBufferPoolStarvation$' .

@@ -483,7 +483,20 @@ WHERE e.group_id = ?`
 		burstDur  = 3 * time.Second
 		maxCancel = 300 // ms
 	)
-	stopAt := time.Now().Add(burstDur)
+	// A short query deadline can expire in the TCP handshake on Windows.
+	// Reserve a distinct connection for each worker before starting the clock.
+	first := make([]*sql.Conn, workers)
+	for i := range first {
+		c, err := pool.Conn(ctx)
+		if err != nil {
+			t.Fatalf("pre-open worker %d: %v", i, err)
+		}
+		first[i] = c
+		defer c.Close() // also release earlier reservations if setup fails
+	}
+
+	start := make(chan struct{})
+	var stopAt time.Time
 	var (
 		cancelledCount atomic.Int64
 		unexpectedErr  atomic.Value
@@ -494,6 +507,7 @@ WHERE e.group_id = ?`
 	samplerWG.Add(1)
 	go func() {
 		defer samplerWG.Done()
+		<-start
 		ticker := time.NewTicker(200 * time.Millisecond)
 		defer ticker.Stop()
 		for {
@@ -526,32 +540,46 @@ WHERE e.group_id = ?`
 		go func(id int) {
 			defer wg.Done()
 			rng := rand.New(rand.NewSource(int64(id + 1)))
-			for time.Now().Before(stopAt) {
-				qctx, qcancel := context.WithTimeout(ctx, time.Duration(rng.Intn(maxCancel*1000))*time.Microsecond)
-				rows, err := pool.QueryContext(qctx, dualLagSQL, id%10)
+			<-start
+			for initial := true; time.Now().Before(stopAt); initial = false {
+				// Submit the first wave together with a full cancellation window.
+				// Later attempts retain the randomized deadlines and pool churn.
+				query := pool.QueryContext
+				timeout := maxCancel * time.Millisecond
+				if initial {
+					query = first[id].QueryContext
+				} else {
+					timeout = time.Duration(rng.Intn(maxCancel*1000)) * time.Microsecond
+				}
+				qctx, qcancel := context.WithTimeout(ctx, timeout)
+				rows, err := query(qctx, dualLagSQL, id%10)
 				if err != nil {
 					if !isExpectedCancellationOrCapacityErr(qctx, err) {
 						unexpectedErr.CompareAndSwap(nil, fmt.Errorf("worker %d unexpected query error: %w", id, err))
 					} else if qctx.Err() != nil {
 						cancelledCount.Add(1)
 					}
-					qcancel()
-					continue
-				}
-				for rows.Next() {
-				}
-				if rerr := rows.Err(); rerr != nil {
-					if !isExpectedCancellationOrCapacityErr(qctx, rerr) {
-						unexpectedErr.CompareAndSwap(nil, fmt.Errorf("worker %d unexpected rows.Err: %w", id, rerr))
-					} else if qctx.Err() != nil {
-						cancelledCount.Add(1)
+				} else {
+					for rows.Next() {
 					}
+					if rerr := rows.Err(); rerr != nil {
+						if !isExpectedCancellationOrCapacityErr(qctx, rerr) {
+							unexpectedErr.CompareAndSwap(nil, fmt.Errorf("worker %d unexpected rows.Err: %w", id, rerr))
+						} else if qctx.Err() != nil {
+							cancelledCount.Add(1)
+						}
+					}
+					_ = rows.Close()
 				}
-				_ = rows.Close()
 				qcancel()
+				if initial {
+					_ = first[id].Close()
+				}
 			}
 		}(i)
 	}
+	stopAt = time.Now().Add(burstDur)
+	close(start)
 	wg.Wait()
 	close(stopSampler)
 	samplerWG.Wait()
@@ -563,6 +591,7 @@ WHERE e.group_id = ?`
 	if cancelledCount.Load() == 0 {
 		t.Fatal("expected at least one cancelled query during burst")
 	}
+	t.Logf("peak Threads_running=%d, cancelled=%d", peakRunning.Load(), cancelledCount.Load())
 	if peak := peakRunning.Load(); peak < 32 {
 		t.Fatalf("peak Threads_running during burst = %d, want >= 32", peak)
 	}
