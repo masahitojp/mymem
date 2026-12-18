@@ -477,12 +477,17 @@ WHERE e.group_id = ?`
 
 	// Warm up and verify exact 10-row aggregate output before the burst.
 	verifyGroupResult("pre-burst", pool, 1)
+	var statusName string
+	var diskBefore int
+	if err := obs.QueryRowContext(ctx, "SHOW GLOBAL STATUS LIKE 'Created_tmp_disk_tables'").Scan(&statusName, &diskBefore); err != nil {
+		t.Fatalf("read pre-burst Created_tmp_disk_tables: %v", err)
+	}
 
 	const (
 		workers = 32
-		// Submit one wave at startup and one per second across the three-second
-		// burst. Preconnecting removes the pacing formerly provided by dials.
-		waves     = 4
+		// Pace three full waves across the burst. Preconnecting removes the
+		// pacing formerly provided by dials. This is not a max_connections test.
+		waves     = 3
 		burstDur  = 3 * time.Second
 		maxCancel = 300 * time.Millisecond
 	)
@@ -597,7 +602,8 @@ WHERE e.group_id = ?`
 	}
 
 	// Poll observer until all server-side queries drain; fail if observer stalls or drain exceeds drainTimeout.
-	drainDeadline := time.Now().Add(drainTimeout)
+	drainStarted := time.Now()
+	drainDeadline := drainStarted.Add(drainTimeout)
 	for {
 		probeCtx, probeCancel := context.WithTimeout(ctx, 10*time.Second)
 		var name string
@@ -621,8 +627,9 @@ WHERE e.group_id = ?`
 	if err := obs.QueryRowContext(ctx, "SHOW GLOBAL STATUS LIKE 'Created_tmp_disk_tables'").Scan(&name, &diskTables); err != nil {
 		t.Fatalf("read Created_tmp_disk_tables: %v", err)
 	}
-	if diskTables == 0 {
-		t.Fatalf("Created_tmp_disk_tables = 0, expected on-disk TempTable spills during burst")
+	t.Logf("burst disk tables=%d, drain=%v", diskTables-diskBefore, time.Since(drainStarted))
+	if diskTables <= diskBefore {
+		t.Fatalf("expected disk spills during burst: Created_tmp_disk_tables before=%d after=%d", diskBefore, diskTables)
 	}
 	if err := obs.QueryRowContext(ctx, "SHOW GLOBAL STATUS LIKE 'Connection_errors_internal'").Scan(&name, &connErrsInternal); err != nil {
 		t.Fatalf("read Connection_errors_internal: %v", err)
