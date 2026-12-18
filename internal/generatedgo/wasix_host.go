@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/masahitojp/mymem/internal/entropyfs"
@@ -22,8 +24,6 @@ type wasixHost struct {
 	fsys           *base.BlockMemFS
 	cwdMu          sync.Mutex
 	cwd            string
-	flagsMu        sync.Mutex
-	fdFlags        map[int32]uint16
 }
 
 // Private BlockMemFS with explicit read-only OS entropy devices only.
@@ -115,10 +115,11 @@ func (h *wasixHost) Futex_wait(m *base.Module, addr, expected, timeout, result i
 	case 0:
 	case 1:
 		ns := binary.LittleEndian.Uint64(m.Memory[t+8:])
-		if ns > uint64(1<<63-1) {
-			panic("futex duration overflows Go time.Duration")
+		if ns > math.MaxInt64 {
+			duration = math.MaxInt64
+		} else {
+			duration = int64(ns)
 		}
-		duration = int64(ns)
 	default:
 		panic("invalid futex OptionTimestamp tag")
 	}
@@ -155,15 +156,33 @@ func (h *wasixHost) Futex_wake_all(m *base.Module, addr, out int32) int32 {
 	return h.futexWake(m, addr, out, 1<<31-1)
 }
 
+func (h *wasixHost) cloexec(fd int32, set bool, value uint16) (uint16, int32) {
+	var buf [4]byte
+	var sz atomic.Uint64
+	sz.Store(uint64(len(buf)))
+	scratch := base.Module{
+		Memory:  buf[:],
+		MemSize: &sz,
+	}
+	setFlag := int32(0)
+	if set {
+		setFlag = 1
+	}
+	rc := h.WasiStubs.Fd_cloexec(&scratch, fd, setFlag, int32(value), 0)
+	if rc < 0 {
+		return 0, -rc
+	}
+	return uint16(binary.LittleEndian.Uint32(buf[:])), 0
+}
+
 func (h *wasixHost) Path_open2(m *base.Module, fd, flags, p, length, oflags int32, rights, inherited int64, fdflags, extflags, out int32) int32 {
 	if extflags & ^int32(1) != 0 {
-		panic(fmt.Sprintf("unsupported path_open2 extflags=%d", extflags))
+		return 52 // ENOSYS
 	}
 	errno := h.WasiStubs.Path_open(m, fd, flags, p, length, oflags, rights, inherited, fdflags, out)
-	if errno == 0 {
-		h.flagsMu.Lock()
-		h.fdFlags[int32(binary.LittleEndian.Uint32(m.Memory[out:]))] = uint16(extflags)
-		h.flagsMu.Unlock()
+	if errno == 0 && extflags&1 != 0 {
+		newFD := int32(binary.LittleEndian.Uint32(m.Memory[uint32(out):]))
+		_, _ = h.cloexec(newFD, true, 1)
 	}
 	return errno
 }
@@ -172,41 +191,28 @@ func (h *wasixHost) Fd_fdflags_set(_ *base.Module, fd, flags int32) int32 {
 	if flags & ^int32(1) != 0 {
 		return 52
 	}
-	h.flagsMu.Lock()
-	defer h.flagsMu.Unlock()
-	if _, ok := h.fdFlags[fd]; !ok {
-		return 8
-	}
-	h.fdFlags[fd] = uint16(flags)
-	return 0
+	_, errno := h.cloexec(fd, true, uint16(flags))
+	return errno
 }
 
 func (h *wasixHost) Fd_fdflags_get(m *base.Module, fd, out int32) int32 {
 	if out < 0 || uint64(out)+2 > m.MemSize.Load() {
 		return 21
 	}
-	h.flagsMu.Lock()
-	defer h.flagsMu.Unlock()
-	flags, ok := h.fdFlags[fd]
-	if !ok {
-		return 8
+	flags, errno := h.cloexec(fd, false, 0)
+	if errno != 0 {
+		return errno
 	}
-	binary.LittleEndian.PutUint16(m.Memory[out:], flags)
+	binary.LittleEndian.PutUint16(m.Memory[uint32(out):], flags)
 	return 0
 }
 
 func (h *wasixHost) Fd_dup(m *base.Module, l0, l1 int32) int32 {
-	h.flagsMu.Lock()
-	defer h.flagsMu.Unlock()
-	rc := h.WasiStubs.Fd_dup(m, l0, l1)
-	if rc == 0 {
-		h.fdFlags[int32(binary.LittleEndian.Uint32(m.Memory[l1:]))] = 0
-	}
-	return rc
+	return h.WasiStubs.Fd_dup(m, l0, l1)
 }
 
 func (h *wasixHost) Fd_dup2(_ *base.Module, _, _, _, _ int32) int32 {
-	panic("unimplemented WASIX: Fd_dup2")
+	return 52 // ENOSYS
 }
 
 func (h *wasixHost) Thread_signal(m *base.Module, tid, sig int32) int32 {
