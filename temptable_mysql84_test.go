@@ -377,7 +377,7 @@ func TestMySQL84CancellationSpillDrainsWithoutBufferPoolStarvation(t *testing.T)
 	if err != nil {
 		t.Fatalf("open pool: %v", err)
 	}
-	pool.SetMaxIdleConns(34)
+	pool.SetMaxIdleConns(0)
 	defer pool.Close()
 
 	exec := func(stmt string) {
@@ -477,13 +477,35 @@ WHERE e.group_id = ?`
 
 	// Warm up and verify exact 10-row aggregate output before the burst.
 	verifyGroupResult("pre-burst", pool, 1)
+	var statusName string
+	var diskBefore int
+	if err := obs.QueryRowContext(ctx, "SHOW GLOBAL STATUS LIKE 'Created_tmp_disk_tables'").Scan(&statusName, &diskBefore); err != nil {
+		t.Fatalf("read pre-burst Created_tmp_disk_tables: %v", err)
+	}
 
 	const (
-		workers   = 32
+		workers = 32
+		// Pace three full waves across the burst. Preconnecting removes the
+		// pacing formerly provided by dials. This is not a max_connections test.
+		waves     = 3
 		burstDur  = 3 * time.Second
-		maxCancel = 300 // ms
+		maxCancel = 300 * time.Millisecond
 	)
-	stopAt := time.Now().Add(burstDur)
+	// Preconnect every attempt. On Windows a dial can consume the entire
+	// query deadline, and concurrent redials can overflow the TCP backlog.
+	// Each session runs exactly one query so a cancelled connection is never reused.
+	conns := make([]*sql.Conn, workers*waves)
+	for i := range conns {
+		c, err := pool.Conn(ctx)
+		if err != nil {
+			t.Fatalf("pre-open session %d: %v", i, err)
+		}
+		conns[i] = c
+		defer c.Close() // release earlier reservations if setup fails
+	}
+
+	start := make(chan struct{})
+	var started time.Time
 	var (
 		cancelledCount atomic.Int64
 		unexpectedErr  atomic.Value
@@ -494,6 +516,7 @@ WHERE e.group_id = ?`
 	samplerWG.Add(1)
 	go func() {
 		defer samplerWG.Done()
+		<-start
 		ticker := time.NewTicker(200 * time.Millisecond)
 		defer ticker.Stop()
 		for {
@@ -526,32 +549,42 @@ WHERE e.group_id = ?`
 		go func(id int) {
 			defer wg.Done()
 			rng := rand.New(rand.NewSource(int64(id + 1)))
-			for time.Now().Before(stopAt) {
-				qctx, qcancel := context.WithTimeout(ctx, time.Duration(rng.Intn(maxCancel*1000))*time.Microsecond)
-				rows, err := pool.QueryContext(qctx, dualLagSQL, id%10)
+			<-start
+			for wave := 0; wave < waves; wave++ {
+				i := wave*workers + id
+				// Give the first wave a full window so the observer can sample it.
+				timeout := maxCancel
+				if wave > 0 {
+					time.Sleep(time.Until(started.Add(time.Duration(wave) * burstDur / (waves - 1))))
+					timeout = time.Duration(rng.Intn(int(maxCancel/time.Microsecond))) * time.Microsecond
+				}
+				qctx, qcancel := context.WithTimeout(ctx, timeout)
+				rows, err := conns[i].QueryContext(qctx, dualLagSQL, id%10)
 				if err != nil {
 					if !isExpectedCancellationOrCapacityErr(qctx, err) {
 						unexpectedErr.CompareAndSwap(nil, fmt.Errorf("worker %d unexpected query error: %w", id, err))
 					} else if qctx.Err() != nil {
 						cancelledCount.Add(1)
 					}
-					qcancel()
-					continue
-				}
-				for rows.Next() {
-				}
-				if rerr := rows.Err(); rerr != nil {
-					if !isExpectedCancellationOrCapacityErr(qctx, rerr) {
-						unexpectedErr.CompareAndSwap(nil, fmt.Errorf("worker %d unexpected rows.Err: %w", id, rerr))
-					} else if qctx.Err() != nil {
-						cancelledCount.Add(1)
+				} else {
+					for rows.Next() {
 					}
+					if rerr := rows.Err(); rerr != nil {
+						if !isExpectedCancellationOrCapacityErr(qctx, rerr) {
+							unexpectedErr.CompareAndSwap(nil, fmt.Errorf("worker %d unexpected rows.Err: %w", id, rerr))
+						} else if qctx.Err() != nil {
+							cancelledCount.Add(1)
+						}
+					}
+					_ = rows.Close()
 				}
-				_ = rows.Close()
 				qcancel()
+				_ = conns[i].Close()
 			}
 		}(i)
 	}
+	started = time.Now()
+	close(start)
 	wg.Wait()
 	close(stopSampler)
 	samplerWG.Wait()
@@ -563,12 +596,14 @@ WHERE e.group_id = ?`
 	if cancelledCount.Load() == 0 {
 		t.Fatal("expected at least one cancelled query during burst")
 	}
+	t.Logf("peak Threads_running=%d, cancelled=%d", peakRunning.Load(), cancelledCount.Load())
 	if peak := peakRunning.Load(); peak < 32 {
 		t.Fatalf("peak Threads_running during burst = %d, want >= 32", peak)
 	}
 
 	// Poll observer until all server-side queries drain; fail if observer stalls or drain exceeds drainTimeout.
-	drainDeadline := time.Now().Add(drainTimeout)
+	drainStarted := time.Now()
+	drainDeadline := drainStarted.Add(drainTimeout)
 	for {
 		probeCtx, probeCancel := context.WithTimeout(ctx, 10*time.Second)
 		var name string
@@ -592,8 +627,9 @@ WHERE e.group_id = ?`
 	if err := obs.QueryRowContext(ctx, "SHOW GLOBAL STATUS LIKE 'Created_tmp_disk_tables'").Scan(&name, &diskTables); err != nil {
 		t.Fatalf("read Created_tmp_disk_tables: %v", err)
 	}
-	if diskTables == 0 {
-		t.Fatalf("Created_tmp_disk_tables = 0, expected on-disk TempTable spills during burst")
+	t.Logf("burst disk tables=%d, drain=%v", diskTables-diskBefore, time.Since(drainStarted))
+	if diskTables <= diskBefore {
+		t.Fatalf("expected disk spills during burst: Created_tmp_disk_tables before=%d after=%d", diskBefore, diskTables)
 	}
 	if err := obs.QueryRowContext(ctx, "SHOW GLOBAL STATUS LIKE 'Connection_errors_internal'").Scan(&name, &connErrsInternal); err != nil {
 		t.Fatalf("read Connection_errors_internal: %v", err)
