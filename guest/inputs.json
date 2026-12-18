@@ -28,5 +28,5 @@
     "m4_deb": "m4=1.4.21-1",
     "m4_sha256": "1890e37e38fd64bc10630e508f4a013a76bddbe05be2ed89e68df28463712b55"
   },
-  "expected_guest_sha256": "fdd2567bded10f2cdc599dcaa1bdb67659de45b1e4f15518791c2cd2bffb5f32"
+  "expected_guest_sha256": "f07e005107ee7b9f24de0380df3fa1cf36f1a424f78c6f43ee3dab2f1ac6c292"
 }

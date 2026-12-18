@@ -205,7 +205,7 @@ cmake -G Ninja -S mysql -B mysql-wasix32 \
   -DCMAKE_CXX_STANDARD=20 -DCMAKE_CXX_STANDARD_REQUIRED=ON \
   -UHAVE_SYS_MMAN_H -DTMPDIR=/tmp \
   -DMYSQL_EXPERIMENT_WASIX32=ON \
-  -DCMAKE_EXE_LINKER_FLAGS="-flto=thin -Xlinker --mllvm=-mattr=+atomics,+bulk-memory,+mutable-globals,+exception-handling -Wl,--import-memory,--max-memory=536870912,--gc-sections,--strip-debug,--thinlto-jobs=$build_jobs" \
+  -DCMAKE_EXE_LINKER_FLAGS="-flto=thin -Xlinker --mllvm=-mattr=+atomics,+bulk-memory,+mutable-globals,+exception-handling -Wl,--mllvm=-exception-model=wasm,--mllvm=-wasm-enable-eh,--import-memory,--max-memory=536870912,--gc-sections,--strip-debug,--thinlto-jobs=$build_jobs" \
   -DCMAKE_C_FLAGS="-pthread -ffunction-sections -fdata-sections -D_WASI_EMULATED_MMAN -idirafter$mysql_patches/static-loader" \
   -DCMAKE_CXX_FLAGS="-pthread -ffunction-sections -fdata-sections -D_WASI_EMULATED_MMAN -fwasm-exceptions -idirafter$mysql_patches/static-loader" \
   -DCMAKE_C_STANDARD_LIBRARIES="-lwasi-emulated-mman" \

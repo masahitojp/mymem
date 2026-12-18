@@ -3,6 +3,7 @@ package mymem_test
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -287,6 +288,81 @@ func TestMySQL84TempTableDefaultRamPreventsOOMAnd1135(t *testing.T) {
 	}
 	if err := db.WaitDisconnected(waitCtx); err != nil {
 		t.Fatalf("final WaitDisconnected: %v", err)
+	}
+	closed = true
+	if err := db.Close(); err != nil {
+		t.Fatalf("db.Close: %v", err)
+	}
+}
+
+// Verify C++ Wasm exception catches remain intact outside storage/temptable
+// (specifically sql_gis / Boost.Geometry under ThinLTO).
+func TestMySQL84GISExceptionDoesNotStrandConnection(t *testing.T) {
+	if testing.Short() {
+		t.Skip("MySQL E2E")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	db, err := mymem.Start(ctx, mymem.Options{ShutdownTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = db.Close()
+		}
+	}()
+
+	pool, err := sql.Open("mysql", db.DSN())
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer pool.Close()
+
+	conn, err := pool.Conn(ctx)
+	if err != nil {
+		t.Fatalf("pool.Conn: %v", err)
+	}
+	defer conn.Close()
+
+	var geom []byte
+	err = conn.QueryRowContext(
+		ctx,
+		"SELECT ST_Buffer(ST_GeomFromText('LINESTRING(0 0, 1 1)', 4326), 10)",
+	).Scan(&geom)
+	var mysqlErr *mysql.MySQLError
+	if !errors.As(err, &mysqlErr) || mysqlErr.Number != 3618 {
+		t.Fatalf("ST_Buffer(geographic LINESTRING) err = %v, want MySQL error 3618", err)
+	}
+
+	// Same pinned session must stay usable immediately after the caught GIS exception.
+	var one int
+	if err := conn.QueryRowContext(ctx, "SELECT 1").Scan(&one); err != nil || one != 1 {
+		t.Fatalf("same-session SELECT 1 after GIS error: val=%d err=%v", one, err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatalf("conn.Close: %v", err)
+	}
+	if err := pool.Close(); err != nil {
+		t.Fatalf("pool.Close: %v", err)
+	}
+
+	// A fresh connection must also succeed and the instance must shut down cleanly.
+	fresh, err := sql.Open("mysql", db.DSN())
+	if err != nil {
+		t.Fatalf("open fresh: %v", err)
+	}
+	if err := fresh.QueryRowContext(ctx, "SELECT 1").Scan(&one); err != nil || one != 1 {
+		_ = fresh.Close()
+		t.Fatalf("fresh SELECT 1 after GIS error: val=%d err=%v", one, err)
+	}
+	if err := fresh.Close(); err != nil {
+		t.Fatalf("fresh.Close: %v", err)
+	}
+	if err := db.WaitDisconnected(ctx); err != nil {
+		t.Fatalf("WaitDisconnected: %v", err)
 	}
 	closed = true
 	if err := db.Close(); err != nil {
