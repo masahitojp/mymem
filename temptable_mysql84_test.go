@@ -377,7 +377,7 @@ func TestMySQL84CancellationSpillDrainsWithoutBufferPoolStarvation(t *testing.T)
 	if err != nil {
 		t.Fatalf("open pool: %v", err)
 	}
-	pool.SetMaxIdleConns(34)
+	pool.SetMaxIdleConns(0)
 	defer pool.Close()
 
 	exec := func(stmt string) {
@@ -479,24 +479,25 @@ WHERE e.group_id = ?`
 	verifyGroupResult("pre-burst", pool, 1)
 
 	const (
-		workers   = 32
-		burstDur  = 3 * time.Second
-		maxCancel = 300 // ms
+		workers = 32
+		// Fill the 151-session server, reserving one session for the observer.
+		queries   = 150
+		maxCancel = 300 * time.Millisecond
 	)
-	// A short query deadline can expire in the TCP handshake on Windows.
-	// Reserve a distinct connection for each worker before starting the clock.
-	first := make([]*sql.Conn, workers)
-	for i := range first {
+	// Preconnect every attempt. On Windows a dial can consume the entire
+	// query deadline, and concurrent redials can overflow the TCP backlog.
+	// Each session runs exactly one query so a cancelled connection is never reused.
+	conns := make([]*sql.Conn, queries)
+	for i := range conns {
 		c, err := pool.Conn(ctx)
 		if err != nil {
-			t.Fatalf("pre-open worker %d: %v", i, err)
+			t.Fatalf("pre-open session %d: %v", i, err)
 		}
-		first[i] = c
-		defer c.Close() // also release earlier reservations if setup fails
+		conns[i] = c
+		defer c.Close() // release earlier reservations if setup fails
 	}
 
 	start := make(chan struct{})
-	var stopAt time.Time
 	var (
 		cancelledCount atomic.Int64
 		unexpectedErr  atomic.Value
@@ -541,18 +542,14 @@ WHERE e.group_id = ?`
 			defer wg.Done()
 			rng := rand.New(rand.NewSource(int64(id + 1)))
 			<-start
-			for initial := true; time.Now().Before(stopAt); initial = false {
-				// Submit the first wave together with a full cancellation window.
-				// Later attempts retain the randomized deadlines and pool churn.
-				query := pool.QueryContext
-				timeout := maxCancel * time.Millisecond
-				if initial {
-					query = first[id].QueryContext
-				} else {
-					timeout = time.Duration(rng.Intn(maxCancel*1000)) * time.Microsecond
+			for i := id; i < len(conns); i += workers {
+				// Give the first wave a full window so the observer can sample it.
+				timeout := maxCancel
+				if i >= workers {
+					timeout = time.Duration(rng.Intn(int(maxCancel/time.Microsecond))) * time.Microsecond
 				}
 				qctx, qcancel := context.WithTimeout(ctx, timeout)
-				rows, err := query(qctx, dualLagSQL, id%10)
+				rows, err := conns[i].QueryContext(qctx, dualLagSQL, id%10)
 				if err != nil {
 					if !isExpectedCancellationOrCapacityErr(qctx, err) {
 						unexpectedErr.CompareAndSwap(nil, fmt.Errorf("worker %d unexpected query error: %w", id, err))
@@ -572,13 +569,10 @@ WHERE e.group_id = ?`
 					_ = rows.Close()
 				}
 				qcancel()
-				if initial {
-					_ = first[id].Close()
-				}
+				_ = conns[i].Close()
 			}
 		}(i)
 	}
-	stopAt = time.Now().Add(burstDur)
 	close(start)
 	wg.Wait()
 	close(stopSampler)
