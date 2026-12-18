@@ -239,7 +239,6 @@ func runGuestSync(
 		WasiStubs: wasi,
 		fsys:      fsys,
 		cwd:       "/",
-		fdFlags:   map[int32]uint16{0: 0, 1: 0, 2: 0, 3: 0},
 	}
 	var module *base.Module
 	if mem, size := mapGuestMemory(base.MapMemory); mem != nil {
