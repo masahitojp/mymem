@@ -363,13 +363,20 @@ func TestLocalInfile(t *testing.T) {
 		return db
 	}
 	for _, prewarm := range []int{0, 1} {
-		opts := map[string]string{"local_infile": "ON", "innodb_snapshot_isolation": "OFF"}
+		opts := map[string]string{"local_infile": "ON", "innodb_snapshot_isolation": "OFF", "max_connections": "4"}
 		db := start(opts)
 		defer db.Close()
 		opts["local_infile"] = "OFF"
+		opts["max_connections"] = "32"
+		if got := db.server.Capacity(); got != 4 {
+			t.Fatalf("host capacity=%d, want 4", got)
+		}
 		if prewarm == 0 {
 			for _, settings := range []map[string]string{nil, {"local_infile": "OFF"}} {
 				other := start(settings)
+				if got := other.server.Capacity(); got != 151 {
+					t.Fatalf("default capacity=%d, want 151", got)
+				}
 				checkLocalInfile(t, other.DSN(), false, nil)
 				other.Close()
 			}
@@ -394,6 +401,9 @@ func TestLocalInfile(t *testing.T) {
 		defer child.Close()
 		if ready != nil && child != ready {
 			t.Fatal("missed prewarmed fork")
+		}
+		if got := child.server.Capacity(); got != 4 {
+			t.Fatalf("fork capacity=%d, want 4", got)
 		}
 		checkLocalInfile(t, child.DSN(), true, nil)
 	}

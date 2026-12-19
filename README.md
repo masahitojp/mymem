@@ -55,7 +55,34 @@ with mymem.start(user="app", password="sample7", database="app_test") as db:
 
 ### Connection limits
 
-The default `max_connections` is 151. At that limit, MySQL rejects ordinary
+Set `max_connections` at startup to test pool exhaustion with fewer clients.
+The supported range is **1–151**, with a default of **151**.
+
+```go
+db, err := mymem.Start(ctx, mymem.Options{
+    ServerOptions: map[string]string{"max_connections": "4"},
+})
+```
+
+```python
+with mymem.start(server_options={"max_connections": "4"}) as db:
+    print(db.connection_info()["port"])
+```
+
+Use a decimal string without signs, spaces or leading zeros. Invalid values
+such as `"0"`, `"04"` and `"300"` fail at startup with `invalid_options`.
+Snapshots preserve the limit across forks and Live resets. A fork cannot
+override it. To change the limit, start a new instance. SQL
+`SET GLOBAL max_connections` alone leaves the host's admission limit unchanged.
+
+**Memory limitation.** The guest has a 512 MiB memory ceiling. We cap the
+setting at 151 because an experimental limit of 200 allowed enough concurrent
+queries to exhaust guest memory and terminate the instance
+([#60](https://github.com/masahitojp/mymem/issues/60)). Even within the
+supported range, memory use depends on the queries. Limit active queries in
+your client pool when tests build large temporary tables.
+
+At the configured limit, MySQL rejects ordinary
 accounts with error 1040 (Too many connections). One additional session is
 reserved for an administrator with `CONNECTION_ADMIN`, such as the built-in
 root account. Once that session is in use, MySQL rejects further logins

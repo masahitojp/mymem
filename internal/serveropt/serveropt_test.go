@@ -65,7 +65,7 @@ func TestNormalizeAndRenderMyCnf(t *testing.T) {
 			in   map[string]string
 			sub  string
 		}{
-			{"unknown_key", map[string]string{"max_connections": "100"}, "unsupported"},
+			{"unknown_key", map[string]string{"unknown_option": "100"}, "unsupported"},
 			{"duplicate_normalized_key", map[string]string{"innodb_snapshot_isolation": "ON", "innodb-snapshot-isolation": "OFF"}, "duplicate"},
 			{"bad_value", map[string]string{"innodb_snapshot_isolation": "0"}, "ON or OFF"},
 			{"empty_value", map[string]string{"innodb_snapshot_isolation": ""}, "ON or OFF"},
@@ -101,7 +101,7 @@ func TestNormalizeAndRenderMyCnf(t *testing.T) {
 func TestLocalInfile(t *testing.T) {
 	for _, value := range []string{"ON", "OFF"} {
 		opts, err := Normalize(map[string]string{
-			"LOCAL-INFILE": strings.ToLower(value),
+			"LOCAL-INFILE":             strings.ToLower(value),
 			KeyInnoDBSnapshotIsolation: "OFF",
 		})
 		if err != nil || opts[KeyLocalInfile] != value || opts[KeyInnoDBSnapshotIsolation] != "OFF" {
@@ -115,5 +115,22 @@ func TestLocalInfile(t *testing.T) {
 	}
 	if _, err := Normalize(map[string]string{"local_infile": "ON", "local-infile": "OFF"}); err == nil {
 		t.Error("accepted duplicate local_infile")
+	}
+}
+
+func TestMaxConnections(t *testing.T) {
+	for _, v := range []string{"1", "2", "4", "32", "151"} {
+		got, err := Normalize(map[string]string{"MAX-CONNECTIONS": v})
+		if err != nil || got["max_connections"] != v || strings.Count(string(RenderMyCnf(got)), "max-connections="+v+"\n") != 2 {
+			t.Errorf("value %q: %v, %v", v, got, err)
+		}
+	}
+	for _, v := range []string{"", "0", "-1", "+1", "01", " 1", "1 ", "1\n", "1.0", "152", "300", "9999999999999999999999999"} {
+		if _, err := Normalize(map[string]string{"max_connections": v}); err == nil || !strings.Contains(err.Error(), "1 to 151") {
+			t.Errorf("value %q: %v", v, err)
+		}
+	}
+	if _, err := Normalize(map[string]string{"max_connections": "2", "MAX-CONNECTIONS": "1"}); err == nil {
+		t.Error("accepted duplicate limit")
 	}
 }

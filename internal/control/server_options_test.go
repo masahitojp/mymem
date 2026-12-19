@@ -61,7 +61,7 @@ func TestStartRejectsInvalidServerOptionsBeforeCreatingLog(t *testing.T) {
 }
 
 func TestTransferStartRejectsInvalidServerOptions(t *testing.T) {
-	for _, key := range []string{"innodb_snapshot_isolation", "local_infile"} {
+	for _, key := range []string{"innodb_snapshot_isolation", "local_infile", "max_connections"} {
 		t.Run(key, func(t *testing.T) {
 			m := newManager()
 			res, err := m.call(context.Background(), Request{
@@ -85,6 +85,7 @@ func TestForkRejectsServerOptionsOverride(t *testing.T) {
 	m := newManager()
 	for name, opts := range map[string]map[string]string{
 		"local":    {"local_infile": "ON"},
+		"limit":    {"max_connections": "2"},
 		"nonempty": {"innodb_snapshot_isolation": "OFF"},
 		"empty":    {},
 	} {
