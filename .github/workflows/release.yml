@@ -50,7 +50,7 @@ jobs:
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
             -c protocol.version=2 fetch --tags origin "$CANDIDATE_REF"
           git checkout --detach FETCH_HEAD
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Verify exact commit identity and release metadata
@@ -109,11 +109,11 @@ jobs:
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
             -c protocol.version=2 fetch --no-tags --depth=1 origin "$CANDIDATE_REF"
           git checkout --detach FETCH_HEAD
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: '1.26.11'
           cache: true
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Verify Go E2E natively
@@ -139,14 +139,14 @@ jobs:
           fi
           "$VENV_PY" -m pip install --no-deps dist/mymem-*.whl
           env -u MYMEM_HOST_BINARY "$VENV_PY" -m unittest discover -s python/tests -v
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         if: runner.os == 'macOS' || runner.os == 'Windows'
         with:
           python-version: '3.11'
       - name: Verify application accounts with both Connector/Python modes
         shell: bash
         run: bash python/tests/run_connector_wheel.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: wheel-${{ matrix.platform }}
           path: dist/mymem-*.whl
@@ -172,10 +172,10 @@ jobs:
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
             -c protocol.version=2 fetch --no-tags --depth=1 origin "$CANDIDATE_REF"
           git checkout --detach FETCH_HEAD
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: wheel-*
           path: dist
@@ -194,7 +194,7 @@ jobs:
           python3 scripts/build_release_bundle.py --version "$VERSION" --dist-dir dist
           cat dist/SHA256SUMS
           echo "READY: verified 4 platform wheels, Go modules (<500 MiB), GPL source, provenance, and SHA256SUMS." >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-bundle-${{ inputs.version }}
           path: dist/*
@@ -223,7 +223,7 @@ jobs:
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
             -c protocol.version=2 fetch --tags origin "$CANDIDATE_REF"
           git checkout --detach FETCH_HEAD
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: release-bundle-${{ inputs.version }}
           path: dist
@@ -278,7 +278,7 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: release-bundle-${{ inputs.version }}
           path: dist
@@ -344,11 +344,11 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: '1.26.11'
           cache: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Smoke test published Go module via proxy.golang.org
