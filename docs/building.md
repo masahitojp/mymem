@@ -67,12 +67,23 @@ bash scripts/translate_guest.sh build/guest-work
 This emits pure-Go MySQL 8.4.13.1 packages under `internal/generatedgo/code`,
 installs `guest/baseoverlay/` (`BlockMemFS`, locks, `FreezeRootAt`, WASIX32
 sockets) and `scripts/attach_base.py` runtime patches (`AtomicWait` wakeup fix,
-worker-trap propagation, and `wasix-libc` `find_relpath` serialization), embeds
+worker-trap propagation, per-instance fences, and `wasix-libc` `find_relpath` serialization), embeds
 `errmsg.sys`, generates the compressed cold MySQL 8.4.13.1 baseline
 `internal/generatedgo/cold_baseline.tar.gz` via `cmd/mymem-gen-baseline`, and
 writes `guest_identity_generated.go`. Check the new guest SHA-256 against
 `build/guest-work/artifacts.sha256` and update `expected_guest_sha256` in
 `guest/inputs.json` when adopting a new build.
+
+When updating wasm2go, verify that each instance owns one ThreadPool and
+one MemMu and that all its workers share both pointers. The local AtomicFence
+patch relies on this pairing. MemoryGrow, AccessMemory and forkRuntimeMapping
+keep MemMu locked and mark entry and exit by adding one to the pool's atomic
+counter. Each fence adds two, preserving parity even across wraparound.
+An even result orders the fence outside the protected work. An odd result
+requires repeating the operation under MemMu. A nil pool retains the lock path.
+Review new MemMu users before adapting the generation guard. Run the base
+race tests and the [recovery benchmark](../benchmarks/cancellation-recovery/)
+when touching this protocol.
 
 To restore the selective `MemoryEA32` optimization after translation, collect a
 fresh CPU profile. Do not reuse one from a previous guest: the translated

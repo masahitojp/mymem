@@ -6,6 +6,85 @@ import shutil
 import sys
 
 
+# A worker copies Module by value. Keep the counter in the shared ThreadPool
+# without adding a new pointer to every generated constructor.
+POOL = """type ThreadPool struct {
+\tnextTID   atomic.Int32
+\twg        sync.WaitGroup
+\tRelpathMu sync.Mutex"""
+FENCE_POOL = POOL + """
+
+	// Even outside memory critical sections. See AtomicFence.
+	fenceEpoch atomic.Uint64"""
+LOCK = """	m.MemMu.Lock()
+	defer m.MemMu.Unlock()"""
+MARKED_LOCK = LOCK + """
+	if p := m.Threads; p != nil {
+		p.fenceEpoch.Add(1)
+		defer p.fenceEpoch.Add(1) // even again before unlocking, including on panic
+	}"""
+OLD_FENCE = """// atomicFence is a sequentially consistent full barrier. Locking any mutex
+// provides one under the Go memory model, and memMu is always present.
+//
+//go:noinline
+func AtomicFence(m *Module) int32 {
+	m.MemMu.Lock()
+	m.MemMu.Unlock()
+	return 0
+}"""
+NEW_FENCE = """// AtomicFence orders all agents of this instance on one atomic word.
+// Each read-modify-write observes its predecessor. Adding two preserves
+// the low bit through wraparound. An even result orders the fence outside
+// the memory critical sections. On odd, wait for the holder and perform
+// the ordering operation again under MemMu.
+//
+//go:noinline
+func AtomicFence(m *Module) int32 {
+	p := m.Threads
+	if p != nil && p.fenceEpoch.Add(2)&1 == 0 {
+		return 0
+	}
+	m.MemMu.Lock()
+	if p != nil {
+		p.fenceEpoch.Add(2)
+	}
+	m.MemMu.Unlock()
+	return 0
+}"""
+
+
+def patch_instance_fence(base: str, image: str) -> tuple[str, str]:
+    """Update the entire MemMu protocol or reject mixed/unknown output."""
+    patched = "fenceEpoch" in base or "fenceEpoch" in image
+    fence = NEW_FENCE if patched else OLD_FENCE
+    if base.count(POOL) != 1 or base.count(fence) != 1:
+        raise RuntimeError("unexpected ThreadPool or AtomicFence")
+    # Account for every reference, including aliases and TryLock.
+    lock = MARKED_LOCK if patched else LOCK
+    sites = (
+        (base.replace(fence, ""), ("MemoryGrow", "AccessMemory")),
+        (image, ("forkRuntimeMapping",)),
+    )
+    for text, names in sites:
+        rest = text.replace(lock, "").replace(FENCE_POOL, "")
+        if text.count(lock) != len(names) or re.search(r"\.\s*MemMu\b|\bfenceEpoch\b", rest):
+            raise RuntimeError("unexpected MemMu or fenceEpoch sites")
+        for name in names:
+            signature = f"func {name}(m *Module"
+            if text.count(signature) != 1:
+                raise RuntimeError(f"missing or duplicate {name}")
+            body = text.split(signature, 1)[1].partition("\n")[2]
+            if not body.lstrip("\n").startswith(lock + "\n"):
+                raise RuntimeError(f"unexpected {name} memory prologue")
+    if patched:
+        if base.count(FENCE_POOL) != 1:
+            raise RuntimeError("partial instance fence patch")
+        return base, image
+    base = base.replace(POOL, FENCE_POOL)
+    base = base.replace(OLD_FENCE, NEW_FENCE).replace(LOCK, MARKED_LOCK)
+    return base, image.replace(LOCK, MARKED_LOCK)
+
+
 def main() -> None:
     if len(sys.argv) != 3:
         raise SystemExit("usage: attach_base.py OVERLAY_DIR GENERATED_BASE_DIR")
@@ -96,10 +175,7 @@ def main() -> None:
     pool_before = """type ThreadPool struct {
 \tnextTID atomic.Int32
 \twg      sync.WaitGroup"""
-    pool_after = """type ThreadPool struct {
-\tnextTID   atomic.Int32
-\twg        sync.WaitGroup
-\tRelpathMu sync.Mutex"""
+    pool_after = POOL
     if pool_after not in text:
         if text.count(pool_before) != 1:
             raise RuntimeError("unexpected generated ThreadPool struct in base.go")
@@ -264,7 +340,14 @@ func MemoryEA32(m *Module, addr uint32, offset, end uint64) uint64 {
             raise RuntimeError("unexpected generated MemoryEA in base.go")
         text = text.replace(ea_before, ea_after, 1)
 
+    image_go = target / "sharedimage.go"
+    text, image = patch_instance_fence(text, image_go.read_text())
+    for src in target.glob("*.go"):
+        if src not in (base_go, image_go) and not src.name.endswith("_test.go"):
+            if re.search(r"\.\s*MemMu\b", src.read_text()):
+                raise RuntimeError(f"unexpected MemMu use in {src.name}")
     base_go.write_text(text)
+    image_go.write_text(image)
 
     # Guard upstream wasix-libc libpreopen.c find_relpath(): it unlocks cwd_lock
     # before writing into and scanning its static global path buffer, causing

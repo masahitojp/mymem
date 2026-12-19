@@ -411,6 +411,10 @@ var errNoMappings = fmt.Errorf("wasm2go: memory mappings are not supported on th
 func forkRuntimeMapping(m *Module) (memory []byte, memSize uint64, err error) {
 	m.MemMu.Lock()
 	defer m.MemMu.Unlock()
+	if p := m.Threads; p != nil {
+		p.fenceEpoch.Add(1)
+		defer p.fenceEpoch.Add(1) // even again before unlocking, including on panic
+	}
 	memSize = m.MemSize.Load()
 	r := runtimeMappingOf(m.Memory)
 	if r == nil {
