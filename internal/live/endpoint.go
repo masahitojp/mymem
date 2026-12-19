@@ -22,9 +22,12 @@ type Child interface {
 	Failure() error
 }
 type Factory struct {
-	dial  func(context.Context, string) (net.Conn, error)
-	Check func() error
-	Start func(context.Context) (Child, error)
+	// AdmissionWait bounds the single accept loop's wait at capacity.
+	// Zero preserves immediate rejection.
+	AdmissionWait time.Duration
+	dial          func(context.Context, string) (net.Conn, error)
+	Check         func() error
+	Start         func(context.Context) (Child, error)
 	// Reserve is nonblocking. Healthy Reset reserves before draining; failed
 	// Reset retries owned cleanup before requesting explicit parent recovery.
 	Reserve func(context.Context, bool) (*Reservation, error)
@@ -279,6 +282,31 @@ func (e *Endpoint) Status() Status {
 	return s
 }
 func (e *Endpoint) signal() { close(e.changed); e.changed = make(chan struct{}) }
+
+// Called with e.mu held. Only the accept loop adds clients, so once a
+// client leaves no other admission can claim the slot while we wake up.
+func (e *Endpoint) canAdmitLocked() bool {
+	if e.status.State != "ready" || e.child.Failure() != nil {
+		return false
+	}
+	if len(e.clients) < e.child.Capacity() {
+		return true
+	}
+	if e.factory.AdmissionWait <= 0 {
+		return false
+	}
+	generation, changed := e.status.Generation, e.changed
+	e.mu.Unlock()
+	select {
+	case <-changed:
+	case <-time.After(e.factory.AdmissionWait):
+		e.mu.Lock()
+		return false
+	}
+	e.mu.Lock()
+	return e.status.Generation == generation && e.status.State == "ready" && e.child.Failure() == nil && len(e.clients) < e.child.Capacity()
+}
+
 func (e *Endpoint) accept() {
 	defer close(e.accepted)
 	for {
@@ -287,7 +315,7 @@ func (e *Endpoint) accept() {
 			return
 		}
 		e.mu.Lock()
-		if e.status.State != "ready" || e.child.Failure() != nil || len(e.clients) >= e.child.Capacity() {
+		if !e.canAdmitLocked() {
 			e.mu.Unlock()
 			client.Close()
 			continue

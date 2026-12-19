@@ -469,7 +469,7 @@ func (s *mysql84Service) serveTCP() {
 		if err != nil {
 			return
 		}
-		if err := s.admitActive(); err != nil {
+		if err := s.admitActive(context.Background()); err != nil {
 			_ = conn.Close()
 			continue
 		}
@@ -575,22 +575,48 @@ func (s *mysql84Service) waitReady(ctx context.Context, readyTLS *tls.Config) er
 
 func (s *mysql84Service) Port() int { return s.port }
 
-func (s *mysql84Service) admitActive() error {
+func (s *mysql84Service) admitActive(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || s.capturing {
-		return &host.Rejected{Code: "closed", Message: "mysql84 service closed"}
+	var deadline time.Time
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if s.closed || s.capturing {
+			return &host.Rejected{Code: "closed", Message: "mysql84 service closed"}
+		}
+		if s.failure != nil {
+			return s.failure
+		}
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			return &host.Rejected{Code: "capacity", Message: "mysql84 connection capacity reached"}
+		}
+		if s.active < s.capacity+host.MySQLTransportHeadroom {
+			s.active++
+			s.signalActiveLocked()
+			return nil
+		}
+		// Wait only on the saturated path. Contending dials share the change
+		// notification, so recheck and reserve atomically without renewing the budget.
+		if deadline.IsZero() {
+			deadline = time.Now().Add(host.MySQLAdmissionWait)
+		}
+		changed := s.disconnectChange
+		s.mu.Unlock()
+		select {
+		case <-changed:
+		case <-s.failed:
+		case <-ctx.Done():
+		case <-time.After(time.Until(deadline)):
+		}
+		s.mu.Lock()
 	}
-	if s.failure != nil {
-		return s.failure
-	}
-	if s.active >= s.capacity {
-		return &host.Rejected{Code: "capacity", Message: "mysql84 connection capacity reached"}
-	}
-	s.active++
+}
+
+func (s *mysql84Service) signalActiveLocked() {
 	close(s.disconnectChange)
 	s.disconnectChange = make(chan struct{})
-	return nil
 }
 
 func (s *mysql84Service) bindTerminate(fn func()) {
@@ -638,8 +664,7 @@ func (s *mysql84Service) releaseActive(c *serverTrackedConn) {
 	if s.active > 0 {
 		s.active--
 	}
-	close(s.disconnectChange)
-	s.disconnectChange = make(chan struct{})
+	s.signalActiveLocked()
 	s.mu.Unlock()
 }
 
@@ -681,7 +706,7 @@ func (s *mysql84Service) DialContext(ctx context.Context) (net.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := s.admitActive(); err != nil {
+	if err := s.admitActive(ctx); err != nil {
 		return nil, err
 	}
 	localAddr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: s.port}
@@ -704,6 +729,7 @@ func (s *mysql84Service) stopGuest(ctx context.Context, cleanForSnapshot bool) e
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		s.closed = true
+		s.signalActiveLocked()
 		alreadyDone := s.disposed
 		s.mu.Unlock()
 

@@ -3,9 +3,18 @@ package host
 import (
 	"context"
 	"net"
+	"time"
 
 	"github.com/masahitojp/mymem/internal/snapshot"
 )
+
+// MySQL needs one transport for the reserved administrator and one for
+// mysqld to reject the next handshake with its own 1040 and counters.
+// Neither changes the reported max_connections.
+const MySQLTransportHeadroom = 2
+
+// MySQLAdmissionWait bounds turnover at each full transport gate.
+const MySQLAdmissionWait = 50 * time.Millisecond
 
 // Service is the private owner-facing host contract. SQL and management callers
 // share the factory while each implementation retains its own execution join.

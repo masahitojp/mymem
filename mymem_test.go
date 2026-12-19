@@ -3,6 +3,7 @@ package mymem
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"strings"
@@ -170,5 +171,41 @@ func TestInvalidSQLModeRejected(t *testing.T) {
 	_, err := Start(context.Background(), Options{SQLMode: SQLMode("BAD MODE; DROP TABLE x")})
 	if err == nil {
 		t.Fatal("expected invalid sql_mode error")
+	}
+}
+
+// A full transport gate may need Close to wake a waiting dial.
+type blockedDialService struct {
+	*fakeService
+	entered chan struct{}
+}
+
+func (s *blockedDialService) DialContext(ctx context.Context) (net.Conn, error) {
+	close(s.entered)
+	select {
+	case <-s.done:
+		return nil, &host.Rejected{Code: "closed", Message: "closed"}
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestCloseWakesWaitingDial(t *testing.T) {
+	svc := &blockedDialService{fakeService: newFakeService(t), entered: make(chan struct{})}
+	info := Options{}.connectionInfo(svc.Port())
+	db := &Database{server: svc, info: info, opts: Options{ShutdownTimeout: time.Second}}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, err := db.DialContext(ctx, "tcp", net.JoinHostPort(info.Host, fmt.Sprint(info.Port)))
+		result <- err
+	}()
+	<-svc.entered
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-result; !errors.Is(err, ErrClosed) {
+		t.Fatalf("waiting dial: %v", err)
 	}
 }

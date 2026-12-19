@@ -299,7 +299,7 @@ func openInjectedTestDB(
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if err := svc.admitActive(); err != nil {
+		if err := svc.admitActive(ctx); err != nil {
 			return nil, err
 		}
 		localAddr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: svc.port}

@@ -1,4 +1,5 @@
 """Required real-driver suite, separate from the dependency-free wheel smoke test."""
+from contextlib import ExitStack
 from pathlib import Path
 import shutil
 import socket
@@ -30,6 +31,57 @@ class ApplicationAccount(unittest.TestCase):
             if (sys.version_info[:2] != (3, 11) or ssl.OPENSSL_VERSION_INFO[0] != 3
                     or "libssl.3" not in links or "libcrypto.3" not in links):
                 raise RuntimeError("macOS requires Python 3.11 and OpenSSL 3")
+
+    def test_connection_limit(self):
+        for pure in (False, True):
+            with self.subTest(pure=pure), mymem.start(tls=True) as db:
+                self.check_connection_limit(db, pure, tls=False)
+                db.wait_disconnected()
+                with db.snapshot(max_forks=2) as snap, snap.live() as live:
+                    self.check_connection_limit(live, pure, tls=True)
+                    live.reset()
+
+    def check_connection_limit(self, db, pure, tls):
+        info = db.connection_info()
+        params = dict(host=info["host"], port=info["port"], use_pure=pure,
+                      connection_timeout=5, read_timeout=5, ssl_disabled=not tls)
+
+        def reject(user):
+            with self.assertRaises(connector.Error) as error:
+                with connector.connect(**params, user=user):
+                    self.fail("unexpected connection above the session limit")
+            self.assertEqual(error.exception.errno, 1040)
+
+        with ExitStack() as stack:
+            observer = stack.enter_context(connector.connect(**params, user="root"))
+            cursor = stack.enter_context(observer.cursor())
+
+            def status(key):
+                cursor.execute(f"SHOW GLOBAL STATUS LIKE '{key}'")
+                return int(cursor.fetchone()[1])
+
+            cursor.execute("CREATE USER IF NOT EXISTS 'ordinary'@'%' IDENTIFIED BY ''")
+            cursor.execute("SELECT @@max_connections")
+            self.assertEqual(cursor.fetchone(), (151,))
+            before = status("Connection_errors_max_connections")
+            # Only the probes need TLS. Keep the 150 background sessions cheap.
+            background = dict(params, user="root", ssl_disabled=True)
+            for _ in range(150):
+                stack.enter_context(connector.connect(**background))
+            self.assertEqual(status("Threads_connected"), 151)
+            reject("ordinary")
+            # Wait for the rejected session to leave before testing the reserved slot.
+            deadline = time.monotonic() + 5
+            while status("Threads_connected") != 151:
+                self.assertLess(time.monotonic(), deadline, "reserved slot not released")
+                time.sleep(0.01)
+            self.assertEqual(status("Connection_errors_max_connections") - before, 1)
+            with connector.connect(**params, user="root"):
+                self.assertEqual(status("Threads_connected"), 152)
+                reject("root")
+                self.assertEqual(status("Connection_errors_max_connections") - before, 2)
+                cursor.execute("SELECT 1")
+                self.assertEqual(cursor.fetchone(), (1,))
 
     def check_endpoint(self, db, settings, pure):
         info = db.connection_info()
