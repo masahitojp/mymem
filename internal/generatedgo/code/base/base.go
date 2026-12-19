@@ -434,6 +434,10 @@ func MemoryGrow(m *Module, n int32) int32 {
 
 	m.MemMu.Lock()
 	defer m.MemMu.Unlock()
+	if p := m.Threads; p != nil {
+		p.fenceEpoch.Add(1)
+		defer p.fenceEpoch.Add(1) // even again before unlocking, including on panic
+	}
 	cur := m.MemSize.Load()
 	prev := int32(cur >> 16)
 	if n == 0 {
@@ -513,6 +517,10 @@ func MemoryGrow(m *Module, n int32) int32 {
 func AccessMemory(m *Module, f func(mem []byte)) {
 	m.MemMu.Lock()
 	defer m.MemMu.Unlock()
+	if p := m.Threads; p != nil {
+		p.fenceEpoch.Add(1)
+		defer p.fenceEpoch.Add(1) // even again before unlocking, including on panic
+	}
 	bound := MemBound(m)
 	f(m.Memory[:bound:bound])
 }
@@ -1198,12 +1206,22 @@ func AtomicRmwCmpxchg32_8u(m *Module, addr, offset, expected, replacement int32)
 	return int32(AtomicCmpxchgSubword(m, AtomicEA(m, addr, offset, 1), 8, uint32(expected), uint32(replacement)))
 }
 
-// atomicFence is a sequentially consistent full barrier. Locking any mutex
-// provides one under the Go memory model, and memMu is always present.
+// AtomicFence orders all agents of this instance on one atomic word.
+// Each read-modify-write observes its predecessor. Adding two preserves
+// the low bit through wraparound. An even result orders the fence outside
+// the memory critical sections. On odd, wait for the holder and perform
+// the ordering operation again under MemMu.
 //
 //go:noinline
 func AtomicFence(m *Module) int32 {
+	p := m.Threads
+	if p != nil && p.fenceEpoch.Add(2)&1 == 0 {
+		return 0
+	}
 	m.MemMu.Lock()
+	if p != nil {
+		p.fenceEpoch.Add(2)
+	}
 	m.MemMu.Unlock()
 	return 0
 }
@@ -1409,6 +1427,9 @@ type ThreadPool struct {
 	nextTID   atomic.Int32
 	wg        sync.WaitGroup
 	RelpathMu sync.Mutex
+
+	// Even outside memory critical sections. See AtomicFence.
+	fenceEpoch atomic.Uint64
 
 	trapMu sync.Mutex
 	trap   any
