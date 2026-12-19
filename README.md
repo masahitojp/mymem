@@ -53,6 +53,20 @@ with mymem.start(user="app", password="sample7", database="app_test") as db:
   disposable test credentials. The local passwordless administrator remains
   available. Connection info and DSNs contain the password.
 
+### Connection limits
+
+The default `max_connections` is 151. At that limit, MySQL rejects ordinary
+accounts with error 1040 (Too many connections). One additional session is
+reserved for an administrator with `CONNECTION_ADMIN`, such as the built-in
+root account. Once that session is in use, MySQL rejects further logins
+with 1040. These rejections increment `Connection_errors_max_connections`.
+
+Under sustained overload, even a new handshake may have to wait for a host
+transport slot. Each full admission point waits briefly, including the Live
+proxy. If no slot opens, TCP clients can still see a disconnect and Go's
+in-memory `DialContext` can return `ErrCapacity`. These attempts never reach
+MySQL and do not increment its rejection counter.
+
 ### Test SQL-created users with mysql.connector
 
 Use `mymem.start(tls=True)` when your setup SQL creates password-protected

@@ -10,6 +10,7 @@ import (
 
 	"github.com/masahitojp/mymem/internal/diagnostic"
 	"github.com/masahitojp/mymem/internal/disposal"
+	"github.com/masahitojp/mymem/internal/host"
 	endpoint "github.com/masahitojp/mymem/internal/live"
 )
 
@@ -33,7 +34,7 @@ func (c liveChild) Address() string {
 	i := c.ConnectionInfo()
 	return net.JoinHostPort(i.Host, strconv.Itoa(i.Port))
 }
-func (c liveChild) Capacity() int  { return c.server.Capacity() }
+func (c liveChild) Capacity() int  { return c.server.Capacity() + host.MySQLTransportHeadroom }
 func (c liveChild) Failure() error { return c.Err() }
 
 // Disposal retries are private to Live; Database.Close keeps its stored result.
@@ -91,7 +92,8 @@ func (s *Snapshot) Live(ctx context.Context) (*Live, error) {
 		return nil, liveError(diagnostic.Wrap("invalid_options", "live_precondition", errors.New("Live requires MaxForks >= 2; capture with an explicit limit of at least 2")), false)
 	}
 	factory := endpoint.Factory{
-		Prewarm: s.prewarm == nil && s.MaxForks() >= 3,
+		AdmissionWait: host.MySQLAdmissionWait,
+		Prewarm:       s.prewarm == nil && s.MaxForks() >= 3,
 		Check: func() error {
 			s.mu.RLock()
 			defer s.mu.RUnlock()

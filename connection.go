@@ -40,21 +40,27 @@ func (db *Database) DialContext(ctx context.Context, network, address string) (n
 		return nil, err
 	}
 	db.mu.Lock()
-	defer db.mu.Unlock()
 	if err := ctx.Err(); err != nil {
+		db.mu.Unlock()
 		return nil, err
 	}
 	if err := db.invalidLocked(); err != nil {
+		db.mu.Unlock()
 		return nil, err
 	}
 	if db.closed || db.server == nil {
+		db.mu.Unlock()
 		return nil, hostError(ErrClosed, "closed", true)
 	}
+	// The service owns the admission/close interlock. A saturated dial
+	// must not hold up Close or Snapshot while waiting for a free slot.
+	server := db.server
+	db.mu.Unlock()
 	endpoint := net.JoinHostPort(db.info.Host, strconv.Itoa(db.info.Port))
 	if (network != "tcp" && network != "tcp4") || address != endpoint {
 		return nil, fmt.Errorf("mymem DialContext requires tcp/tcp4 endpoint %s", endpoint)
 	}
-	conn, err := db.server.DialContext(ctx)
+	conn, err := server.DialContext(ctx)
 	wrapped := hostError(err, "dial", false)
 	if detail, ok := wrapped.(*HostError); ok {
 		detail.Closed = detail.Code == "closed" || detail.Code == "unusable"
