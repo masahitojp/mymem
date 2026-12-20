@@ -15,8 +15,8 @@ import (
 
 	"github.com/masahitojp/mymem/internal/diagnostic"
 	"github.com/masahitojp/mymem/internal/disposal"
-	"github.com/masahitojp/mymem/internal/host"
 	"github.com/masahitojp/mymem/internal/generatedgo/binding"
+	"github.com/masahitojp/mymem/internal/host"
 	"github.com/masahitojp/mymem/internal/snapshot"
 )
 
@@ -59,7 +59,8 @@ func TestServerOptionFlagValidationAndForwarding(t *testing.T) {
 		}{
 			{"missing_equals", []string{"--server-option=innodb_snapshot_isolation"}, "expected key=value"},
 			{"duplicate_normalized", []string{"--server-option=innodb_snapshot_isolation=ON", "--server-option=innodb-snapshot-isolation=OFF"}, "duplicate"},
-			{"unsupported_key", []string{"--server-option=max_connections=32"}, "unsupported"},
+			{"invalid_limit", []string{"--server-option=max_connections=152"}, "1 to 151"},
+			{"unsupported_key", []string{"--server-option=unknown_option=32"}, "unsupported"},
 			{"bad_value", []string{"--server-option=innodb_snapshot_isolation=0"}, "ON or OFF"},
 		}
 		for _, tc := range cases {

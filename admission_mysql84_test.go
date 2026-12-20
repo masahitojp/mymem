@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -16,14 +17,26 @@ func TestMySQL84ConnectionLimit(t *testing.T) {
 	if testing.Short() {
 		t.Skip("requires 152 simultaneous MySQL sessions")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	for _, n := range []int{0, 1, 2, 4, 32, 151} {
+		t.Run(strconv.Itoa(n), func(t *testing.T) { testConnectionLimit(t, n) })
+	}
+}
+
+func testConnectionLimit(t *testing.T, limit int) {
+	opts := mymem.Options{}
+	if limit == 0 {
+		limit = 151
+	} else {
+		opts.ServerOptions = map[string]string{"MAX-CONNECTIONS": strconv.Itoa(limit)}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	db, err := mymem.Start(ctx, mymem.Options{})
+	db, err := mymem.Start(ctx, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	t.Run("TCP", func(t *testing.T) { checkConnectionLimit(t, ctx, db.DSN(), nil) })
+	t.Run("TCP", func(t *testing.T) { checkConnectionLimit(t, ctx, db.DSN(), nil, limit) })
 	if err := db.WaitDisconnected(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -38,7 +51,7 @@ func TestMySQL84ConnectionLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer child.Close()
-		checkConnectionLimit(t, ctx, child.DSN(), child)
+		checkConnectionLimit(t, ctx, child.DSN(), child, limit)
 		if err := child.WaitDisconnected(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -49,14 +62,17 @@ func TestMySQL84ConnectionLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer live.Close()
-		checkConnectionLimit(t, ctx, live.DSN(), nil)
+		checkConnectionLimit(t, ctx, live.DSN(), nil, limit)
 		if err := live.Reset(ctx, mymem.ResetOptions{}); err != nil {
 			t.Fatal(err)
+		}
+		if limit == 2 {
+			checkConnectionLimit(t, ctx, live.DSN(), nil, limit)
 		}
 	})
 }
 
-func checkConnectionLimit(t *testing.T, ctx context.Context, dsn string, mem *mymem.Database) {
+func checkConnectionLimit(t *testing.T, ctx context.Context, dsn string, mem *mymem.Database, want int) {
 	pool := func(user string) *sql.DB {
 		cfg, err := mysql.ParseDSN(dsn)
 		if err != nil {
@@ -103,7 +119,7 @@ func checkConnectionLimit(t *testing.T, ctx context.Context, dsn string, mem *my
 		}
 	}
 	var limit int
-	if err := observer.QueryRowContext(ctx, "SELECT @@max_connections").Scan(&limit); err != nil || limit != 151 {
+	if err := observer.QueryRowContext(ctx, "SELECT @@max_connections").Scan(&limit); err != nil || limit != want {
 		t.Fatalf("limit %d: %v", limit, err)
 	}
 	status := func(name string) int {
@@ -116,7 +132,7 @@ func checkConnectionLimit(t *testing.T, ctx context.Context, dsn string, mem *my
 	}
 	before := status("Connection_errors_max_connections")
 	internal := status("Connection_errors_internal")
-	// Include the observer in the 151, and hold physical connections until teardown.
+	// Include the observer in the limit, and hold physical connections until teardown.
 	for i := 1; i < limit; i++ {
 		defer open(root).Close()
 	}
@@ -135,10 +151,10 @@ func checkConnectionLimit(t *testing.T, ctx context.Context, dsn string, mem *my
 	}
 	// Check the server-side boundary between attempts. Reading the first
 	// ERR packet alone does not synchronize with guest session cleanup.
-	waitFor151 := func() {
+	waitForLimit := func() {
 		t.Helper()
 		deadline := time.Now().Add(5 * time.Second)
-		for status("Threads_connected") != 151 {
+		for status("Threads_connected") != limit {
 			if time.Now().After(deadline) {
 				t.Fatal("reserved slot not released")
 			}
@@ -146,13 +162,13 @@ func checkConnectionLimit(t *testing.T, ctx context.Context, dsn string, mem *my
 		}
 	}
 	reject(ordinary)
-	waitFor151()
+	waitForLimit()
 	if n := status("Connection_errors_max_connections") - before; n != 1 {
 		t.Fatalf("ordinary rejections=%d", n)
 	}
 	reserved := open(admin)
 	defer reserved.Close()
-	if n := status("Threads_connected"); n != 152 {
+	if n := status("Threads_connected"); n != limit+1 {
 		t.Fatalf("admin connected=%d", n)
 	}
 	reject(root)
@@ -173,7 +189,7 @@ func checkConnectionLimit(t *testing.T, ctx context.Context, dsn string, mem *my
 	if err := reserved.Close(); err != nil {
 		t.Fatal(err)
 	}
-	waitFor151()
+	waitForLimit()
 	again := open(admin)
 	defer again.Close()
 	if err := again.PingContext(ctx); err != nil {

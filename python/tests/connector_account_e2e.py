@@ -41,7 +41,43 @@ class ApplicationAccount(unittest.TestCase):
                     self.check_connection_limit(live, pure, tls=True)
                     live.reset()
 
-    def check_connection_limit(self, db, pure, tls):
+    def test_invalid_connection_limit(self):
+        with self.assertRaises(ValueError):
+            mymem.start(server_options={"max_connections": 2})
+        for value in ("0", "01", "152", "300"):
+            with self.subTest(value=value), self.assertRaises(mymem.HostError) as exc:
+                mymem.start(server_options={"max_connections": value})
+            self.assertEqual(exc.exception.code, "invalid_options")
+            self.assertIn("1 to 151", str(exc.exception))
+
+
+    def test_connection_limit_transfer(self):
+        with tempfile.TemporaryDirectory() as tmp, mymem.start(
+                user="app", password="sample7", server_options={"max_connections": "1"}
+        ) as db, db.snapshot() as snap:
+            with self.assertRaises(ValueError):
+                snap.fork(server_options={"max_connections": "2"})
+            source = Path(snap._session.binary)
+            target = Path(tmp) / source.name
+            shutil.copy2(source, target)
+            with snap.fork(host_binary=target) as child, connector.connect(
+                    **child.connection_info()) as conn, conn.cursor() as cur:
+                cur.execute("SELECT @@global.max_connections")
+                self.assertEqual(cur.fetchone(), (1,))
+
+    def test_configured_connection_limit(self):
+        for pure in (False, True):
+            options = {"MAX-CONNECTIONS": "2"}
+            with self.subTest(pure=pure), mymem.start(tls=True, server_options=options) as db:
+                options["MAX-CONNECTIONS"] = "4"
+                self.check_connection_limit(db, pure, tls=False, limit=2)
+                db.wait_disconnected()
+                with db.snapshot(max_forks=2) as snap, snap.live() as live:
+                    self.check_connection_limit(live, pure, tls=True, limit=2)
+                    live.reset()
+                    self.check_connection_limit(live, pure, tls=True, limit=2)
+
+    def check_connection_limit(self, db, pure, tls, limit=151):
         info = db.connection_info()
         params = dict(host=info["host"], port=info["port"], use_pure=pure,
                       connection_timeout=5, read_timeout=5, ssl_disabled=not tls)
@@ -62,22 +98,22 @@ class ApplicationAccount(unittest.TestCase):
 
             cursor.execute("CREATE USER IF NOT EXISTS 'ordinary'@'%' IDENTIFIED BY ''")
             cursor.execute("SELECT @@max_connections")
-            self.assertEqual(cursor.fetchone(), (151,))
+            self.assertEqual(cursor.fetchone(), (limit,))
             before = status("Connection_errors_max_connections")
-            # Only the probes need TLS. Keep the 150 background sessions cheap.
+            # Only the probes need TLS. Keep the background sessions cheap.
             background = dict(params, user="root", ssl_disabled=True)
-            for _ in range(150):
+            for _ in range(limit - 1):
                 stack.enter_context(connector.connect(**background))
-            self.assertEqual(status("Threads_connected"), 151)
+            self.assertEqual(status("Threads_connected"), limit)
             reject("ordinary")
             # Wait for the rejected session to leave before testing the reserved slot.
             deadline = time.monotonic() + 5
-            while status("Threads_connected") != 151:
+            while status("Threads_connected") != limit:
                 self.assertLess(time.monotonic(), deadline, "reserved slot not released")
                 time.sleep(0.01)
             self.assertEqual(status("Connection_errors_max_connections") - before, 1)
             with connector.connect(**params, user="root"):
-                self.assertEqual(status("Threads_connected"), 152)
+                self.assertEqual(status("Threads_connected"), limit + 1)
                 reject("root")
                 self.assertEqual(status("Connection_errors_max_connections") - before, 2)
                 cursor.execute("SELECT 1")

@@ -4,10 +4,14 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 )
 
 const (
+	KeyMaxConnections = "max_connections"
+	MaxConnections    = 151
+
 	// KeyLocalInfile allows clients to send files with LOAD DATA LOCAL INFILE.
 	KeyLocalInfile = "local_infile"
 
@@ -21,11 +25,24 @@ type spec struct {
 }
 
 var allowlist = map[string]spec{
+	KeyMaxConnections: {cnfKey: "max-connections", normalize: func(raw string) (string, error) {
+		_, err := ParseMaxConnections(raw)
+		return raw, err
+	}},
 	KeyLocalInfile: {cnfKey: "local-infile", normalize: normalizeOnOff},
 	KeyInnoDBSnapshotIsolation: {
 		cnfKey:    "innodb-snapshot-isolation",
 		normalize: normalizeOnOff,
 	},
+}
+
+// ParseMaxConnections accepts canonical decimal startup limits within the host budget.
+func ParseMaxConnections(raw string) (int, error) {
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 || n > MaxConnections || strconv.Itoa(n) != raw {
+		return 0, fmt.Errorf("expected a decimal integer from 1 to %d without signs or leading zeros", MaxConnections)
+	}
+	return n, nil
 }
 
 func normalizeOnOff(raw string) (string, error) {

@@ -32,7 +32,7 @@ CREATE USER IF NOT EXISTS 'root'@'127.0.0.1' IDENTIFIED BY '';
 GRANT ALL PRIVILEGES ON *.* TO 'root'@'127.0.0.1' WITH GRANT OPTION;
 `
 
-const defaultMySQLCapacity = 151
+const defaultMySQLCapacity = serveropt.MaxConnections
 
 var nextVirtualPort atomic.Uint32
 
@@ -323,6 +323,15 @@ func StartMySQL84(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	capacity := defaultMySQLCapacity
+	maxConnections, hasLimit := opts.ServerOptions[serveropt.KeyMaxConnections]
+	if hasLimit {
+		n, err := serveropt.ParseMaxConnections(maxConnections)
+		if err != nil {
+			return nil, &host.Rejected{Code: "invalid_options", Message: "max_connections: " + err.Error()}
+		}
+		capacity = n
+	}
 	localInfile, configured := opts.ServerOptions[serveropt.KeyLocalInfile]
 	if configured && localInfile != "ON" && localInfile != "OFF" {
 		return nil, &host.Rejected{Code: "invalid_options", Message: "local_infile must be ON or OFF"}
@@ -403,6 +412,9 @@ func StartMySQL84(
 	if configured {
 		serveArgs = append(serveArgs, "--local-infile="+localInfile)
 	}
+	if hasLimit {
+		serveArgs = append(serveArgs, "--max-connections="+maxConnections)
+	}
 	if opts.SQLMode != nil {
 		serveArgs = append(serveArgs, "--sql-mode="+*opts.SQLMode)
 	}
@@ -411,7 +423,7 @@ func StartMySQL84(
 	svc := &mysql84Service{
 		build:            GuestSHA256,
 		port:             port,
-		capacity:         defaultMySQLCapacity,
+		capacity:         capacity,
 		ln:               ln,
 		acceptDone:       make(chan struct{}),
 		bridge:           bridge,
