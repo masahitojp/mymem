@@ -1,0 +1,31 @@
+diff --git a/storage/perfschema/table_global_status.cc b/storage/perfschema/table_global_status.cc
+--- a/storage/perfschema/table_global_status.cc
++++ b/storage/perfschema/table_global_status.cc
+@@ -86,7 +86,8 @@
+ };
+ 
+ PFS_engine_table *table_global_status::create(PFS_engine_table_share *) {
+-  return new table_global_status();
++  // ha_perfschema::rnd_init maps a null factory result to HA_ERR_OUT_OF_MEM.
++  return new (std::nothrow) table_global_status();
+ }
+ 
+ int table_global_status::delete_all_rows() {
+diff --git a/sql/filesort.cc b/sql/filesort.cc
+--- a/sql/filesort.cc
++++ b/sql/filesort.cc
+@@ -848,7 +848,13 @@
+       // The record wouldn't fit. Try again, asking for a larger buffer.
+       min_bytes = sort_key_buf.size() + 1;
+     } else {
+-      fs_info->commit_used_memory(rec_sz);
++      try {
++        fs_info->commit_used_memory(rec_sz);
++      } catch (const std::bad_alloc &) {
++        // A failed pointer push leaves the record cursor unchanged. Let
++        // read_all_rows flush the current chunk and retry the same row.
++        return true;
++      }
+       *key_length = rec_sz;
+       return false;
+     }

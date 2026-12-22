@@ -58,6 +58,15 @@ with `EXTRA_CODE_FOR_UNIT_TESTING` must keep mutable, owned sets. After
 translation, check that the restart path avoids rebuilding those sets and run
 `go test -count=3 -run '^TestMySQL84ConcurrentRestartMetadata$' .`.
 
+`wasix-query-oom.patch` contains two confirmed `std::bad_alloc` sites under
+the 512 MiB guest ceiling: `table_global_status::create` uses
+`new (std::nothrow)` so `ha_perfschema::rnd_init` returns `HA_ERR_OUT_OF_MEM`
+(SQL 1041), and `alloc_and_make_sortkey` catches `std::bad_alloc` around
+`Filesort_info::commit_used_memory` so `read_all_rows` can flush and retry or
+return SQL 1038. When updating MySQL or the toolchain, verify that
+`table_global_status::create` calls `operator new(size, std::nothrow)` and
+that `alloc_and_make_sortkey` retains its Wasm EH `catch` block after ThinLTO.
+
 ## 3. Translate into `internal/generatedgo/code`
 
 ```bash
