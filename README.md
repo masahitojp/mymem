@@ -94,6 +94,10 @@ proxy. If no slot opens, TCP clients can still see a disconnect and Go's
 in-memory `DialContext` can return `ErrCapacity`. These attempts never reach
 MySQL and do not increment its rejection counter.
 
+On shared runners, bound the number of queries your clients run at once.
+See [Sharing CPU on CI](https://github.com/masahitojp/mymem/blob/main/docs/shared-ci.md)
+for Go and Python examples, including when to use a container CPU quota.
+
 ### Test SQL-created users with mysql.connector
 
 Use `mymem.start(tls=True)` when your setup SQL creates password-protected
