@@ -1552,7 +1552,7 @@ func Fn9017(m *base.Module, l0 int32, l1 int32)
 func Fn9018(m *base.Module, l0 int32)
 //go:linkname Fn9020 github.com/masahitojp/mymem/internal/generatedgo/code/p19.Fn9020
 func Fn9020(m *base.Module, l0 int32) int32
-//go:linkname Fn9022 github.com/masahitojp/mymem/internal/generatedgo/code/p19.Fn9022
+//go:linkname Fn9022 github.com/masahitojp/mymem/internal/generatedgo/code/p10.Fn9022
 func Fn9022(m *base.Module, l0 int32)
 //go:linkname Fn9036 github.com/masahitojp/mymem/internal/generatedgo/code/p19.Fn9036
 func Fn9036(m *base.Module, l0 int32)
