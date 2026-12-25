@@ -29,3 +29,16 @@ diff --git a/sql/filesort.cc b/sql/filesort.cc
        *key_length = rec_sz;
        return false;
      }
+diff --git a/storage/innobase/fil/fil0fil.cc b/storage/innobase/fil/fil0fil.cc
+--- a/storage/innobase/fil/fil0fil.cc
++++ b/storage/innobase/fil/fil0fil.cc
+@@ -5547,6 +5547,9 @@ dberr_t fil_write_initial_pages(pfs_os_file_t file, const char *path,
+   /* Align the memory for file i/o if we might have O_DIRECT set */
+   auto page = static_cast<byte *>(
+       ut::aligned_zalloc(2 * page_size.logical(), page_size.logical()));
++  if (page == nullptr) {
++    return DB_OUT_OF_MEMORY;
++  }
+
+   /* Add the UNIV_PAGE_SIZE to the table flags and write them to the
+   tablespace header. */

@@ -58,14 +58,18 @@ with `EXTRA_CODE_FOR_UNIT_TESTING` must keep mutable, owned sets. After
 translation, check that the restart path avoids rebuilding those sets and run
 `go test -count=3 -run '^TestMySQL84ConcurrentRestartMetadata$' .`.
 
-`wasix-query-oom.patch` contains two confirmed `std::bad_alloc` sites under
-the 512 MiB guest ceiling: `table_global_status::create` uses
-`new (std::nothrow)` so `ha_perfschema::rnd_init` returns `HA_ERR_OUT_OF_MEM`
-(SQL 1041), and `alloc_and_make_sortkey` catches `std::bad_alloc` around
+`wasix-query-oom.patch` contains three confirmed OOM sites under the 512 MiB
+guest ceiling: `table_global_status::create` uses `new (std::nothrow)` so
+`ha_perfschema::rnd_init` returns `HA_ERR_OUT_OF_MEM` (SQL 1041),
+`alloc_and_make_sortkey` catches `std::bad_alloc` around
 `Filesort_info::commit_used_memory` so `read_all_rows` can flush and retry or
-return SQL 1038. When updating MySQL or the toolchain, verify that
-`table_global_status::create` calls `operator new(size, std::nothrow)` and
-that `alloc_and_make_sortkey` retains its Wasm EH `catch` block after ThinLTO.
+return SQL 1038, and `fil_write_initial_pages` checks `ut::aligned_zalloc` for
+`nullptr` and returns `DB_OUT_OF_MEMORY` before touching linear memory address
+`0` or calling `ut::aligned_free(nullptr)`. When updating MySQL or the
+toolchain, verify that `table_global_status::create` calls
+`operator new(size, std::nothrow)`, `alloc_and_make_sortkey` retains its Wasm
+EH `catch` block after ThinLTO, and `fil_write_initial_pages` branches on null
+before initializing the page buffer.
 
 ## 3. Translate into `internal/generatedgo/code`
 
