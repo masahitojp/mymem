@@ -26,6 +26,9 @@ func TestMySQL84ConsumingSnapshotMatrix(t *testing.T) {
 	}
 	t.Run("AdminSlotFull", testConsumingSnapshotAdminSlotFull)
 	t.Run("EventSchedulerActive", testConsumingSnapshotEventSchedulerActive)
+	t.Run("RevokedProcessRetainsSource", testConsumingSnapshotRevokedProcess)
+	t.Run("RevokedShutdownRetainsSource", testConsumingSnapshotRevokedShutdown)
+	t.Run("UserNamedEventSchedulerRetired", testConsumingSnapshotUserNamedEventScheduler)
 }
 
 func openSnapshotTestPool(t *testing.T, db *mymem.Database, inMem bool) *sql.DB {
@@ -285,6 +288,136 @@ func testConsumingSnapshotEventSchedulerActive(t *testing.T) {
 	if _, err := p2.ExecContext(ctx, "SET GLOBAL event_scheduler = OFF"); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func testConsumingSnapshotRevokedProcess(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	db, err := mymem.Start(ctx, mymem.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rootPool := openSnapshotTestPool(t, db, false)
+	defer rootPool.Close()
+	for _, q := range []string{
+		"CREATE USER 'other'@'%' IDENTIFIED BY ''",
+		"GRANT ALL PRIVILEGES ON test.* TO 'other'@'%'",
+		"REVOKE PROCESS ON *.* FROM 'root'@'127.0.0.1'",
+	} {
+		if _, err := rootPool.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg, err := mysql.ParseDSN(db.DSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.User = "other"
+	cfg.Timeout = 5 * time.Second
+	cfg.ReadTimeout = 5 * time.Second
+	otherConn, err := sql.Open("mysql", cfg.FormatDSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer otherConn.Close()
+	c, err := otherConn.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	if _, err := db.Snapshot(ctx, mymem.SnapshotOptions{Rollback: true}); err == nil || db.Closed() {
+		t.Fatalf("expected non-consuming failure without PROCESS privilege: err=%v closed=%v", err, db.Closed())
+	}
+	var one int
+	if err := c.QueryRowContext(ctx, "SELECT 1").Scan(&one); err != nil || one != 1 {
+		t.Fatalf("source not usable after PROCESS privilege refusal: %d %v", one, err)
+	}
+}
+
+func testConsumingSnapshotRevokedShutdown(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	db, err := mymem.Start(ctx, mymem.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rootPool := openSnapshotTestPool(t, db, false)
+	if _, err := rootPool.ExecContext(ctx, "REVOKE SHUTDOWN ON *.* FROM 'root'@'127.0.0.1'"); err != nil {
+		t.Fatal(err)
+	}
+	if err := rootPool.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WaitDisconnected(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, rb := range []bool{false, true} {
+		if _, err := db.Snapshot(ctx, mymem.SnapshotOptions{Rollback: rb}); err == nil || db.Closed() {
+			t.Fatalf("rollback=%v: expected non-consuming failure without SHUTDOWN privilege: err=%v closed=%v", rb, err, db.Closed())
+		}
+	}
+	checkPool := openSnapshotTestPool(t, db, false)
+	defer checkPool.Close()
+	var one int
+	if err := checkPool.QueryRowContext(ctx, "SELECT 1").Scan(&one); err != nil || one != 1 {
+		t.Fatalf("source not usable after SHUTDOWN privilege refusal: %d %v", one, err)
+	}
+}
+
+func testConsumingSnapshotUserNamedEventScheduler(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	db, err := mymem.Start(ctx, mymem.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rootPool := openSnapshotTestPool(t, db, false)
+	defer rootPool.Close()
+	for _, q := range []string{
+		"CREATE TABLE t(id INT PRIMARY KEY) ENGINE=InnoDB",
+		"INSERT INTO t VALUES (1)",
+		"CREATE USER 'event_scheduler'@'%' IDENTIFIED BY ''",
+		"GRANT ALL PRIVILEGES ON test.* TO 'event_scheduler'@'%'",
+	} {
+		if _, err := rootPool.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg, err := mysql.ParseDSN(db.DSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.User = "event_scheduler"
+	cfg.Timeout = 5 * time.Second
+	cfg.ReadTimeout = 5 * time.Second
+	esPool, err := sql.Open("mysql", cfg.FormatDSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer esPool.Close()
+	c, err := esPool.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	for _, q := range []string{"BEGIN", "INSERT INTO t VALUES (2)"} {
+		if _, err := c.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap, err := db.Snapshot(ctx, mymem.SnapshotOptions{Rollback: true})
+	if err != nil {
+		t.Fatalf("rollback with user named event_scheduler: %v", err)
+	}
+	defer snap.Close()
+	if !db.Closed() {
+		t.Fatal("expected source DB to be consumed")
+	}
+	verifyForkCommittedOnly(t, ctx, snap, "1")
 }
 
 // BenchmarkMySQL84Snapshot measures clean shutdown and capture, not startup or

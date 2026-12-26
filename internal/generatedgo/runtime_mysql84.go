@@ -788,10 +788,16 @@ func (s *mysql84Service) stopGuestWithConn(ctx context.Context, cleanForSnapshot
 				} else {
 					shutErr = s.sendSQLShutdown(ctx, true)
 				}
+				if shutErr != nil {
+					// SHUTDOWN failed so mysqld will not exit on its own; force termination immediately.
+					s.requestTerminate()
+				}
 			} else {
 				s.requestTerminate()
 			}
 		}
+		waitCtx, waitCancel := context.WithTimeout(ctx, snapshotAbortBudget)
+		defer waitCancel()
 		select {
 		case <-s.done:
 			s.mu.Lock()
@@ -803,9 +809,9 @@ func (s *mysql84Service) stopGuestWithConn(ctx context.Context, cleanForSnapshot
 				}
 			}
 			s.closeErr = errors.Join(shutErr, exitErr)
-		case <-ctx.Done():
+		case <-waitCtx.Done():
 			s.requestTerminate()
-			s.closeErr = errors.Join(shutErr, fmt.Errorf("mysql84 shutdown wait: %w", ctx.Err()))
+			s.closeErr = errors.Join(shutErr, fmt.Errorf("mysql84 shutdown wait: %w", waitCtx.Err()))
 		}
 	})
 	return s.closeErr
@@ -849,7 +855,8 @@ type snapshotTestHooks struct {
 	beforeCommit         func(context.Context, *sql.Conn) error
 	afterKill            func(context.Context, *sql.Conn, int64) error
 	onPreflightUnlock    func(*sql.Conn) error
-	onPreflightClose     func(*sql.Conn) error
+	onPreflightClose     func(*sql.Conn, *sql.DB) error
+	onVerifyAdminGone    func(context.Context, int64) error
 	preflightTimeout     time.Duration
 	drainTimeout         time.Duration
 	cleanupTimeout       time.Duration
@@ -861,6 +868,95 @@ const (
 	snapshotCleanupBudget   = 5 * time.Second
 	snapshotAbortBudget     = 15 * time.Second
 )
+
+// verifySnapshotPrivileges checks global grants on CURRENT_USER() before
+// committing to a consuming snapshot so missing authority fails in preflight
+// without consuming the source database.
+func verifySnapshotPrivileges(ctx context.Context, c *sql.Conn, rollback bool) error {
+	rows, err := c.QueryContext(ctx, "SHOW GRANTS FOR CURRENT_USER()")
+	if err != nil {
+		return fmt.Errorf("check snapshot privileges: %w", err)
+	}
+	defer rows.Close()
+	privs := map[string]bool{}
+	for rows.Next() {
+		var grant string
+		if err := rows.Scan(&grant); err != nil {
+			return fmt.Errorf("scan snapshot privileges: %w", err)
+		}
+		upper := strings.ToUpper(grant)
+		if !strings.HasPrefix(upper, "GRANT ") {
+			continue
+		}
+		onIdx := strings.Index(upper, " ON *.* TO ")
+		if onIdx < 0 {
+			continue
+		}
+		list := upper[len("GRANT "):onIdx]
+		for _, part := range strings.Split(list, ",") {
+			p := strings.TrimSpace(part)
+			if p != "" {
+				privs[p] = true
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("read snapshot privileges: %w", err)
+	}
+	has := func(names ...string) bool {
+		if privs["ALL PRIVILEGES"] {
+			return true
+		}
+		for _, name := range names {
+			if privs[name] {
+				return true
+			}
+		}
+		return false
+	}
+	if !has("SHUTDOWN") {
+		return errors.New("administrator account lacks SHUTDOWN privilege for snapshot")
+	}
+	if !has("SYSTEM_VARIABLES_ADMIN", "SUPER") {
+		return errors.New("administrator account lacks SYSTEM_VARIABLES_ADMIN/SUPER privilege for snapshot")
+	}
+	if !has("RELOAD", "FLUSH_TABLES") {
+		return errors.New("administrator account lacks RELOAD/FLUSH_TABLES privilege for snapshot")
+	}
+	if rollback {
+		if !has("PROCESS") {
+			return errors.New("administrator account lacks PROCESS privilege for rollback snapshot")
+		}
+		if !has("CONNECTION_ADMIN", "SUPER") {
+			return errors.New("administrator account lacks CONNECTION_ADMIN/SUPER privilege for rollback snapshot")
+		}
+	}
+	return nil
+}
+
+func (s *mysql84Service) confirmSessionGone(ctx context.Context, connID int64) error {
+	probeDB, err := s.openInternalDB(2*time.Second, 2*time.Second)
+	if err != nil {
+		return err
+	}
+	probeDB.SetMaxIdleConns(0)
+	defer probeDB.Close()
+	for {
+		var remaining int
+		err := probeDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE ID = ?", connID).Scan(&remaining)
+		if err != nil {
+			return err
+		}
+		if remaining == 0 {
+			return nil
+		}
+		select {
+		case <-time.After(5 * time.Millisecond):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
 
 func checkNoPreparedXA(ctx context.Context, c *sql.Conn) error {
 	rows, err := c.QueryContext(ctx, "XA RECOVER")
@@ -925,23 +1021,26 @@ func (s *mysql84Service) SnapshotHeap(ctx context.Context, rollback bool) (*snap
 
 	var pool *sql.DB
 	var adminConn *sql.Conn
+	var adminConnID int64
 	locked := false
 
 	closeAdmin := func() error {
-		var err error
+		if hooks != nil && hooks.onPreflightClose != nil && (adminConn != nil || pool != nil) {
+			err := hooks.onPreflightClose(adminConn, pool)
+			adminConn = nil
+			pool = nil
+			return err
+		}
+		var connErr, poolErr error
 		if adminConn != nil {
-			if hooks != nil && hooks.onPreflightClose != nil {
-				err = hooks.onPreflightClose(adminConn)
-			} else {
-				err = adminConn.Close()
-			}
+			connErr = adminConn.Close()
 			adminConn = nil
 		}
 		if pool != nil {
-			_ = pool.Close()
+			poolErr = pool.Close()
 			pool = nil
 		}
-		return err
+		return errors.Join(connErr, poolErr)
 	}
 
 	abort := func(cause error) (*snapshot.Owned, bool, error) {
@@ -953,19 +1052,29 @@ func (s *mysql84Service) SnapshotHeap(ctx context.Context, rollback bool) (*snap
 	}
 
 	refuse := func(cause error) (*snapshot.Owned, bool, error) {
-		var unlockErr, closeErr error
+		var unlockErr, closeErr, verifyErr error
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), cleanupBudget)
+		defer cleanCancel()
 		if locked && adminConn != nil {
-			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), cleanupBudget)
 			if hooks != nil && hooks.onPreflightUnlock != nil {
 				unlockErr = hooks.onPreflightUnlock(adminConn)
 			} else {
 				_, unlockErr = adminConn.ExecContext(cleanCtx, "UNLOCK TABLES")
 			}
-			cleanCancel()
 		}
 		closeErr = closeAdmin()
-		if locked && unlockErr != nil && (closeErr != nil || s.Failure() != nil) {
-			return abort(errors.Join(cause, unlockErr, closeErr))
+		if locked && unlockErr != nil {
+			if closeErr != nil || s.Failure() != nil || adminConnID == 0 {
+				return abort(errors.Join(cause, unlockErr, closeErr))
+			}
+			if hooks != nil && hooks.onVerifyAdminGone != nil {
+				verifyErr = hooks.onVerifyAdminGone(cleanCtx, adminConnID)
+			} else {
+				verifyErr = s.confirmSessionGone(cleanCtx, adminConnID)
+			}
+			if verifyErr != nil {
+				return abort(errors.Join(cause, unlockErr, verifyErr))
+			}
 		}
 		s.mu.Lock()
 		s.capturing = false
@@ -982,12 +1091,21 @@ func (s *mysql84Service) SnapshotHeap(ctx context.Context, rollback bool) (*snap
 	if err != nil {
 		return refuse(err)
 	}
+	pool.SetMaxIdleConns(0)
 	adminConn, err = pool.Conn(preflightCtx)
 	if err != nil {
 		var me *mysql.MySQLError
 		if errors.As(err, &me) && me.Number == 1040 {
 			return refuse(&host.Rejected{Code: "capacity", Message: "mysql84 administrator connection slot unavailable"})
 		}
+		return refuse(err)
+	}
+
+	if err := adminConn.QueryRowContext(preflightCtx, "SELECT CONNECTION_ID()").Scan(&adminConnID); err != nil {
+		return refuse(fmt.Errorf("read admin connection id: %w", err))
+	}
+
+	if err := verifySnapshotPrivileges(preflightCtx, adminConn, rollback); err != nil {
 		return refuse(err)
 	}
 
@@ -1008,9 +1126,16 @@ func (s *mysql84Service) SnapshotHeap(ctx context.Context, rollback bool) (*snap
 		return refuse(err)
 	}
 	if rollback {
-		var visible int
-		if err := adminConn.QueryRowContext(preflightCtx, "SELECT COUNT(*) FROM information_schema.PROCESSLIST").Scan(&visible); err != nil {
+		var key string
+		var connected, visible int
+		if err := adminConn.QueryRowContext(preflightCtx, "SHOW GLOBAL STATUS LIKE 'Threads_connected'").Scan(&key, &connected); err != nil {
+			return refuse(fmt.Errorf("check connected sessions: %w", err))
+		}
+		if err := adminConn.QueryRowContext(preflightCtx, "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE COMMAND <> 'Daemon' AND HOST <> ''").Scan(&visible); err != nil {
 			return refuse(fmt.Errorf("check processlist visibility: %w", err))
+		}
+		if visible < connected {
+			return refuse(fmt.Errorf("processlist visibility incomplete (%d visible < %d connected)", visible, connected))
 		}
 	}
 	if hooks != nil && hooks.beforeCommit != nil {
@@ -1029,7 +1154,7 @@ func (s *mysql84Service) SnapshotHeap(ctx context.Context, rollback bool) (*snap
 		for {
 			rows, err := adminConn.QueryContext(
 				drainCtx,
-				"SELECT ID FROM information_schema.PROCESSLIST WHERE ID <> CONNECTION_ID() AND COMMAND <> 'Daemon' AND USER <> 'system user' AND USER <> 'event_scheduler'",
+				"SELECT ID FROM information_schema.PROCESSLIST WHERE ID <> CONNECTION_ID() AND COMMAND <> 'Daemon' AND HOST <> ''",
 			)
 			if err != nil {
 				return abort(err)
