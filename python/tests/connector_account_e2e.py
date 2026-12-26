@@ -77,6 +77,100 @@ class ApplicationAccount(unittest.TestCase):
                     live.reset()
                     self.check_connection_limit(live, pure, tls=True, limit=2)
 
+    def test_consuming_snapshot_rollback_and_xa_matrix(self):
+        for pure in (False, True):
+            with self.subTest(pure=pure), mymem.start() as db:
+                info = db.connection_info()
+                params = dict(host=info["host"], port=info["port"], user=info["user"],
+                              password=info["password"], database=info["database"],
+                              use_pure=pure, connection_timeout=5, read_timeout=5,
+                              ssl_disabled=True, autocommit=True)
+                conn = connector.connect(**params)
+                try:
+                    cur = conn.cursor()
+                    cur.execute("CREATE TABLE t(id INT PRIMARY KEY) ENGINE=InnoDB")
+                    cur.execute("INSERT INTO t VALUES (1)")
+                    cur.execute("XA START 'py73'")
+                    cur.execute("INSERT INTO t VALUES (2)")
+                    cur.execute("XA END 'py73'")
+                    cur.execute("XA PREPARE 'py73'")
+                    cur.close()
+
+                    # Connected client + prepared XA: default -> busy, rollback -> transaction_active.
+                    with self.assertRaises(mymem.Busy) as exc:
+                        db.snapshot()
+                    self.assertEqual(exc.exception.code, "busy")
+                    self.assertFalse(exc.exception.closed)
+                    self.assertFalse(db.closed)
+
+                    with self.assertRaises(mymem.TransactionActive) as exc:
+                        db.snapshot(rollback=True)
+                    self.assertEqual(exc.exception.code, "transaction_active")
+                    self.assertFalse(exc.exception.closed)
+                    self.assertFalse(db.closed)
+                finally:
+                    conn.close()
+
+                db.wait_disconnected()
+                # Detached prepared XA: both default and rollback -> transaction_active.
+                for rb in (False, True):
+                    with self.assertRaises(mymem.TransactionActive) as exc:
+                        db.snapshot(rollback=rb)
+                    self.assertEqual(exc.exception.code, "transaction_active")
+                    self.assertFalse(exc.exception.closed)
+                    self.assertFalse(db.closed)
+
+                # Resolve XA, then leave an uncommitted ordinary write and capture with rollback=True.
+                conn2 = connector.connect(**params)
+                try:
+                    cur2 = conn2.cursor()
+                    cur2.execute("XA ROLLBACK 'py73'")
+                    cur2.execute("BEGIN")
+                    cur2.execute("INSERT INTO t VALUES (3)")
+                    cur2.close()
+
+                    with self.assertRaises(mymem.Busy) as exc:
+                        db.snapshot()
+                    self.assertFalse(exc.exception.closed)
+                    self.assertFalse(db.closed)
+
+                    with db.snapshot(rollback=True) as snap:
+                        self.assertTrue(db.closed)
+                        with snap.fork() as child:
+                            cinfo = child.connection_info()
+                            with connector.connect(
+                                host=cinfo["host"], port=cinfo["port"], user=cinfo["user"],
+                                password=cinfo["password"], database=cinfo["database"],
+                                use_pure=pure, connection_timeout=5, read_timeout=5,
+                                ssl_disabled=True,
+                            ) as cconn, cconn.cursor() as ccur:
+                                ccur.execute("SELECT id FROM t ORDER BY id")
+                                self.assertEqual(ccur.fetchall(), [(1,)])
+                                ccur.execute("XA RECOVER")
+                                self.assertEqual(ccur.fetchall(), [])
+                finally:
+                    try:
+                        conn2.close()
+                    except Exception:
+                        pass
+
+        # Full admin slot at max_connections=1 -> capacity, source retained.
+        with mymem.start(server_options={"max_connections": "1"}) as db:
+            info = db.connection_info()
+            params = dict(host=info["host"], port=info["port"], user=info["user"],
+                          password=info["password"], database=info["database"],
+                          use_pure=False, connection_timeout=5, read_timeout=5,
+                          ssl_disabled=True)
+            with connector.connect(**params) as a, connector.connect(**params) as b:
+                with self.assertRaises(mymem.HostError) as exc:
+                    db.snapshot(rollback=True)
+                self.assertEqual(exc.exception.code, "capacity")
+                self.assertFalse(exc.exception.closed)
+                self.assertFalse(db.closed)
+                with a.cursor() as cur:
+                    cur.execute("SELECT 1")
+                    self.assertEqual(cur.fetchone(), (1,))
+
     def check_connection_limit(self, db, pure, tls, limit=151):
         info = db.connection_info()
         params = dict(host=info["host"], port=info["port"], use_pure=pure,
