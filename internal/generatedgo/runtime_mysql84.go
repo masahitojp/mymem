@@ -930,6 +930,9 @@ func verifySnapshotPrivileges(ctx context.Context, c *sql.Conn, rollback bool) e
 		if !has("CONNECTION_ADMIN", "SUPER") {
 			return errors.New("administrator account lacks CONNECTION_ADMIN/SUPER privilege for rollback snapshot")
 		}
+		if !privs["SYSTEM_USER"] {
+			return errors.New("administrator account lacks SYSTEM_USER privilege for rollback snapshot")
+		}
 	}
 	return nil
 }

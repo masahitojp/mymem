@@ -28,6 +28,7 @@ func TestMySQL84ConsumingSnapshotMatrix(t *testing.T) {
 	t.Run("EventSchedulerActive", testConsumingSnapshotEventSchedulerActive)
 	t.Run("RevokedProcessRetainsSource", testConsumingSnapshotRevokedProcess)
 	t.Run("RevokedShutdownRetainsSource", testConsumingSnapshotRevokedShutdown)
+	t.Run("RevokedSystemUserRetainsSource", testConsumingSnapshotRevokedSystemUser)
 	t.Run("UserNamedEventSchedulerRetired", testConsumingSnapshotUserNamedEventScheduler)
 }
 
@@ -364,6 +365,53 @@ func testConsumingSnapshotRevokedShutdown(t *testing.T) {
 	var one int
 	if err := checkPool.QueryRowContext(ctx, "SELECT 1").Scan(&one); err != nil || one != 1 {
 		t.Fatalf("source not usable after SHUTDOWN privilege refusal: %d %v", one, err)
+	}
+}
+
+func testConsumingSnapshotRevokedSystemUser(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	db, err := mymem.Start(ctx, mymem.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rootPool := openSnapshotTestPool(t, db, false)
+	defer rootPool.Close()
+	for _, q := range []string{
+		"CREATE USER 'sysop'@'%' IDENTIFIED BY ''",
+		"GRANT ALL PRIVILEGES ON test.* TO 'sysop'@'%'",
+		"GRANT SYSTEM_USER ON *.* TO 'sysop'@'%'",
+		"REVOKE SYSTEM_USER ON *.* FROM 'root'@'127.0.0.1'",
+	} {
+		if _, err := rootPool.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg, err := mysql.ParseDSN(db.DSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.User = "sysop"
+	cfg.Timeout = 5 * time.Second
+	cfg.ReadTimeout = 5 * time.Second
+	sysPool, err := sql.Open("mysql", cfg.FormatDSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sysPool.Close()
+	c, err := sysPool.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	if _, err := db.Snapshot(ctx, mymem.SnapshotOptions{Rollback: true}); err == nil || db.Closed() {
+		t.Fatalf("expected non-consuming failure without SYSTEM_USER privilege: err=%v closed=%v", err, db.Closed())
+	}
+	var one int
+	if err := c.QueryRowContext(ctx, "SELECT 1").Scan(&one); err != nil || one != 1 {
+		t.Fatalf("source not usable after SYSTEM_USER privilege refusal: %d %v", one, err)
 	}
 }
 
