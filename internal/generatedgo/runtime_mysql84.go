@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -165,7 +166,9 @@ type mysql84Service struct {
 	failed             chan struct{}
 	disconnectChange   chan struct{}
 	active             int
+	registering        int
 	conns              map[*serverTrackedConn]struct{}
+	snapshotHooks      *snapshotTestHooks
 	terminateFn        func()
 	terminateRequested bool
 	failure            error
@@ -485,18 +488,29 @@ func (s *mysql84Service) serveTCP() {
 			_ = conn.Close()
 			continue
 		}
-		tcpConn, _ := conn.(*net.TCPConn)
-		wrapped := &serverTrackedConn{
-			Conn: conn,
-			tcp:  tcpConn,
-			svc:  s,
-		}
-		s.registerConn(wrapped)
-		if err := s.bridge.Listener().Enqueue(wrapped); err != nil {
-			_ = wrapped.Close()
+		if !s.enqueueTCP(conn) {
 			return
 		}
 	}
+}
+
+func (s *mysql84Service) enqueueTCP(conn net.Conn) bool {
+	defer s.finishRegister()
+	if hooks := s.snapshotHooks; hooks != nil && hooks.onAdmitBeforeEnqueue != nil {
+		hooks.onAdmitBeforeEnqueue()
+	}
+	tcpConn, _ := conn.(*net.TCPConn)
+	wrapped := &serverTrackedConn{
+		Conn: conn,
+		tcp:  tcpConn,
+		svc:  s,
+	}
+	s.registerConn(wrapped)
+	if err := s.bridge.Listener().Enqueue(wrapped); err != nil {
+		_ = wrapped.Close()
+		return false
+	}
+	return true
 }
 
 func (s *mysql84Service) dialInternalInMem(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -606,6 +620,7 @@ func (s *mysql84Service) admitActive(ctx context.Context) error {
 		}
 		if s.active < s.capacity+host.MySQLTransportHeadroom {
 			s.active++
+			s.registering++
 			s.signalActiveLocked()
 			return nil
 		}
@@ -624,6 +639,15 @@ func (s *mysql84Service) admitActive(ctx context.Context) error {
 		}
 		s.mu.Lock()
 	}
+}
+
+func (s *mysql84Service) finishRegister() {
+	s.mu.Lock()
+	if s.registering > 0 {
+		s.registering--
+	}
+	s.signalActiveLocked()
+	s.mu.Unlock()
 }
 
 func (s *mysql84Service) signalActiveLocked() {
@@ -721,6 +745,10 @@ func (s *mysql84Service) DialContext(ctx context.Context) (net.Conn, error) {
 	if err := s.admitActive(ctx); err != nil {
 		return nil, err
 	}
+	defer s.finishRegister()
+	if hooks := s.snapshotHooks; hooks != nil && hooks.onAdmitBeforeEnqueue != nil {
+		hooks.onAdmitBeforeEnqueue()
+	}
 	localAddr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: s.port}
 	remoteAddr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: allocVirtualPort()}
 	client, server := base.NewBufferedPipe(localAddr, remoteAddr)
@@ -738,6 +766,10 @@ func (s *mysql84Service) DialContext(ctx context.Context) (net.Conn, error) {
 }
 
 func (s *mysql84Service) stopGuest(ctx context.Context, cleanForSnapshot bool) error {
+	return s.stopGuestWithConn(ctx, cleanForSnapshot, nil)
+}
+
+func (s *mysql84Service) stopGuestWithConn(ctx context.Context, cleanForSnapshot bool, adminConn *sql.Conn) error {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		s.closed = true
@@ -751,7 +783,11 @@ func (s *mysql84Service) stopGuest(ctx context.Context, cleanForSnapshot bool) e
 		var shutErr error
 		if !alreadyDone {
 			if cleanForSnapshot {
-				shutErr = s.sendSQLShutdown(ctx, true)
+				if adminConn != nil {
+					_, shutErr = adminConn.ExecContext(ctx, "SHUTDOWN")
+				} else {
+					shutErr = s.sendSQLShutdown(ctx, true)
+				}
 			} else {
 				s.requestTerminate()
 			}
@@ -808,12 +844,49 @@ func (s *mysql84Service) DisconnectState() (int, <-chan struct{}, <-chan struct{
 	return s.active, s.disconnectChange, s.failed, s.done
 }
 
-func (s *mysql84Service) SnapshotHeap(ctx context.Context, _ bool) (*snapshot.Owned, bool, error) {
+type snapshotTestHooks struct {
+	onAdmitBeforeEnqueue func()
+	beforeCommit         func(context.Context, *sql.Conn) error
+	afterKill            func(context.Context, *sql.Conn, int64) error
+	onPreflightUnlock    func(*sql.Conn) error
+	onPreflightClose     func(*sql.Conn) error
+	preflightTimeout     time.Duration
+	drainTimeout         time.Duration
+	cleanupTimeout       time.Duration
+}
+
+const (
+	snapshotPreflightBudget = 10 * time.Second
+	snapshotDrainBudget     = 10 * time.Second
+	snapshotCleanupBudget   = 5 * time.Second
+	snapshotAbortBudget     = 15 * time.Second
+)
+
+func checkNoPreparedXA(ctx context.Context, c *sql.Conn) error {
+	rows, err := c.QueryContext(ctx, "XA RECOVER")
+	if err != nil {
+		return err
+	}
+	found := rows.Next()
+	closeErr := rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if found {
+		return &host.Rejected{Code: "transaction_active", Message: "prepared XA transaction prevents snapshot"}
+	}
+	return nil
+}
+
+func (s *mysql84Service) SnapshotHeap(ctx context.Context, rollback bool) (*snapshot.Owned, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
 	s.mu.Lock()
-	if s.closed {
+	if s.closed || s.capturing {
 		s.mu.Unlock()
 		return nil, false, &host.Rejected{Code: "closed", Message: "mysql84 service closed"}
 	}
@@ -822,15 +895,210 @@ func (s *mysql84Service) SnapshotHeap(ctx context.Context, _ bool) (*snapshot.Ow
 		s.mu.Unlock()
 		return nil, false, fail
 	}
-	if s.active > 0 {
+	if s.active > 0 && !rollback {
 		s.mu.Unlock()
 		return nil, false, &host.Rejected{Code: "busy", Message: "active connections present during snapshot"}
 	}
+	if s.registering > 0 {
+		s.mu.Unlock()
+		return nil, false, &host.Rejected{Code: "busy", Message: "connection registration in progress during snapshot"}
+	}
 	s.capturing = true
+	s.signalActiveLocked()
+	hooks := s.snapshotHooks
 	s.mu.Unlock()
 
-	if err := s.stopGuest(ctx, true); err != nil {
-		return nil, true, fmt.Errorf("mysql84 snapshot shutdown: %w", err)
+	preflightBudget := snapshotPreflightBudget
+	drainBudget := snapshotDrainBudget
+	cleanupBudget := snapshotCleanupBudget
+	if hooks != nil {
+		if hooks.preflightTimeout > 0 {
+			preflightBudget = hooks.preflightTimeout
+		}
+		if hooks.drainTimeout > 0 {
+			drainBudget = hooks.drainTimeout
+		}
+		if hooks.cleanupTimeout > 0 {
+			cleanupBudget = hooks.cleanupTimeout
+		}
+	}
+
+	var pool *sql.DB
+	var adminConn *sql.Conn
+	locked := false
+
+	closeAdmin := func() error {
+		var err error
+		if adminConn != nil {
+			if hooks != nil && hooks.onPreflightClose != nil {
+				err = hooks.onPreflightClose(adminConn)
+			} else {
+				err = adminConn.Close()
+			}
+			adminConn = nil
+		}
+		if pool != nil {
+			_ = pool.Close()
+			pool = nil
+		}
+		return err
+	}
+
+	abort := func(cause error) (*snapshot.Owned, bool, error) {
+		_ = closeAdmin()
+		abortCtx, abortCancel := context.WithTimeout(context.Background(), snapshotAbortBudget)
+		defer abortCancel()
+		stopErr := s.stopGuestWithConn(abortCtx, false, nil)
+		return nil, true, errors.Join(cause, stopErr)
+	}
+
+	refuse := func(cause error) (*snapshot.Owned, bool, error) {
+		var unlockErr, closeErr error
+		if locked && adminConn != nil {
+			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), cleanupBudget)
+			if hooks != nil && hooks.onPreflightUnlock != nil {
+				unlockErr = hooks.onPreflightUnlock(adminConn)
+			} else {
+				_, unlockErr = adminConn.ExecContext(cleanCtx, "UNLOCK TABLES")
+			}
+			cleanCancel()
+		}
+		closeErr = closeAdmin()
+		if locked && unlockErr != nil && (closeErr != nil || s.Failure() != nil) {
+			return abort(errors.Join(cause, unlockErr, closeErr))
+		}
+		s.mu.Lock()
+		s.capturing = false
+		s.signalActiveLocked()
+		s.mu.Unlock()
+		return nil, false, cause
+	}
+
+	preflightCtx, preflightCancel := context.WithTimeout(ctx, preflightBudget)
+	defer preflightCancel()
+
+	var err error
+	pool, err = s.openInternalDB(5*time.Second, 10*time.Second)
+	if err != nil {
+		return refuse(err)
+	}
+	adminConn, err = pool.Conn(preflightCtx)
+	if err != nil {
+		var me *mysql.MySQLError
+		if errors.As(err, &me) && me.Number == 1040 {
+			return refuse(&host.Rejected{Code: "capacity", Message: "mysql84 administrator connection slot unavailable"})
+		}
+		return refuse(err)
+	}
+
+	var scheduler string
+	if err := adminConn.QueryRowContext(preflightCtx, "SELECT @@GLOBAL.event_scheduler").Scan(&scheduler); err != nil {
+		return refuse(fmt.Errorf("check event_scheduler: %w", err))
+	}
+	if !strings.EqualFold(scheduler, "OFF") {
+		return refuse(&host.Rejected{Code: "busy", Message: "event_scheduler must be OFF during snapshot"})
+	}
+
+	if _, err := adminConn.ExecContext(preflightCtx, "FLUSH TABLES WITH READ LOCK"); err != nil {
+		return refuse(err)
+	}
+	locked = true
+
+	if err := checkNoPreparedXA(preflightCtx, adminConn); err != nil {
+		return refuse(err)
+	}
+	if rollback {
+		var visible int
+		if err := adminConn.QueryRowContext(preflightCtx, "SELECT COUNT(*) FROM information_schema.PROCESSLIST").Scan(&visible); err != nil {
+			return refuse(fmt.Errorf("check processlist visibility: %w", err))
+		}
+	}
+	if hooks != nil && hooks.beforeCommit != nil {
+		if err := hooks.beforeCommit(preflightCtx, adminConn); err != nil {
+			return refuse(err)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return refuse(err)
+	}
+
+	// Commit point: from here on the source is consumed and never reopened.
+	if rollback {
+		drainCtx, drainCancel := context.WithTimeout(ctx, drainBudget)
+		defer drainCancel()
+		for {
+			rows, err := adminConn.QueryContext(
+				drainCtx,
+				"SELECT ID FROM information_schema.PROCESSLIST WHERE ID <> CONNECTION_ID() AND COMMAND <> 'Daemon' AND USER <> 'system user' AND USER <> 'event_scheduler'",
+			)
+			if err != nil {
+				return abort(err)
+			}
+			var pending []int64
+			for rows.Next() {
+				var id int64
+				if err := rows.Scan(&id); err != nil {
+					_ = rows.Close()
+					return abort(err)
+				}
+				pending = append(pending, id)
+			}
+			closeErr := rows.Close()
+			if err := rows.Err(); err != nil {
+				return abort(err)
+			}
+			if closeErr != nil {
+				return abort(closeErr)
+			}
+			for _, id := range pending {
+				if _, err := adminConn.ExecContext(drainCtx, fmt.Sprintf("KILL CONNECTION %d", id)); err != nil {
+					var me *mysql.MySQLError
+					if !errors.As(err, &me) || me.Number != 1094 {
+						return abort(err)
+					}
+				}
+				if hooks != nil && hooks.afterKill != nil {
+					if err := hooks.afterKill(drainCtx, adminConn, id); err != nil {
+						return abort(err)
+					}
+				}
+			}
+			var key string
+			var connected int
+			if err := adminConn.QueryRowContext(drainCtx, "SHOW GLOBAL STATUS LIKE 'Threads_connected'").Scan(&key, &connected); err != nil {
+				return abort(err)
+			}
+			if connected == 1 && s.Active() == 0 {
+				break
+			}
+			select {
+			case <-time.After(5 * time.Millisecond):
+			case <-drainCtx.Done():
+				return abort(drainCtx.Err())
+			}
+		}
+		if err := checkNoPreparedXA(drainCtx, adminConn); err != nil {
+			return abort(err)
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return abort(err)
+	}
+	prepCtx, prepCancel := context.WithTimeout(ctx, cleanupBudget)
+	_, err = adminConn.ExecContext(prepCtx, "SET GLOBAL innodb_fast_shutdown = 1")
+	prepCancel()
+	if err != nil {
+		return abort(err)
+	}
+
+	shutErr := s.stopGuestWithConn(ctx, true, adminConn)
+	_ = closeAdmin()
+	if shutErr != nil {
+		return nil, true, fmt.Errorf("mysql84 snapshot shutdown: %w", shutErr)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, true, err
 	}
 	cap := &prepared.Capture{}
 	if err := cap.BindRootSource(s.fsys.RootSource(), s.build); err != nil {

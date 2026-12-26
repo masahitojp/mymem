@@ -302,6 +302,7 @@ func openInjectedTestDB(
 		if err := svc.admitActive(ctx); err != nil {
 			return nil, err
 		}
+		defer svc.finishRegister()
 		localAddr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: svc.port}
 		remoteAddr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: allocVirtualPort()}
 		client, server := base.NewBufferedPipe(localAddr, remoteAddr)
