@@ -15,8 +15,15 @@ import (
 
 // SnapshotOptions configures cold snapshot creation.
 type SnapshotOptions struct {
-	// Rollback lets a consuming Snapshot roll back open transactions.
+	// Rollback lets a consuming Snapshot retire open client sessions and roll
+	// back pending ordinary transactions, preserving only committed rows.
 	// It cannot be combined with KeepDatabase.
+	// Both default and Rollback consuming snapshots require one free
+	// administrator connection slot (MySQL 1040 maps to ErrCapacity) and reject
+	// prepared XA transactions with ErrTransactionActive without consuming the
+	// source. Default Snapshot retains ErrBusy precedence while clients are
+	// connected; Rollback implicitly terminates active client sessions once
+	// preflight succeeds.
 	Rollback bool
 	// KeepDatabase keeps the source Database open after a successful Snapshot.
 	// Idle connections stay connected to the same sessions, including their

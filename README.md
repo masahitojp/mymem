@@ -94,6 +94,27 @@ proxy. If no slot opens, TCP clients can still see a disconnect and Go's
 in-memory `DialContext` can return `ErrCapacity`. These attempts never reach
 MySQL and do not increment its rejection counter.
 
+### Consuming snapshots and `Rollback`
+
+Consuming snapshots (`Snapshot` without `KeepDatabase` / `keep_database=False`)
+consume the source database once preflight succeeds.
+
+- **Default (`Rollback: false` / `rollback=False`):** refuses with `ErrBusy` /
+  `Busy` while any client connection is open or registering, retaining the
+  source database.
+- **Explicit rollback (`Rollback: true` / `rollback=True`):** after preflight
+  passes, terminates open client sessions so pending ordinary InnoDB
+  transactions roll back and only committed rows are captured. Active client
+  sessions are dropped implicitly.
+- **Prepared XA refusal:** both default and `Rollback` consuming snapshots
+  reject prepared XA transactions (attached or detached) with
+  `ErrTransactionActive` / `TransactionActive`, leaving the source open for the
+  coordinator to resolve.
+- **Administrator slot requirement:** snapshot preflight uses a dedicated
+  internal administrator connection. If all `max_connections` plus the reserved
+  `CONNECTION_ADMIN` slot are occupied, capture fails with `ErrCapacity` /
+  `HostError(code="capacity")` without consuming the source.
+
 On shared runners, bound the number of queries your clients run at once.
 See [Sharing CPU on CI](https://github.com/masahitojp/mymem/blob/main/docs/shared-ci.md)
 for Go and Python examples, including when to use a container CPU quota.

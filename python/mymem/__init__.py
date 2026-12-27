@@ -381,7 +381,17 @@ class Database:
                 self._dispose()
 
     def snapshot(self, *, max_forks=None, rollback=False, timeout=120, keep_database=False):
-        """Capture a baseline for independent Forks, optionally preserving this DB."""
+        """Capture a baseline for independent Forks, optionally preserving this DB.
+
+        Consuming snapshots (keep_database=False) consume this DB on success or
+        on failure after preflight acceptance. With rollback=False (default),
+        active client connections fail with Busy and retain the source. With
+        rollback=True, open client sessions are terminated after preflight so
+        pending ordinary transactions roll back and only committed rows are
+        captured. Both modes require an available administrator connection slot
+        (HostError code "capacity" on MySQL 1040) and reject prepared XA
+        transactions with TransactionActive while retaining the source.
+        """
         _positive(timeout)
         from ._forklimit import capacity
         limit = capacity(max_forks)
