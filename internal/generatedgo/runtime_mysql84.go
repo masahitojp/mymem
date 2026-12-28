@@ -320,7 +320,7 @@ func baseMysqldOptions() []string {
 func StartMySQL84(
 	ctx context.Context,
 	restore *snapshot.Owned,
-	_ time.Duration,
+	queryTimeout time.Duration,
 	stderr io.Writer,
 	opts host.StartOptions,
 ) (host.Service, error) {
@@ -439,6 +439,7 @@ func StartMySQL84(
 		conns:            map[*serverTrackedConn]struct{}{},
 	}
 
+	bridge.Commands.SetQueryTimeout(queryTimeout, func() { svc.queryExpired(queryTimeout) })
 	go svc.serveTCP()
 
 	go func() {
@@ -449,7 +450,7 @@ func StartMySQL84(
 		runErr = errors.Join(runErr, maps.Close())
 		svc.mu.Lock()
 		svc.exitErr = runErr
-		if !svc.closed {
+		if !svc.closed && svc.failure == nil {
 			if runErr != nil {
 				svc.failure = runErr
 			} else {
@@ -521,7 +522,7 @@ func (s *mysql84Service) dialInternalInMem(ctx context.Context, _, _ string) (ne
 	localAddr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: s.port}
 	remoteAddr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: allocVirtualPort()}
 	client, server := base.NewBufferedPipe(localAddr, remoteAddr)
-	if err := s.bridge.Listener().Enqueue(server); err != nil {
+	if err := s.bridge.Listener().Enqueue(&controlConn{Conn: server, mark: s.bridge.Commands.MarkInternal}); err != nil {
 		_ = server.Close()
 		_ = client.Close()
 		return nil, err
@@ -702,7 +703,7 @@ func (s *mysql84Service) requestTerminate() {
 
 func (s *mysql84Service) registerConn(c *serverTrackedConn) {
 	s.mu.Lock()
-	if s.closed {
+	if s.closed || s.failure != nil {
 		s.mu.Unlock()
 		_ = c.Close()
 		return

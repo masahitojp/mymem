@@ -72,7 +72,7 @@ func runArgs(args []string, stdout io.Writer) error {
 	restore := fs.String("snapshot", "", "cold snapshot to import")
 	preparedFD := fs.Int("prepared-fd", -1, "internal owned descriptor handoff")
 	snapshotInfo := fs.Bool("snapshot-info", false, "compiled snapshot compatibility identity")
-	queryTimeout := fs.Duration("query-timeout", 30*time.Second, "query/session timeout")
+	queryTimeout := fs.Duration("query-timeout", 30*time.Second, "elapsed timeout per external SQL command")
 	startupTimeout := fs.Duration("startup-timeout", 120*time.Second, "startup timeout")
 	shutdownTimeout := fs.Duration("shutdown-timeout", 30*time.Second, "shutdown timeout")
 	sqlModeFlag := fs.String("sql-mode", "", "initial GLOBAL sql_mode")

@@ -310,12 +310,68 @@ class ApplicationAccount(unittest.TestCase):
                     with snap.fork(host_binary=target) as remote:
                         self.check_endpoint(remote, settings, pure)
 
+    def test_query_timeout_transfer_rejects_before_reservation(self):
+        with mymem.start() as db, db.snapshot(max_forks=1) as snap:
+            with mock.patch("mymem._session.Session") as target, mock.patch.object(snap, "_reserve") as reserve:
+                target.return_value.capabilities = ("fork-limit-v1", "server-tls-v1")
+                with self.assertRaisesRegex(mymem.HostError, "query-timeout-v1") as error:
+                    snap.fork(host_binary=sys.executable)
+                self.assertEqual(error.exception.code, "unsupported")
+                reserve.assert_not_called()
+                target.return_value.release.assert_called_once()
+            with snap.fork(timeout=5) as child:
+                self.assertFalse(child.closed)
+
+    def test_query_timeout_tls_and_generation_isolation(self):
+        with mymem.start(tls=True, query_timeout=0.4) as source, \
+                source.snapshot(keep_database=True, max_forks=2) as snap:
+            def expire(db, pure, prepared):
+                conn = connector.connect(**db.connection_info(), use_pure=pure,
+                                         connection_timeout=5, read_timeout=6)
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute("SHOW SESSION STATUS LIKE 'Ssl_cipher'")
+                        self.assertTrue(cur.fetchone()[1])
+                    cur = conn.cursor(prepared=prepared)
+                    with self.assertRaises(connector.Error):
+                        cur.execute("SELECT SLEEP(4)")
+                        cur.fetchall()
+                finally:
+                    try:
+                        conn.close()
+                    except connector.Error:
+                        pass
+
+            for pure in (False, True):
+                for prepared in (False, True):
+                    with self.subTest(pure=pure, prepared=prepared), snap.fork(timeout=5) as child:
+                        expire(child, pure, prepared)
+                        with self.assertRaisesRegex(mymem.HostError, "query timeout") as error:
+                            child.status()
+                        self.assertEqual(error.exception.code, "unusable")
+                        self.assertTrue(error.exception.closed)
+                        with self.assertRaisesRegex(mymem.HostError, "query timeout") as capture:
+                            child.snapshot(keep_database=prepared)
+                        self.assertEqual(capture.exception.code, "unusable")
+                        self.assertTrue(capture.exception.closed)
+                    self.assertFalse(source.closed)
+            with snap.live() as live:
+                generation = live.status()["generation"]
+                expire(live, True, True)
+                self.assertEqual(live.status()["state"], "failed")
+                live.reset(timeout=10)
+                self.assertGreater(live.status()["generation"], generation)
+                time.sleep(0.5)
+                self.assertEqual(live.status()["state"], "ready")
+            with snap.fork(timeout=5) as a, snap.fork(timeout=5) as b:
+                self.assertFalse(a.closed or b.closed)
+
     def test_transfer_rejects_old_host_and_releases_slot(self):
         with mymem.start(user="app", password="sample7") as db:
             self.assertEqual(db.connection_info()["database"], "test")
             with db.snapshot(max_forks=1) as snap:
                 with mock.patch("mymem._session.Session") as target:
-                    target.return_value.capabilities = ("fork-limit-v1",)
+                    target.return_value.capabilities = ("fork-limit-v1", "query-timeout-v1")
                     with self.assertRaises(mymem.HostError) as error:
                         snap.fork(host_binary=sys.executable)
                     self.assertEqual(error.exception.code, "unsupported")
@@ -424,7 +480,7 @@ class ApplicationAccount(unittest.TestCase):
     def test_tls_transfer_rejects_old_host(self):
         with mymem.start(tls=True) as db, db.snapshot(max_forks=1) as snap:
             with mock.patch("mymem._session.Session") as target:
-                target.return_value.capabilities = ("fork-limit-v1", "application-account-v1")
+                target.return_value.capabilities = ("fork-limit-v1", "application-account-v1", "query-timeout-v1")
                 with self.assertRaises(mymem.HostError) as error:
                     snap.fork(host_binary=sys.executable)
                 self.assertEqual(error.exception.code, "unsupported")

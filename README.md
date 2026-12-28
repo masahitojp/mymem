@@ -94,6 +94,37 @@ proxy. If no slot opens, TCP clients can still see a disconnect and Go's
 in-memory `DialContext` can return `ErrCapacity`. These attempts never reach
 MySQL and do not increment its rejection counter.
 
+### Query deadlines
+
+**Migration:** the previously ignored 30-second default is now enforced.
+Tests with longer commands should set a larger budget before starting the
+database. For a two-minute budget, use
+`mymem.Start(ctx, mymem.Options{QueryTimeout: 2 * time.Minute})` in Go or
+`mymem.start(query_timeout=120)` in Python. Python requires a host with
+`query-timeout-v1`, including when using the default or transferring a
+snapshot. Upgrade any custom `MYMEM_HOST_BINARY` with the Python package.
+
+Each SQL text command, prepare, execute and cursor fetch has a separate
+elapsed deadline. A batch sent as one command shares the budget. Lock
+waits, slow result delivery and waiting for `LOAD DATA LOCAL` input during
+dispatch count. Idle connections, time between fetches, login, internal
+control SQL and waiting behind the snapshot gate do not. Cancelling a
+client request alone leaves the instance usable. If the server keeps
+running that command, its deadline still applies.
+
+Expiry invalidates **all sessions of that instance**. SQL drivers may
+report a lost connection. In Go, check `errors.Is(db.Err(), mymem.ErrQueryTimeout)`
+and `errors.Is(db.Err(), mymem.ErrUnusable)`. Python `db.status()` raises
+`HostError` with code `unusable`, `closed=True` and a query timeout message.
+Close the failed instance and start or fork another. A failed Live child
+requires a reset or close. Other instances remain independent.
+
+Termination is cooperative. CPU-bound work can continue after disconnect
+and a blocked client callback can return late. Keep the normal cleanup
+owner and wait on any Go `CloseAsync` handle. Fork capacity remains in
+use until disposal is confirmed. If shutdown itself times out, admission
+can stay blocked on that snapshot.
+
 ### Keep the source open while taking a snapshot
 
 Use `db.Snapshot(ctx, mymem.SnapshotOptions{KeepDatabase: true})` in Go or

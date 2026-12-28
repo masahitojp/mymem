@@ -36,17 +36,28 @@ class TestMyMemPythonUnit(unittest.TestCase):
                     mymem.start(tls=value)
         with mock.patch("mymem.resolve", return_value={"host_binary": "unused"}), \
                 mock.patch("mymem._session.Session") as session:
-            session.return_value.capabilities = ("application-account-v1",)
+            session.return_value.capabilities = ("application-account-v1", "query-timeout-v1")
             with self.assertRaises(mymem.HostError) as exc:
                 mymem.start(tls=True)
             self.assertEqual(exc.exception.code, "unsupported")
             session.return_value.release.assert_called_once()
             session.return_value.request.assert_not_called()
 
+    def test_query_timeout_requires_matching_host_even_by_default(self):
+        for options in ({}, {"query_timeout": 0.25}):
+            with self.subTest(options=options), mock.patch("mymem.resolve", return_value={"host_binary": "unused"}), \
+                    mock.patch("mymem._session.Session") as session:
+                session.return_value.capabilities = ("server-tls-v1",)
+                with self.assertRaisesRegex(mymem.HostError, "query-timeout-v1") as exc:
+                    mymem.start(**options)
+                self.assertEqual(exc.exception.code, "unsupported")
+                session.return_value.request.assert_not_called()
+                session.return_value.release.assert_called_once()
+
     def test_account_rejects_old_host(self):
         with mock.patch("mymem.resolve", return_value={"host_binary": "unused"}), \
                 mock.patch("mymem._session.Session") as session:
-            session.return_value.capabilities = ()
+            session.return_value.capabilities = ("query-timeout-v1",)
             with self.assertRaises(mymem.HostError) as exc:
                 mymem.start(user="app", password="secret")
             self.assertEqual(exc.exception.code, "unsupported")

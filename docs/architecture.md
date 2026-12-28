@@ -49,6 +49,20 @@ Go caller (DialContext -> buffered in-memory pipe, zero OS TCP)
   all-zero 4 KiB blocks and falling back to live `--initialize-insecure` if the
   embedded blob is empty) and mounts a private copy-on-write view for every
   subsequent `Start`.
+- **Query deadlines** use the guest command gate after admission. The
+  per-session timer covers COM_QUERY, COM_STMT_PREPARE, COM_STMT_EXECUTE
+  and COM_STMT_FETCH. Each callback checks both the session object and
+  the active command under the gate mutex. Leave checks the monotonic
+  deadline too, so a delayed callback cannot lose an expiry. The gate
+  publishes the first timeout under the service mutex. Transport shutdown
+  and cooperative termination run separately because bridge closure
+  reenters the gate. Guest exit preserves the original failure.
+- **Control connections** bind the session ID in the protocol-10 server
+  greeting on the host-created server pipe before authentication. The
+  greeting precedes TLS. External TCP and DialContext sessions never use
+  this wrapper, including clients logged in as root. An initial error
+  packet passes through to the driver. An invalid or unbound greeting
+  closes the control pipe.
 - **Online snapshot** (`KeepDatabase`) pauses host admission and pins one
   private administrator connection. The per-instance WASIX command gate
   tracks authentication, dispatch and teardown. Idle packet reads stay

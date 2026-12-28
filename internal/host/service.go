@@ -2,11 +2,14 @@ package host
 
 import (
 	"context"
+	"errors"
 	"net"
 	"time"
 
 	"github.com/masahitojp/mymem/internal/snapshot"
 )
+
+var ErrQueryTimeout = errors.New("query timeout")
 
 // MySQL needs one transport for the reserved administrator and one for
 // mysqld to reject the next handshake with its own 1040 and counters.

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"time"
 )
 
 // ABI shared with wasix-command-gate.patch. The last argument is the
@@ -24,18 +25,30 @@ const (
 	writeLocked   = 2
 )
 
-type commandSession struct{ flags int32 }
+type commandSession struct {
+	flags           int32
+	ready, internal bool
+	query           *queryDeadline
+}
+
+type queryDeadline struct {
+	due   time.Time
+	timer *time.Timer
+}
 
 // CommandGate belongs to one guest. No mutex is held across guest execution.
 // A session is active during authentication, dispatch or cleanup. Reading
 // the next packet on an idle connection does not hold up a snapshot.
 type CommandGate struct {
-	mu       sync.Mutex
-	sessions map[int32]*commandSession
-	active   int
-	workers  int // includes reservations made before event thread creation
-	stopped  bool
-	barrier  *commandBarrier
+	mu        sync.Mutex
+	sessions  map[int32]*commandSession
+	active    int
+	workers   int // includes reservations made before event thread creation
+	stopped   bool
+	barrier   *commandBarrier
+	budget    time.Duration
+	onTimeout func()
+	expired   bool
 }
 
 type commandBarrier struct {
@@ -53,6 +66,55 @@ type SessionState struct {
 	EventWorker            bool
 }
 
+// SetQueryTimeout is called before the guest starts. publish runs once under
+// the gate lock. It must publish the failure synchronously, but must not
+// reenter the gate, perform I/O or wait for guest teardown.
+func (g *CommandGate) SetQueryTimeout(budget time.Duration, publish func()) {
+	g.budget, g.onTimeout = budget, publish
+}
+
+// MarkInternal binds a trusted server greeting to this login only. An ID
+// cannot be marked after authentication or carried over to its next owner.
+func (g *CommandGate) MarkInternal(id int32) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	s := g.sessions[id]
+	if s == nil || s.ready || s.internal || g.stopped || g.expired {
+		return false
+	}
+	s.internal = true
+	return true
+}
+
+func (g *CommandGate) armLocked(id, cmd int32) {
+	s := g.sessions[id]
+	if g.budget <= 0 || g.stopped || s.internal {
+		return
+	}
+	switch cmd {
+	case 3, 22, 23, 28: // COM_QUERY, COM_STMT_PREPARE, COM_STMT_EXECUTE, COM_STMT_FETCH
+	default:
+		return
+	}
+	q := &queryDeadline{due: time.Now().Add(g.budget)}
+	s.query = q
+	q.timer = time.AfterFunc(time.Until(q.due), func() {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		g.expireLocked(id, s, q)
+	})
+}
+
+func (g *CommandGate) expireLocked(id int32, s *commandSession, q *queryDeadline) {
+	// Stop cannot recall a callback which is already waiting for the mutex.
+	if g.stopped || g.expired || g.sessions[id] != s || s.query != q {
+		return
+	}
+	g.expired = true
+	g.onTimeout()
+	g.releaseLocked()
+}
+
 func (g *CommandGate) releaseLocked() {
 	if b := g.barrier; b != nil {
 		g.barrier = nil
@@ -64,6 +126,12 @@ func (g *CommandGate) stop() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.stopped = true
+	for _, s := range g.sessions {
+		if s.query != nil {
+			s.query.timer.Stop()
+			s.query = nil
+		}
+	}
 	g.releaseLocked()
 }
 
@@ -74,7 +142,7 @@ func (g *CommandGate) Pause(ctx context.Context, id int32) (SessionState, error)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	var state SessionState
-	if g.stopped {
+	if g.stopped || g.expired {
 		return state, net.ErrClosed
 	}
 	if g.barrier != nil {
@@ -136,14 +204,18 @@ func (g *CommandGate) Resume() {
 	g.releaseLocked()
 }
 
-func (w *WasiStubs) Mysql_command_gate(_ *Module, id, event, value int32) int32 {
+func (w *WasiStubs) Mysql_command_gate(m *Module, id, event, value int32) int32 {
 	if b := w.inMemBridge(); b != nil {
-		b.Commands.event(id, event, value)
+		if b.Commands.event(id, event, value) {
+			// Do not dispatch another command while the host closes transports.
+			w.Terminate(m)
+			w.endIfStopped()
+		}
 	}
 	return 0
 }
 
-func (g *CommandGate) event(id, event, value int32) {
+func (g *CommandGate) event(id, event, value int32) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for g.barrier != nil {
@@ -174,10 +246,26 @@ func (g *CommandGate) event(id, event, value int32) {
 		}
 		g.sessions[id] = &commandSession{}
 		g.active++
-	case commandEnter, cleanupStart:
+	case commandEnter:
+		if g.expired {
+			return true
+		}
+		g.armLocked(id, value)
+		g.active++
+	case cleanupStart:
 		g.active++
 	case loginReady, commandLeave:
-		g.sessions[id].flags = value
+		s := g.sessions[id]
+		s.ready = true
+		s.flags = value
+		if q := s.query; q != nil {
+			// A delayed timer callback must not let an overdue command escape.
+			q.timer.Stop()
+			if !time.Now().Before(q.due) {
+				g.expireLocked(id, s, q)
+			}
+			s.query = nil
+		}
 		g.active--
 	case cleanupDone:
 		// Failed authentication skips loginReady and cleanupStart.
@@ -188,4 +276,5 @@ func (g *CommandGate) event(id, event, value int32) {
 		close(b.drained)
 		b.drained = nil
 	}
+	return false
 }

@@ -112,6 +112,9 @@ def _account_options(snapshot, user, password, database):
 
 
 def _require_start_features(session, account, tls):
+    if "query-timeout-v1" not in session.capabilities:
+        raise HostError("Host lacks query-timeout-v1; use the matching new host binary/wheel",
+                        code="unsupported", stage="startup_options", closed=False)
     if tls and "server-tls-v1" not in session.capabilities:
         raise HostError("Host lacks server-tls-v1", code="unsupported", stage="startup_options")
     if account is not None and "application-account-v1" not in session.capabilities:
@@ -119,6 +122,14 @@ def _require_start_features(session, account, tls):
 
 
 class Database:
+    """A disposable MySQL instance.
+
+    query_timeout is the per-command budget in seconds (default 30).
+    It includes result delivery and in-command client input. Expiry
+    invalidates every connection to this instance. Close it after failure.
+    Client cancellation alone does not invalidate the database.
+    """
+
     def __init__(self, *, host_binary=None, runtime=None, module=None, log_path=None,
                  wasmer_dir=None, query_timeout=30, startup_timeout=120,
                  shutdown_timeout=30, snapshot=None, fork_timeout=None, sql_mode=None,
@@ -202,38 +213,37 @@ class Database:
                 source_handle = snapshot._handle
             try:
                 _require_start_features(session, self._account, self._tls)
-                reservation = snapshot._reserve(session, source_handle, fork_timeout)
                 if str(Path(resolved["host_binary"]).absolute()) != session.binary:
                     source_session = session
+                    replacement = Session(resolved["host_binary"])
                     try:
-                        replacement = Session(resolved["host_binary"])
-                        try:
-                            replacement.retain()
-                        except BaseException:
-                            replacement._finish(force=True)
-                            raise
-                        session = replacement
-                        _require_start_features(session, self._account, self._tls)
-                        if session.guest_identity != source_session.guest_identity:
-                            raise HostError("Snapshot guest identity mismatch", code="snapshot_failed", closed=False)
-                        if "fork-limit-v1" not in session.capabilities:
-                            raise HostError("Target host lacks fork-limit-v1", code="unsupported", stage="fork_capability")
-                        if snapshot._sql_mode is not None and "sql-mode-v1" not in session.capabilities:
-                            raise HostError("Host lacks sql-mode-v1; use the matching new host binary/wheel",
-                                            code="unsupported", stage="start_options", closed=False)
-                        if effective_server_options is not None and "server-options-v1" not in session.capabilities:
-                            raise HostError("Target host lacks server-options-v1; use the matching new host binary/wheel",
-                                            code="unsupported", stage="startup_options", closed=False)
-                        transfer = source_session.root / ("handoff-" + uuid.uuid4().hex)
-                        from ._handoff import RemoteLease
-                        self._remote = RemoteLease(snapshot, source_session, source_handle, reservation, transfer, session)
-                        reply = source_session.request("handoff", handle=source_handle, reservation=reservation,
-                                                       transfer_path=str(transfer), response_timeout=startup_timeout+_STARTUP_REPLY_MARGIN,
-                                                       _cleanup=self._remote.late_export)
-                        self._remote.exported = True
-                        transfer = Path(reply["transfer_path"])
+                        replacement.retain()
                     except BaseException:
+                        replacement._finish(force=True)
                         raise
+                    session = replacement
+                    _require_start_features(session, self._account, self._tls)
+                    if session.guest_identity != source_session.guest_identity:
+                        raise HostError("Snapshot guest identity mismatch", code="snapshot_failed", closed=False)
+                    if "fork-limit-v1" not in session.capabilities:
+                        raise HostError("Target host lacks fork-limit-v1", code="unsupported", stage="fork_capability")
+                    if snapshot._sql_mode is not None and "sql-mode-v1" not in session.capabilities:
+                        raise HostError("Host lacks sql-mode-v1; use the matching new host binary/wheel",
+                                        code="unsupported", stage="start_options", closed=False)
+                    if effective_server_options is not None and "server-options-v1" not in session.capabilities:
+                        raise HostError("Target host lacks server-options-v1; use the matching new host binary/wheel",
+                                        code="unsupported", stage="startup_options", closed=False)
+                # Reject an incompatible target before reserving the source slot.
+                reservation = snapshot._reserve(snapshot._session, source_handle, fork_timeout)
+                if source_session is not None:
+                    transfer = source_session.root / ("handoff-" + uuid.uuid4().hex)
+                    from ._handoff import RemoteLease
+                    self._remote = RemoteLease(snapshot, source_session, source_handle, reservation, transfer, session)
+                    reply = source_session.request("handoff", handle=source_handle, reservation=reservation,
+                                                   transfer_path=str(transfer), response_timeout=startup_timeout+_STARTUP_REPLY_MARGIN,
+                                                   _cleanup=self._remote.late_export)
+                    self._remote.exported = True
+                    transfer = Path(reply["transfer_path"])
             except BaseException:
                 if self._remote is None:
                     if reservation is not None:
@@ -242,7 +252,9 @@ class Database:
                             if session is not snapshot._session: session.release()
                             snapshot._session.release()
                     else:
-                        session.release()
+                        if session is not snapshot._session:
+                            session.release()
+                        snapshot._session.release()
                 else:
                     if session is not source_session: session.release()
                 raise
