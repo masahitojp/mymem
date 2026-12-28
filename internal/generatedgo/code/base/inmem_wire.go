@@ -170,6 +170,7 @@ func newVirtSockMeta() *virtSockMeta {
 // InMemSocketBridge binds a WasiStubs instance's WASIX32 TCP stream sockets
 // to a Go-host-owned InMemListener without creating OS sockets inside the guest.
 type InMemSocketBridge struct {
+	Commands    CommandGate
 	mu          sync.Mutex
 	listener    *InMemListener
 	listeningCh chan struct{}
@@ -194,6 +195,7 @@ func (b *InMemSocketBridge) Listening() <-chan struct{} { return b.listeningCh }
 
 // Close closes the in-memory listener and drops virtual socket metadata.
 func (b *InMemSocketBridge) Close() error {
+	b.Commands.stop()
 	err := b.listener.Close()
 	b.mu.Lock()
 	clear(b.virtSocks)

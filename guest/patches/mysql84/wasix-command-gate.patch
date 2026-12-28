@@ -1,0 +1,112 @@
+diff --git a/sql/sql_parse.cc b/sql/sql_parse.cc
+--- a/sql/sql_parse.cc
++++ b/sql/sql_parse.cc
+@@ -1318,6 +1318,9 @@
+     1  request of thread shutdown (see dispatch_command() description)
+ */
+ 
++extern "C" int mymem_gate(int, int, int)
++    __attribute__((import_module("wasip1_posix_extension"),
++                   import_name("mysql_command_gate")));
+ bool do_command(THD *thd) {
+   bool return_value;
+   int rc;
+@@ -1462,7 +1465,23 @@
+ 
+   DEBUG_SYNC(thd, "before_command_dispatch");
+ 
+-  return_value = dispatch_command(thd, &com_data, command);
++  {
++    struct CommandScope {
++      THD *owner;
++      explicit CommandScope(THD *session, int cmd) : owner(session) {
++        mymem_gate(owner->thread_id(), 1, cmd);
++      }
++      ~CommandScope() {
++        int flags = owner->in_active_multi_stmt_transaction() ? 1 : 0;
++        for (auto *ref = owner->locked_tables_list.locked_tables(); ref;
++             ref = ref->next_global) {
++          if (ref->lock_descriptor().type >= TL_WRITE_ALLOW_WRITE) flags |= 2;
++        }
++        mymem_gate(owner->thread_id(), 0, flags);
++      }
++    } gate(thd, static_cast<int>(command));
++    return_value = dispatch_command(thd, &com_data, command);
++  }
+   thd->get_protocol_classic()->get_output_packet()->shrink(
+       thd->variables.net_buffer_length);
+ 
+diff --git a/sql/conn_handler/connection_handler_per_thread.cc b/sql/conn_handler/connection_handler_per_thread.cc
+--- a/sql/conn_handler/connection_handler_per_thread.cc
++++ b/sql/conn_handler/connection_handler_per_thread.cc
+@@ -242,6 +242,9 @@
+   - End thread  / Handle next connection using thread from thread cache
+ */
+ 
++extern "C" int mymem_gate(int, int, int)
++    __attribute__((import_module("wasip1_posix_extension"),
++                   import_name("mysql_command_gate")));
+ extern "C" {
+ static void *handle_connection(void *arg) {
+   Global_THD_manager *thd_manager = Global_THD_manager::get_instance();
+@@ -297,12 +300,16 @@
+     mysql_socket_set_thread_owner(socket);
+     thd_manager->add_thd(thd);
+ 
++    const int gate_id = thd->thread_id();
++    mymem_gate(gate_id, 2, 0);
+     if (thd_prepare_connection(thd))
+       handler_manager->inc_aborted_connects();
+     else {
++      mymem_gate(gate_id, 3, thd->in_active_multi_stmt_transaction() ? 1 : 0);
+       while (thd_connection_alive(thd)) {
+         if (do_command(thd)) break;
+       }
++      mymem_gate(gate_id, 4, 0);
+       end_connection(thd);
+     }
+     close_connection(thd, 0, false, false);
+@@ -315,6 +322,7 @@
+     ERR_remove_thread_state(nullptr);
+ #endif /* OPENSSL_VERSION_NUMBER < 0x10100000L */
+     thd_manager->remove_thd(thd);
++    mymem_gate(gate_id, 5, 0);
+     Connection_handler_manager::dec_connection_count();
+ 
+ #ifdef HAVE_PSI_THREAD_INTERFACE
+diff --git a/sql/event_scheduler.cc b/sql/event_scheduler.cc
+--- a/sql/event_scheduler.cc
++++ b/sql/event_scheduler.cc
+@@ -303,6 +303,9 @@
+     0  OK
+ */
+
++extern "C" int mymem_gate(int, int, int)
++    __attribute__((import_module("wasip1_posix_extension"),
++                   import_name("mysql_command_gate")));
+ static void *event_worker_thread(void *arg) {
+   THD *thd;
+   Event_queue_element_for_exec *event = (Event_queue_element_for_exec *)arg;
+@@ -329,6 +332,7 @@
+
+   Event_worker_thread worker_thread;
+   worker_thread.run(thd, event);
++  mymem_gate(0, 7, 0);  // Worker cleanup is complete.
+
+   my_thread_end();
+   return nullptr;  // Can't return anything here
+@@ -685,10 +689,14 @@
+     we may as well execute them in sequence, keeping concurrency at a
+     reasonable level.
+   */
++  // Count the worker before spawn, including the interval before THD
++  // registration. Stopping the scheduler does not join outstanding jobs.
++  mymem_gate(0, 6, 0);
+   /* Major failure */
+   if ((res =
+            mysql_thread_create(key_thread_event_worker, &th, &connection_attrib,
+                                event_worker_thread, event_name))) {
++    mymem_gate(0, 7, 0);  // No worker will run on spawn failure.
+     mysql_mutex_lock(&LOCK_global_system_variables);
+     Events::opt_event_scheduler = Events::EVENTS_OFF;
+     mysql_mutex_unlock(&LOCK_global_system_variables);

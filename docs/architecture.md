@@ -49,7 +49,31 @@ Go caller (DialContext -> buffered in-memory pipe, zero OS TCP)
   all-zero 4 KiB blocks and falling back to live `--initialize-insecure` if the
   embedded blob is empty) and mounts a private copy-on-write view for every
   subsequent `Start`.
-- **Snapshot**: Cleanly shuts down the source `mysqld` via SQL `SHUTDOWN`
+- **Online snapshot** (`KeepDatabase`) pauses host admission and pins one
+  private administrator connection. The per-instance WASIX command gate
+  tracks authentication, dispatch and teardown. Idle packet reads stay
+  outside the gate. MySQL reports transaction and WRITE lock state on
+  command exit. Once active work drains, only the pinned session can issue
+  commands. A separate counter tracks scheduled jobs from before thread
+  creation through cleanup, including failed spawns. Capture refuses with
+  `busy` while any remain, since a job could be waiting on a paused client.
+  New jobs wait at the sealed gate. The administrator also checks the
+  scheduler setting and XA recovery list and runs
+  `LOAD INDEX INTO CACHE` for each persistent MyISAM table before
+  `FLUSH ENGINE LOGS`. A global read lock would conflict with READ locks
+  and HANDLER cursors. `BlockMemFS.CutRootAt` takes an atomic copy-on-write
+  root while the source keeps writable handles. Each fork performs InnoDB
+  recovery on its own copy. The host releases the gate locally even if the
+  control connection fails. The [KeepDatabase TLA+ model](formal/keep-database/)
+  checks capture ordering, failure handling and progress under finite load.
+- **MyISAM index consistency** depends on the pinned guest's
+  `storage/myisam/mi_preload.cc` flushing delayed key blocks before preload.
+  While the gate is sealed, the control connection verifies global SELECT
+  visibility, enumerates tables across schemas, and requires an explicit
+  successful status row per table. `FLUSH ENGINE LOGS` alone leaves delayed
+  key blocks in memory. Recheck `TestKeepDatabaseMyISAMDelayedIndexes` on
+  guest upgrades, including primary and secondary reads before `CHECK TABLE`.
+- **Consuming snapshot**: Cleanly shuts down the source `mysqld` via SQL `SHUTDOWN`
   (`innodb_fast_shutdown=1`), joins all guest workers, closes WASI descriptors,
   and freezes `/db/data` via `BlockMemFS.FreezeRootAt`. During pre-DD shutdown,
   a per-instance WASIX event interrupts the InnoDB master's one-second sleep.

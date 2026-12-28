@@ -77,6 +77,59 @@ class ApplicationAccount(unittest.TestCase):
                     live.reset()
                     self.check_connection_limit(live, pure, tls=True, limit=2)
 
+    def test_keep_database_preserves_source_sessions(self):
+        def connect(db):
+            info = db.connection_info()
+            return connector.connect(host=info["host"], port=info["port"], user="root",
+                                     database="test", autocommit=True, use_pure=pure,
+                                     connection_timeout=5, read_timeout=5)
+
+        def query(conn, sql):
+            with conn.cursor() as cur:
+                cur.execute(sql)
+                if cur.with_rows:
+                    return cur.fetchall()
+
+        for pure in (False, True):
+            with self.subTest(pure=pure), mymem.start() as db, connect(db) as conn:
+                query(conn, "CREATE TABLE t(i INT PRIMARY KEY) ENGINE=InnoDB")
+                query(conn, "INSERT INTO t VALUES(1)")
+                query(conn, "CREATE TABLE delayed_keys(i INT PRIMARY KEY) ENGINE=MyISAM DELAY_KEY_WRITE=1")
+                query(conn, "INSERT INTO delayed_keys VALUES(1),(2),(3)")
+                query(conn, "CREATE TEMPORARY TABLE tmp(i INT)")
+                query(conn, "INSERT INTO tmp VALUES(7)")
+                query(conn, "CREATE TABLE m(i INT) ENGINE=MEMORY")
+                query(conn, "INSERT INTO m VALUES(3)")
+                query(conn, "SET @k=74")
+                state = "SELECT CONNECTION_ID(), @k, (SELECT i FROM tmp), (SELECT i FROM m)"
+                original = query(conn, state)
+                for sql, expected, release in (
+                    ("BEGIN", mymem.TransactionActive, "ROLLBACK"),
+                    ("LOCK TABLES t WRITE", mymem.Busy, "UNLOCK TABLES"),
+                ):
+                    query(conn, sql)
+                    with self.assertRaises(expected) as exc:
+                        db.snapshot(keep_database=True, timeout=5)
+                    self.assertFalse(exc.exception.closed)
+                    self.assertFalse(db.closed)
+                    query(conn, release)
+
+                with db.snapshot(keep_database=True, timeout=5) as snap:
+                    query(conn, "INSERT INTO t VALUES(2)")
+                    query(conn, "DELETE FROM delayed_keys WHERE i=2")
+                    for _ in range(2):
+                        with snap.fork() as child, connect(child) as other:
+                            self.assertEqual(query(other, "SELECT * FROM t"), [(1,)])
+                            self.assertEqual(query(other, "SELECT i FROM delayed_keys WHERE i=2"), [(2,)])
+                            self.assertEqual(query(other, "SELECT * FROM m"), [])
+                            with self.assertRaises(connector.Error) as exc:
+                                query(other, "SELECT * FROM tmp")
+                            self.assertEqual(exc.exception.errno, 1146)
+                            query(other, "INSERT INTO t VALUES(4)")
+                self.assertEqual(query(conn, "SELECT i FROM delayed_keys WHERE i=2"), [])
+                self.assertEqual(query(conn, state), original)
+                self.assertEqual(query(conn, "SELECT i FROM t ORDER BY i"), [(1,), (2,)])
+
     def test_consuming_snapshot_rollback_and_xa_matrix(self):
         for pure in (False, True):
             with self.subTest(pure=pure), mymem.start() as db:
