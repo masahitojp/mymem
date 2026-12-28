@@ -388,6 +388,8 @@ class Database:
         and prepared XA raise TransactionActive. WRITE table locks, an enabled
         event scheduler or unfinished scheduled jobs raise Busy.
         Leave one administrator slot available and use rollback=False.
+        The internal administrator needs unrestricted global SELECT to list
+        MyISAM tables. Loading their indexes can increase capture time.
         Forks start without temporary tables and with empty MEMORY tables.
 
         Consuming snapshots (keep_database=False) consume this DB on success or

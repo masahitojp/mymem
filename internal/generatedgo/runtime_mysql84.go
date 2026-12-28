@@ -888,22 +888,33 @@ const (
 	snapshotAbortBudget     = 15 * time.Second
 )
 
-// verifySnapshotPrivileges checks global grants on CURRENT_USER() before
-// committing to a consuming snapshot so missing authority fails in preflight
-// without consuming the source database.
-func verifySnapshotPrivileges(ctx context.Context, c *sql.Conn, rollback bool) error {
+type snapshotGrants struct {
+	global           map[string]bool
+	selectRestricted bool
+}
+
+func readSnapshotGrants(ctx context.Context, c *sql.Conn) (*snapshotGrants, error) {
 	rows, err := c.QueryContext(ctx, "SHOW GRANTS FOR CURRENT_USER()")
 	if err != nil {
-		return fmt.Errorf("check snapshot privileges: %w", err)
+		return nil, fmt.Errorf("check snapshot privileges: %w", err)
 	}
 	defer rows.Close()
-	privs := map[string]bool{}
+	privs := &snapshotGrants{global: make(map[string]bool)}
 	for rows.Next() {
 		var grant string
 		if err := rows.Scan(&grant); err != nil {
-			return fmt.Errorf("scan snapshot privileges: %w", err)
+			return nil, fmt.Errorf("scan snapshot privileges: %w", err)
 		}
 		upper := strings.ToUpper(grant)
+		// Partial revokes appear separately from the global GRANT.
+		if list, ok := strings.CutPrefix(upper, "REVOKE "); ok {
+			list, _, _ = strings.Cut(list, " ON ")
+			for _, part := range strings.Split(list, ",") {
+				if strings.TrimSpace(part) == "SELECT" {
+					privs.selectRestricted = true
+				}
+			}
+		}
 		if !strings.HasPrefix(upper, "GRANT ") {
 			continue
 		}
@@ -915,13 +926,25 @@ func verifySnapshotPrivileges(ctx context.Context, c *sql.Conn, rollback bool) e
 		for _, part := range strings.Split(list, ",") {
 			p := strings.TrimSpace(part)
 			if p != "" {
-				privs[p] = true
+				privs.global[p] = true
 			}
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return fmt.Errorf("read snapshot privileges: %w", err)
+		return nil, fmt.Errorf("read snapshot privileges: %w", err)
 	}
+	return privs, nil
+}
+
+// verifySnapshotPrivileges checks global grants on CURRENT_USER() before
+// committing to a consuming snapshot so missing authority fails in preflight
+// without consuming the source database.
+func verifySnapshotPrivileges(ctx context.Context, c *sql.Conn, rollback bool) error {
+	grants, err := readSnapshotGrants(ctx, c)
+	if err != nil {
+		return err
+	}
+	privs := grants.global
 	has := func(names ...string) bool {
 		if privs["ALL PRIVILEGES"] {
 			return true

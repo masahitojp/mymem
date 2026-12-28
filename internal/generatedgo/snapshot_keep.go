@@ -85,6 +85,9 @@ func (s *mysql84Service) SnapshotKeep(ctx context.Context) (*snapshot.Owned, err
 	if err := checkNoPreparedXA(ctx, admin); err != nil {
 		return nil, err
 	}
+	if err := flushMyISAMIndexes(ctx, admin); err != nil {
+		return nil, fmt.Errorf("prepare MyISAM indexes for snapshot: %w", err)
+	}
 	// FTWRL would interfere with READ locks and open HANDLER cursors.
 	if _, err := admin.ExecContext(ctx, "FLUSH ENGINE LOGS"); err != nil {
 		return nil, fmt.Errorf("flush engine logs: %w", err)

@@ -295,3 +295,97 @@ func TestKeepDatabaseOutstandingEvent(t *testing.T) {
 	defer snap.Close()
 	verifyForkCommittedOnly(t, ctx, snap, "1")
 }
+
+func TestKeepDatabaseMyISAMDelayedIndexes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	db, err := mymem.Start(ctx, mymem.Options{})
+	must(err)
+	defer db.Close()
+	pool := openSnapshotTestPool(t, db, false)
+	defer pool.Close()
+	c, err := pool.Conn(ctx)
+	must(err)
+	defer c.Close()
+	exec := func(q string) { t.Helper(); _, err := c.ExecContext(ctx, q); must(err) }
+	const other = "`odd-db`.`odd``name`"
+	exec("CREATE DATABASE `odd-db`")
+	exec("CREATE TABLE t(id INT PRIMARY KEY,k INT,KEY ix(k)) ENGINE=MyISAM DELAY_KEY_WRITE=1")
+	exec("CREATE TABLE " + other + " LIKE t")
+	exec("INSERT INTO t VALUES(1,10),(2,20),(3,30)")
+	exec("INSERT INTO " + other + " SELECT * FROM t")
+	// An inherited row limit must not truncate the list of tables.
+	exec("SET GLOBAL sql_select_limit=1")
+	var id, k int
+	exec("HANDLER t OPEN")
+	must(c.QueryRowContext(ctx, "HANDLER t READ ix FIRST").Scan(&id, &k))
+	if id != 1 || k != 10 {
+		t.Fatal(id, k)
+	}
+	opts := mymem.SnapshotOptions{KeepDatabase: true}
+	first, err := db.Snapshot(ctx, opts)
+	must(err)
+	defer first.Close()
+	must(c.QueryRowContext(ctx, "HANDLER t READ ix NEXT").Scan(&id, &k))
+	if id != 2 || k != 20 {
+		t.Fatal(id, k)
+	}
+	exec("HANDLER t CLOSE")
+	exec("UPDATE t SET k=25 WHERE id=2")
+	exec("LOCK TABLES t READ")
+	second, err := db.Snapshot(ctx, opts)
+	must(err)
+	defer second.Close()
+	_, err = c.ExecContext(ctx, "DELETE FROM t WHERE id=1")
+	var me *mysql.MySQLError
+	if !errors.As(err, &me) || me.Number != 1099 {
+		t.Fatalf("READ lock lost: %v", err)
+	}
+	exec("UNLOCK TABLES")
+	exec("DELETE FROM t WHERE id=2")
+	check := func(s *mymem.Snapshot, want int) {
+		t.Helper()
+		child, err := s.Fork(ctx)
+		must(err)
+		defer child.Close()
+		p := openSnapshotTestPool(t, child, true)
+		defer p.Close()
+		for _, table := range []string{"t", other} {
+			expected := want
+			if table == other {
+				expected = 20
+			}
+			// Check actual index reads before CHECK TABLE can modify table state.
+			must(p.QueryRowContext(ctx, "SELECT k FROM "+table+" FORCE INDEX (PRIMARY) WHERE id=2").Scan(&k))
+			if k != expected {
+				t.Fatalf("%s primary key returned %d, want %d", table, k, expected)
+			}
+			must(p.QueryRowContext(ctx, "SELECT id FROM "+table+" FORCE INDEX (ix) WHERE k=?", expected).Scan(&id))
+			if id != 2 {
+				t.Fatalf("%s secondary index returned id %d", table, id)
+			}
+			rows, err := p.QueryContext(ctx, "CHECK TABLE "+table)
+			must(err)
+			var name, op, kind, msg string
+			for rows.Next() {
+				must(rows.Scan(&name, &op, &kind, &msg))
+				if kind == "error" {
+					t.Fatalf("%s: %s", name, msg)
+				}
+			}
+			must(rows.Err())
+			must(rows.Close())
+			if kind != "status" || msg != "OK" {
+				t.Fatalf("%s: %s %s", name, kind, msg)
+			}
+		}
+	}
+	check(first, 20)
+	check(second, 25)
+}

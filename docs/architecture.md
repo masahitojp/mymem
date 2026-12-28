@@ -59,11 +59,19 @@ Go caller (DialContext -> buffered in-memory pipe, zero OS TCP)
   `busy` while any remain, since a job could be waiting on a paused client.
   New jobs wait at the sealed gate. The administrator also checks the
   scheduler setting and XA recovery list and runs
+  `LOAD INDEX INTO CACHE` for each persistent MyISAM table before
   `FLUSH ENGINE LOGS`. A global read lock would conflict with READ locks
   and HANDLER cursors. `BlockMemFS.CutRootAt` takes an atomic copy-on-write
   root while the source keeps writable handles. Each fork performs InnoDB
   recovery on its own copy. The host releases the gate locally even if the
   control connection fails.
+- **MyISAM index consistency** depends on the pinned guest's
+  `storage/myisam/mi_preload.cc` flushing delayed key blocks before preload.
+  While the gate is sealed, the control connection verifies global SELECT
+  visibility, enumerates tables across schemas, and requires an explicit
+  successful status row per table. `FLUSH ENGINE LOGS` alone leaves delayed
+  key blocks in memory. Recheck `TestKeepDatabaseMyISAMDelayedIndexes` on
+  guest upgrades, including primary and secondary reads before `CHECK TABLE`.
 - **Consuming snapshot**: Cleanly shuts down the source `mysqld` via SQL `SHUTDOWN`
   (`innodb_fast_shutdown=1`), joins all guest workers, closes WASI descriptors,
   and freezes `/db/data` via `BlockMemFS.FreezeRootAt`. During pre-DD shutdown,

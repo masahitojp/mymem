@@ -39,6 +39,9 @@ type SnapshotOptions struct {
 	// New commands wait during capture, which cannot be interrupted once accepted.
 	// Forks from either snapshot mode start with empty MEMORY tables and without
 	// temporary tables. The source keeps its own tables.
+	// The internal administrator needs unrestricted global SELECT to enumerate
+	// persistent MyISAM tables. Loading their indexes flushes delayed writes
+	// and can increase capture time for large indexes.
 	// The capture needs one free connection slot and the default database.
 	// If neither the capture lock release nor the internal session closure can
 	// be confirmed, the source becomes unusable (ErrUnusable).

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -132,5 +133,49 @@ func TestKeepDatabaseCommandBoundary(t *testing.T) {
 	must(c.QueryRowContext(ctx, q).Scan(&got))
 	if got != "1,3" {
 		t.Fatal(got)
+	}
+}
+
+func TestKeepDatabaseMyISAMRefusal(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	s := startServiceForSnapshotTest(t)
+	p, err := sql.Open("mysql", fmt.Sprintf("root@tcp(127.0.0.1:%d)/test?readTimeout=5s", s.port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	c, err := p.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	// A nonexistent table reports failure in result rows despite Query succeeding.
+	if err := preloadMyISAMIndex(ctx, c, "test.missing"); err == nil {
+		t.Fatal("accepted failed preload")
+	}
+	exec := func(q string) {
+		t.Helper()
+		if _, err := c.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec("CREATE TABLE t(id INT PRIMARY KEY) ENGINE=MyISAM DELAY_KEY_WRITE=1")
+	exec("SET GLOBAL partial_revokes=ON")
+	for _, scope := range []string{"test.*", "*.*"} {
+		exec("REVOKE SELECT ON " + scope + " FROM 'root'@'127.0.0.1'")
+		snap, err := s.SnapshotKeep(ctx)
+		if snap != nil {
+			snap.Close()
+		}
+		if snap != nil || err == nil || !strings.Contains(err.Error(), "unrestricted global SELECT") || s.Failure() != nil {
+			t.Fatalf("scope %s: snapshot=%t err=%v failure=%v", scope, snap != nil, err, s.Failure())
+		}
+		exec("GRANT SELECT ON " + scope + " TO 'root'@'127.0.0.1'")
+		snap, err = s.SnapshotKeep(ctx)
+		if err != nil {
+			t.Fatalf("retry after restoring %s: %v", scope, err)
+		}
+		snap.Close()
 	}
 }

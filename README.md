@@ -118,6 +118,16 @@ first (`ErrTransactionActive` / `TransactionActive`). Release WRITE table locks
 returns `ErrCapacity` / `HostError(code="capacity")`. KeepDatabase cannot be
 combined with Rollback.
 
+For MyISAM, KeepDatabase uses `LOAD INDEX INTO CACHE` on each persistent
+MyISAM table before capture to write out delayed key blocks. Large indexes
+can increase capture time and change key cache contents. The internal
+administrator needs unrestricted global `SELECT` to discover all tables,
+even when the application uses only InnoDB. Application grants can stay
+unchanged. If enumeration or index loading fails, no snapshot is returned.
+
+On a fork, `CHECK TABLE` can warn that a MyISAM table was open at capture.
+Check the final status and investigate any error or corruption report.
+
 ### Consuming snapshots and `Rollback`
 
 Consuming snapshots (`Snapshot` without `KeepDatabase` / `keep_database=False`)

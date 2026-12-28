@@ -94,6 +94,8 @@ class ApplicationAccount(unittest.TestCase):
             with self.subTest(pure=pure), mymem.start() as db, connect(db) as conn:
                 query(conn, "CREATE TABLE t(i INT PRIMARY KEY) ENGINE=InnoDB")
                 query(conn, "INSERT INTO t VALUES(1)")
+                query(conn, "CREATE TABLE delayed_keys(i INT PRIMARY KEY) ENGINE=MyISAM DELAY_KEY_WRITE=1")
+                query(conn, "INSERT INTO delayed_keys VALUES(1),(2),(3)")
                 query(conn, "CREATE TEMPORARY TABLE tmp(i INT)")
                 query(conn, "INSERT INTO tmp VALUES(7)")
                 query(conn, "CREATE TABLE m(i INT) ENGINE=MEMORY")
@@ -114,14 +116,17 @@ class ApplicationAccount(unittest.TestCase):
 
                 with db.snapshot(keep_database=True, timeout=5) as snap:
                     query(conn, "INSERT INTO t VALUES(2)")
+                    query(conn, "DELETE FROM delayed_keys WHERE i=2")
                     for _ in range(2):
                         with snap.fork() as child, connect(child) as other:
                             self.assertEqual(query(other, "SELECT * FROM t"), [(1,)])
+                            self.assertEqual(query(other, "SELECT i FROM delayed_keys WHERE i=2"), [(2,)])
                             self.assertEqual(query(other, "SELECT * FROM m"), [])
                             with self.assertRaises(connector.Error) as exc:
                                 query(other, "SELECT * FROM tmp")
                             self.assertEqual(exc.exception.errno, 1146)
                             query(other, "INSERT INTO t VALUES(4)")
+                self.assertEqual(query(conn, "SELECT i FROM delayed_keys WHERE i=2"), [])
                 self.assertEqual(query(conn, state), original)
                 self.assertEqual(query(conn, "SELECT i FROM t ORDER BY i"), [(1,), (2,)])
 
