@@ -174,6 +174,7 @@ type mysql84Service struct {
 	failure            error
 	closed             bool
 	capturing          bool
+	keepDone           chan struct{}
 	disposed           bool
 	closeOnce          sync.Once
 	closeErr           error
@@ -609,6 +610,18 @@ func (s *mysql84Service) admitActive(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if done := s.keepDone; done != nil && !s.closed && s.failure == nil {
+			changed := s.disconnectChange
+			s.mu.Unlock()
+			select {
+			case <-done:
+			case <-changed:
+			case <-s.failed:
+			case <-ctx.Done():
+			}
+			s.mu.Lock()
+			continue
+		}
 		if s.closed || s.capturing {
 			return &host.Rejected{Code: "closed", Message: "mysql84 service closed"}
 		}
@@ -851,6 +864,7 @@ func (s *mysql84Service) DisconnectState() (int, <-chan struct{}, <-chan struct{
 }
 
 type snapshotTestHooks struct {
+	beforeKeepCut        func(*sql.Conn) error
 	onAdmitBeforeEnqueue func()
 	beforeCommit         func(context.Context, *sql.Conn) error
 	afterKill            func(context.Context, *sql.Conn, int64) error
@@ -1228,27 +1242,32 @@ func (s *mysql84Service) SnapshotHeap(ctx context.Context, rollback bool) (*snap
 	if err := ctx.Err(); err != nil {
 		return nil, true, err
 	}
+	owned, err := s.captureRoot(false)
+	return owned, true, err
+}
+
+func (s *mysql84Service) captureRoot(keep bool) (*snapshot.Owned, error) {
 	cap := &prepared.Capture{}
 	if err := cap.BindRootSource(s.fsys.RootSource(), s.build); err != nil {
-		return nil, true, fmt.Errorf("bind snapshot root source: %w", err)
+		return nil, fmt.Errorf("bind snapshot root source: %w", err)
 	}
 	cap.Request()
-	if err := s.fsys.FreezeRootAt("db/data", s.build, cap); err != nil {
-		return nil, true, fmt.Errorf("freeze mysql84 datadir: %w", err)
+	cut := s.fsys.FreezeRootAt
+	if keep {
+		cut = s.fsys.CutRootAt
+	}
+	if err := cut("db/data", s.build, cap); err != nil {
+		return nil, fmt.Errorf("freeze mysql84 datadir: %w", err)
 	}
 	root, err := cap.TakeRoot(s.build)
 	if err != nil {
-		return nil, true, fmt.Errorf("take snapshot root: %w", err)
+		return nil, fmt.Errorf("take snapshot root: %w", err)
 	}
 	owned, err := snapshot.OwnRoot(root, s.build)
 	if err != nil {
-		return nil, true, fmt.Errorf("own snapshot root: %w", err)
+		return nil, fmt.Errorf("own snapshot root: %w", err)
 	}
-	return owned, true, nil
-}
-
-func (s *mysql84Service) SnapshotKeep(context.Context) (*snapshot.Owned, error) {
-	return nil, &host.Rejected{Code: "unsupported", Message: "KeepDatabase online snapshot is not yet implemented"}
+	return owned, nil
 }
 
 func (s *mysql84Service) Snapshot(context.Context, string, bool) (bool, error) {

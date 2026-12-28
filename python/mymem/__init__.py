@@ -383,6 +383,12 @@ class Database:
     def snapshot(self, *, max_forks=None, rollback=False, timeout=120, keep_database=False):
         """Capture a baseline for independent Forks, optionally preserving this DB.
 
+        With keep_database=True, existing sessions retain their state. New
+        commands wait while the host captures committed data. Open transactions
+        and prepared XA raise TransactionActive. WRITE table locks raise Busy.
+        Leave one administrator slot available and use rollback=False.
+        Forks start without temporary tables and with empty MEMORY tables.
+
         Consuming snapshots (keep_database=False) consume this DB on success or
         on failure after preflight acceptance. With rollback=False (default),
         active client connections fail with Busy and retain the source. With

@@ -27,7 +27,7 @@ func NewWithWASIReserve(wasi_snapshot_preview1 base.Wasi_snapshot_preview1Import
 	m.M = unsafe.Pointer(unsafe.SliceData(m.Memory))
 	m.MaxMem = 536870912
 	m.T0 = make([]any, 28876)
-	m.G0 = int32(24063984)
+	m.G0 = int32(24058544)
 	m.G1 = int32(0)
 	m.G2 = int32(649)
 	m.G3 = int32(64)
@@ -86,6 +86,7 @@ func NewWithWASIReserve(wasi_snapshot_preview1 base.Wasi_snapshot_preview1Import
 	InitElemSeg_18_10(m)
 	InitElemSeg_18_11(m)
 	InitElemSeg_18_12(m)
+	InitElemSeg_18_13(m)
 	InitElemSeg_19_0(m)
 	InitElemSeg_19_1(m)
 	InitElemSeg_19_2(m)
@@ -157,11 +158,9 @@ func NewWithWASIReserve(wasi_snapshot_preview1 base.Wasi_snapshot_preview1Import
 	InitElemSeg_19_68(m)
 	InitElemSeg_19_69(m)
 	InitElemSeg_19_70(m)
-	InitElemSeg_19_71(m)
-	InitElemSeg_19_72(m)
-	m.DataSegs = [][]byte{wasm2goData_data_bin[0:649], wasm2goData_data_bin[649:14751577], wasm2goData_data_bin[14751577:17641013]}
-	m.ThreadStart = Fn9571
-	Fn87(m)
+	m.DataSegs = [][]byte{wasm2goData_data_bin[0:649], wasm2goData_data_bin[649:14746121], wasm2goData_data_bin[14746121:17635557]}
+	m.ThreadStart = Fn9572
+	Fn88(m)
 	return m
 }
 // NewWithWASI constructs a *Module with a custom
@@ -199,7 +198,7 @@ func NewWithMemory(wasi_snapshot_preview1 base.Wasi_snapshot_preview1Imports, en
 	m.M = unsafe.Pointer(unsafe.SliceData(m.Memory))
 	m.MaxMem = uint64(len(memory))
 	m.T0 = make([]any, 28876)
-	m.G0 = int32(24063984)
+	m.G0 = int32(24058544)
 	m.G1 = int32(0)
 	m.G2 = int32(649)
 	m.G3 = int32(64)
@@ -258,6 +257,7 @@ func NewWithMemory(wasi_snapshot_preview1 base.Wasi_snapshot_preview1Imports, en
 	InitElemSeg_18_10(m)
 	InitElemSeg_18_11(m)
 	InitElemSeg_18_12(m)
+	InitElemSeg_18_13(m)
 	InitElemSeg_19_0(m)
 	InitElemSeg_19_1(m)
 	InitElemSeg_19_2(m)
@@ -329,11 +329,9 @@ func NewWithMemory(wasi_snapshot_preview1 base.Wasi_snapshot_preview1Imports, en
 	InitElemSeg_19_68(m)
 	InitElemSeg_19_69(m)
 	InitElemSeg_19_70(m)
-	InitElemSeg_19_71(m)
-	InitElemSeg_19_72(m)
-	m.DataSegs = [][]byte{wasm2goData_data_bin[0:649], wasm2goData_data_bin[649:14751577], wasm2goData_data_bin[14751577:17641013]}
-	m.ThreadStart = Fn9571
-	Fn87(m)
+	m.DataSegs = [][]byte{wasm2goData_data_bin[0:649], wasm2goData_data_bin[649:14746121], wasm2goData_data_bin[14746121:17635557]}
+	m.ThreadStart = Fn9572
+	Fn88(m)
 	return m
 }
 func NewFromSnapshot(wasi_snapshot_preview1 base.Wasi_snapshot_preview1Imports, env base.EnvImports, wasix_32v1 base.Wasix_32v1Imports, memory []byte, memSize uint64, globals []uint64) *base.Module {
@@ -353,7 +351,7 @@ func NewFromSnapshot(wasi_snapshot_preview1 base.Wasi_snapshot_preview1Imports, 
 	m.M = unsafe.Pointer(unsafe.SliceData(m.Memory))
 	m.MaxMem = uint64(len(memory))
 	m.T0 = make([]any, 28876)
-	m.G0 = int32(24063984)
+	m.G0 = int32(24058544)
 	m.G1 = int32(0)
 	m.G2 = int32(649)
 	m.G3 = int32(64)
@@ -412,6 +410,7 @@ func NewFromSnapshot(wasi_snapshot_preview1 base.Wasi_snapshot_preview1Imports, 
 	InitElemSeg_18_10(m)
 	InitElemSeg_18_11(m)
 	InitElemSeg_18_12(m)
+	InitElemSeg_18_13(m)
 	InitElemSeg_19_0(m)
 	InitElemSeg_19_1(m)
 	InitElemSeg_19_2(m)
@@ -483,10 +482,8 @@ func NewFromSnapshot(wasi_snapshot_preview1 base.Wasi_snapshot_preview1Imports, 
 	InitElemSeg_19_68(m)
 	InitElemSeg_19_69(m)
 	InitElemSeg_19_70(m)
-	InitElemSeg_19_71(m)
-	InitElemSeg_19_72(m)
-	m.DataSegs = [][]byte{wasm2goData_data_bin[0:649], wasm2goData_data_bin[649:14751577], wasm2goData_data_bin[14751577:17641013]}
-	m.ThreadStart = Fn9571
+	m.DataSegs = [][]byte{wasm2goData_data_bin[0:649], wasm2goData_data_bin[649:14746121], wasm2goData_data_bin[14746121:17635557]}
+	m.ThreadStart = Fn9572
 	base.RestoreGlobals(m, globals)
 	return m
 }
@@ -500,16 +497,16 @@ func InstallDataSegments(memory []byte) {
 	_ = m
 }
 func Start(m *base.Module) {
-	Fn89(m)
+	Fn90(m)
 }
 func WasmSignal(m *base.Module, l0 int32) {
-	Fn9340(m, l0)
+	Fn9341(m, l0)
 }
 func WasmSigaction(m *base.Module, l0 int32, l1 int32) int32 {
-	return Fn9348(m, l0, l1)
+	return Fn9349(m, l0, l1)
 }
 func WasiThreadStart(m *base.Module, l0 int32, l1 int32) {
-	Fn9571(m, l0, l1)
+	Fn9572(m, l0, l1)
 }
 func Memory(m *base.Module) []byte {
 	return m.Memory

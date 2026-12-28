@@ -49,7 +49,18 @@ Go caller (DialContext -> buffered in-memory pipe, zero OS TCP)
   all-zero 4 KiB blocks and falling back to live `--initialize-insecure` if the
   embedded blob is empty) and mounts a private copy-on-write view for every
   subsequent `Start`.
-- **Snapshot**: Cleanly shuts down the source `mysqld` via SQL `SHUTDOWN`
+- **Online snapshot** (`KeepDatabase`) pauses host admission and pins one
+  private administrator connection. The per-instance WASIX command gate
+  tracks authentication, dispatch and teardown. Idle packet reads stay
+  outside the gate. MySQL reports transaction and WRITE lock state on
+  command exit. Once active work drains, only the pinned session can issue
+  commands. It checks the event scheduler and XA recovery list and runs
+  `FLUSH ENGINE LOGS`. A global read lock would conflict with READ locks
+  and HANDLER cursors. `BlockMemFS.CutRootAt` takes an atomic copy-on-write
+  root while the source keeps writable handles. Each fork performs InnoDB
+  recovery on its own copy. The host releases the gate locally even if the
+  control connection fails.
+- **Consuming snapshot**: Cleanly shuts down the source `mysqld` via SQL `SHUTDOWN`
   (`innodb_fast_shutdown=1`), joins all guest workers, closes WASI descriptors,
   and freezes `/db/data` via `BlockMemFS.FreezeRootAt`. During pre-DD shutdown,
   a per-instance WASIX event interrupts the InnoDB master's one-second sleep.

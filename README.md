@@ -94,6 +94,26 @@ proxy. If no slot opens, TCP clients can still see a disconnect and Go's
 in-memory `DialContext` can return `ErrCapacity`. These attempts never reach
 MySQL and do not increment its rejection counter.
 
+### Keep the source open while taking a snapshot
+
+Use `db.Snapshot(ctx, mymem.SnapshotOptions{KeepDatabase: true})` in Go or
+`db.snapshot(keep_database=True, timeout=30)` in Python to fork committed
+fixtures and keep using the same sessions. Connection IDs, session variables,
+temporary tables, MEMORY rows, READ locks and HANDLER cursors survive on the
+source. Each fork starts without session state or temporary tables and with
+empty MEMORY tables. Subsequent writes are isolated.
+
+Leave one connection slot available for the internal administrator, keep
+the event scheduler off and use a deadline. Capture waits for handshakes,
+running commands and disconnect cleanup. New connections and commands wait
+during the cut. Once the filesystem cut starts it runs to completion.
+
+Commit or roll back open transactions and resolve prepared XA transactions
+first (`ErrTransactionActive` / `TransactionActive`). Release WRITE table locks
+(`ErrBusy` / `Busy`). These refusals leave the source open. A full server
+returns `ErrCapacity` / `HostError(code="capacity")`. KeepDatabase cannot be
+combined with Rollback.
+
 ### Consuming snapshots and `Rollback`
 
 Consuming snapshots (`Snapshot` without `KeepDatabase` / `keep_database=False`)

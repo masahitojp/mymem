@@ -33,6 +33,7 @@ import (
 )
 
 type Wasi_snapshot_preview1Imports interface {
+	Mysql_command_gate(m *Module, l0 int32, l1 int32, l2 int32) int32
 	Mysql_fd_lock_process(m *Module, l0 int32, l1 int32, l2 int32) int32
 	Fd_flock(m *Module, l0 int32, l1 int32, l2 int32) int32
 	Args_get(m *Module, l0 int32, l1 int32) int32

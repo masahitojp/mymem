@@ -78,7 +78,8 @@ bash scripts/translate_guest.sh build/guest-work
 ```
 
 This emits pure-Go MySQL 8.4.13.1 packages under `internal/generatedgo/code`,
-installs `guest/baseoverlay/` (`BlockMemFS`, locks, `FreezeRootAt`, WASIX32
+installs `guest/baseoverlay/` (`BlockMemFS`, locks, `FreezeRootAt`, `CutRootAt`,
+the command gate and WASIX32
 sockets) and `scripts/attach_base.py` runtime patches (`AtomicWait` wakeup fix,
 worker-trap propagation, per-instance fences, and `wasix-libc` `find_relpath` serialization), embeds
 `errmsg.sys`, generates the compressed cold MySQL 8.4.13.1 baseline
@@ -86,6 +87,11 @@ worker-trap propagation, per-instance fences, and `wasix-libc` `find_relpath` se
 writes `guest_identity_generated.go`. Check the new guest SHA-256 against
 `build/guest-work/artifacts.sha256` and update `expected_guest_sha256` in
 `guest/inputs.json` when adopting a new build.
+
+Keep the event numbers in `guest/patches/mysql84/wasix-command-gate.patch`
+and `guest/baseoverlay/command_gate.go` aligned. The wasm2go import table
+registers `mysql_command_gate`. After translation run
+`go test -count=1 -run 'KeepDatabase|CommandGate' . ./internal/generatedgo ./internal/generatedgo/code/base`.
 
 When updating wasm2go, verify that each instance owns one ThreadPool and
 one MemMu and that all its workers share both pointers. The local AtomicFence
