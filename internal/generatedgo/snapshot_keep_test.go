@@ -60,8 +60,10 @@ func TestKeepDatabaseCommandBoundary(t *testing.T) {
 	must(c.PingContext(ctx))
 	must(p.PingContext(ctx))
 	cut, resume := make(chan struct{}), make(chan struct{})
+	admissionWait, commandWait := make(chan struct{}), make(chan struct{})
 	s.mu.Lock()
-	s.snapshotHooks = &snapshotTestHooks{beforeKeepCut: func(*sql.Conn) error {
+	s.snapshotHooks = &snapshotTestHooks{onKeepAdmissionWait: admissionWait, beforeKeepCut: func(*sql.Conn) error {
+		s.bridge.Commands.NotifyCommandWait(commandWait)
 		close(cut)
 		select {
 		case <-resume:
@@ -88,12 +90,19 @@ func TestKeepDatabaseCommandBoundary(t *testing.T) {
 	go func() { _, e := stmt.ExecContext(ctx, 3); written <- e }()
 	dialed := make(chan error, 1)
 	go func() { dialed <- p.PingContext(ctx) }()
-	select {
-	case err := <-written:
-		t.Fatalf("write escaped gate: %v", err)
-	case err := <-dialed:
-		t.Fatalf("dial escaped gate: %v", err)
-	case <-time.After(50 * time.Millisecond):
+	for commandWait != nil || admissionWait != nil {
+		select {
+		case err := <-written:
+			t.Fatalf("write escaped gate: %v", err)
+		case err := <-dialed:
+			t.Fatalf("dial escaped gate: %v", err)
+		case <-commandWait:
+			commandWait = nil
+		case <-admissionWait:
+			admissionWait = nil
+		case <-ctx.Done():
+			t.Fatalf("gate not reached (command=%t admission=%t): %v", commandWait == nil, admissionWait == nil, ctx.Err())
+		}
 	}
 	close(resume)
 	r := <-done

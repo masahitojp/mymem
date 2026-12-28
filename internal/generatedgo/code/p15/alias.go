@@ -1498,8 +1498,6 @@ func Fn9133(m *base.Module, l0 int32, l1 int32, l2 int32, l3 int32) int32
 func Fn9143(m *base.Module) int32
 //go:linkname Fn9148 github.com/masahitojp/mymem/internal/generatedgo/code/p19.Fn9148
 func Fn9148(m *base.Module, l0 int32, l1 int32) int32
-//go:linkname Fn9157 github.com/masahitojp/mymem/internal/generatedgo/code/p17.Fn9157
-func Fn9157(m *base.Module, l0 int32, l1 int32, l2 int32, l3 int32) int32
 //go:linkname Fn9158 github.com/masahitojp/mymem/internal/generatedgo/code/p19.Fn9158
 func Fn9158(m *base.Module, l0 int32, l1 int32) int32
 //go:linkname Fn9161 github.com/masahitojp/mymem/internal/generatedgo/code/p19.Fn9161
@@ -1574,7 +1572,7 @@ func Fn9444(m *base.Module, l0 int32, l1 int32, l2 int32, l3 int32) int32
 func Fn9460(m *base.Module, l0 int32, l1 int32, l2 int32) int32
 //go:linkname Fn9461 github.com/masahitojp/mymem/internal/generatedgo/code/p17.Fn9461
 func Fn9461(m *base.Module, l0 int32, l1 int32, l2 int32) int32
-//go:linkname Fn9462 github.com/masahitojp/mymem/internal/generatedgo/code/p14.Fn9462
+//go:linkname Fn9462 github.com/masahitojp/mymem/internal/generatedgo/code/p10.Fn9462
 func Fn9462(m *base.Module, l0 int32, l1 int32, l2 int32) int32
 //go:linkname Fn9463 github.com/masahitojp/mymem/internal/generatedgo/code/p18.Fn9463
 func Fn9463(m *base.Module, l0 int32, l1 int32, l2 int32) int32
@@ -2260,6 +2258,8 @@ func Fn16278(m *base.Module, l0 int32, l1 int32) int32
 func Fn16302(m *base.Module, l0 int32)
 //go:linkname Fn16342 github.com/masahitojp/mymem/internal/generatedgo/code/p19.Fn16342
 func Fn16342(m *base.Module, l0 int32) int32
+//go:linkname Fn16351 github.com/masahitojp/mymem/internal/generatedgo/code/p17.Fn16351
+func Fn16351(m *base.Module, l0 int32, l1 int32, l2 int32)
 //go:linkname Fn16374 github.com/masahitojp/mymem/internal/generatedgo/code/p16.Fn16374
 func Fn16374(m *base.Module, l0 int32) int32
 //go:linkname Fn16390 github.com/masahitojp/mymem/internal/generatedgo/code/p16.Fn16390
@@ -3424,6 +3424,8 @@ func Fn29110(m *base.Module, l0 int32, l1 int32)
 func Fn29118(m *base.Module, l0 int32, l1 int32, l2 int32) int32
 //go:linkname Fn29120 github.com/masahitojp/mymem/internal/generatedgo/code/p19.Fn29120
 func Fn29120(m *base.Module)
+//go:linkname Fn29138 github.com/masahitojp/mymem/internal/generatedgo/code/p16.Fn29138
+func Fn29138(m *base.Module, l0 int32, l1 int32) int32
 //go:linkname Fn29150 github.com/masahitojp/mymem/internal/generatedgo/code/p17.Fn29150
 func Fn29150(m *base.Module, l0 int32, l1 int32, l2 int32) int32
 //go:linkname Fn29153 github.com/masahitojp/mymem/internal/generatedgo/code/p13.Fn29153
@@ -3434,6 +3436,8 @@ func Fn29154(m *base.Module, l0 int32, l1 int32, l2 int32, l3 int32, l4 int32, l
 func Fn29155(m *base.Module, l0 int32, l1 int32, l2 int32, l3 int32, l4 int32, l5 int32) int32
 //go:linkname Fn29164 github.com/masahitojp/mymem/internal/generatedgo/code/p16.Fn29164
 func Fn29164(m *base.Module, l0 int32, l1 int32, l2 int32, l3 int32) int32
+//go:linkname Fn29165 github.com/masahitojp/mymem/internal/generatedgo/code/p17.Fn29165
+func Fn29165(m *base.Module, l0 int32, l1 int32) int32
 //go:linkname Fn29205 github.com/masahitojp/mymem/internal/generatedgo/code/p17.Fn29205
 func Fn29205(m *base.Module, l0 int32, l1 int32, l2 int32, l3 int32, l4 int32, l5 int32)
 //go:linkname Fn29287 github.com/masahitojp/mymem/internal/generatedgo/code/p18.Fn29287
@@ -5072,7 +5076,7 @@ func Fn44780(m *base.Module, l0 int32, l1 int32) int32
 func Fn44804(m *base.Module, l0 int32, l1 int32, l2 int32, l3 int32) int32
 //go:linkname Fn44815 github.com/masahitojp/mymem/internal/generatedgo/code/p18.Fn44815
 func Fn44815(m *base.Module, l0 int32, l1 int32, l2 int32) int32
-//go:linkname Fn44816 github.com/masahitojp/mymem/internal/generatedgo/code/p5.Fn44816
+//go:linkname Fn44816 github.com/masahitojp/mymem/internal/generatedgo/code/p6.Fn44816
 func Fn44816(m *base.Module, l0 int32, l1 int32, l2 int32)
 //go:linkname Fn44830 github.com/masahitojp/mymem/internal/generatedgo/code/p13.Fn44830
 func Fn44830(m *base.Module, l0 int32, l1 int32) int32

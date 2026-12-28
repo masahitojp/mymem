@@ -611,6 +611,10 @@ func (s *mysql84Service) admitActive(ctx context.Context) error {
 			return err
 		}
 		if done := s.keepDone; done != nil && !s.closed && s.failure == nil {
+			if h := s.snapshotHooks; h != nil && h.onKeepAdmissionWait != nil {
+				close(h.onKeepAdmissionWait)
+				h.onKeepAdmissionWait = nil
+			}
 			changed := s.disconnectChange
 			s.mu.Unlock()
 			select {
@@ -864,6 +868,7 @@ func (s *mysql84Service) DisconnectState() (int, <-chan struct{}, <-chan struct{
 }
 
 type snapshotTestHooks struct {
+	onKeepAdmissionWait  chan<- struct{}
 	beforeKeepCut        func(*sql.Conn) error
 	onAdmitBeforeEnqueue func()
 	beforeCommit         func(context.Context, *sql.Conn) error

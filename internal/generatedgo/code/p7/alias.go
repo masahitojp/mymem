@@ -972,7 +972,7 @@ func Fn9451(m *base.Module, l0 int32, l1 int32, l2 int32, l3 int32)
 func Fn9460(m *base.Module, l0 int32, l1 int32, l2 int32) int32
 //go:linkname Fn9461 github.com/masahitojp/mymem/internal/generatedgo/code/p17.Fn9461
 func Fn9461(m *base.Module, l0 int32, l1 int32, l2 int32) int32
-//go:linkname Fn9462 github.com/masahitojp/mymem/internal/generatedgo/code/p14.Fn9462
+//go:linkname Fn9462 github.com/masahitojp/mymem/internal/generatedgo/code/p10.Fn9462
 func Fn9462(m *base.Module, l0 int32, l1 int32, l2 int32) int32
 //go:linkname Fn9463 github.com/masahitojp/mymem/internal/generatedgo/code/p18.Fn9463
 func Fn9463(m *base.Module, l0 int32, l1 int32, l2 int32) int32
@@ -1630,7 +1630,7 @@ func Fn16335(m *base.Module, l0 int32, l1 int32, l2 int32, l3 int32)
 func Fn16336(m *base.Module, l0 int32, l1 int32)
 //go:linkname Fn16350 github.com/masahitojp/mymem/internal/generatedgo/code/p1.Fn16350
 func Fn16350(m *base.Module, l0 int32, l1 int32, l2 int32) int32
-//go:linkname Fn16351 github.com/masahitojp/mymem/internal/generatedgo/code/p15.Fn16351
+//go:linkname Fn16351 github.com/masahitojp/mymem/internal/generatedgo/code/p17.Fn16351
 func Fn16351(m *base.Module, l0 int32, l1 int32, l2 int32)
 //go:linkname Fn16368 github.com/masahitojp/mymem/internal/generatedgo/code/p16.Fn16368
 func Fn16368(m *base.Module, l0 int32, l1 int32, l2 int32) int32
@@ -2562,7 +2562,7 @@ func Fn26343(m *base.Module, l0 int32, l1 int32, l2 int32, l3 int32, l4 int32) i
 func Fn26344(m *base.Module, l0 int32, l1 int32, l2 int32, l3 int32, l4 int32)
 //go:linkname Fn26360 github.com/masahitojp/mymem/internal/generatedgo/code/p11.Fn26360
 func Fn26360(m *base.Module, l0 int32, l1 int32, l2 int32, l3 int32, l4 int32) int32
-//go:linkname Fn26364 github.com/masahitojp/mymem/internal/generatedgo/code/p10.Fn26364
+//go:linkname Fn26364 github.com/masahitojp/mymem/internal/generatedgo/code/p14.Fn26364
 func Fn26364(m *base.Module, l0 int32, l1 int32)
 //go:linkname Fn26366 github.com/masahitojp/mymem/internal/generatedgo/code/p14.Fn26366
 func Fn26366(m *base.Module, l0 int32, l1 int32, l2 int32)

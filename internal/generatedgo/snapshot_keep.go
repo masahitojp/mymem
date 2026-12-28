@@ -144,6 +144,10 @@ func (s *mysql84Service) pauseForKeep(ctx context.Context, id int32) error {
 			}
 			continue
 		}
+		if state.EventWorker {
+			g.Resume()
+			return &host.Rejected{Code: "busy", Message: "scheduled event is still running"}
+		}
 		if state.WriteLock {
 			g.Resume()
 			return &host.Rejected{Code: "busy", Message: "session holds a WRITE table lock"}

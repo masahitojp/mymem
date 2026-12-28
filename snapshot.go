@@ -34,6 +34,8 @@ type SnapshotOptions struct {
 	// prepared XA transaction left by a disconnected client, is rejected with
 	// ErrTransactionActive, and a session holding LOCK TABLES ... WRITE with
 	// ErrBusy; LOCK TABLES READ and HANDLER are allowed and kept.
+	// KeepDatabase returns ErrBusy if the event scheduler is enabled or a
+	// previously scheduled job is still running. Retry after all jobs finish.
 	// New commands wait during capture, which cannot be interrupted once accepted.
 	// Forks from either snapshot mode start with empty MEMORY tables and without
 	// temporary tables. The source keeps its own tables.

@@ -214,3 +214,84 @@ func TestKeepDatabaseCancelDuringCommand(t *testing.T) {
 	}
 	defer snap.Close()
 }
+
+// Stopping the scheduler does not join its workers. Hold an event inside
+// a transaction until the capture attempt returns, independent of CPU speed.
+func TestKeepDatabaseOutstandingEvent(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	db, err := mymem.Start(ctx, mymem.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	p := openSnapshotTestPool(t, db, false)
+	defer p.Close()
+	c, err := p.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	exec := func(q string) {
+		t.Helper()
+		if _, err := c.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec("CREATE TABLE t (id INT PRIMARY KEY) ENGINE=InnoDB")
+	exec("SELECT GET_LOCK('keep_release', 0)")
+	exec("SET GLOBAL event_scheduler=ON")
+	exec(`CREATE EVENT keep_event ON SCHEDULE AT CURRENT_TIMESTAMP DO
+ BEGIN
+ START TRANSACTION;
+ INSERT INTO t VALUES (1);
+ DO GET_LOCK('keep_started',0);
+ DO GET_LOCK('keep_release',30);
+ COMMIT;
+ END`)
+	waitFor := func(q string) {
+		t.Helper()
+		for {
+			var yes bool
+			if err := c.QueryRowContext(ctx, q).Scan(&yes); err != nil {
+				t.Fatal(err)
+			}
+			if yes {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("%s: %v", q, ctx.Err())
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
+	waitFor("SELECT IS_USED_LOCK('keep_started') IS NOT NULL")
+	exec("SET GLOBAL event_scheduler=OFF")
+	opts := mymem.SnapshotOptions{KeepDatabase: true}
+	snap, err := db.Snapshot(ctx, opts)
+	if snap != nil {
+		snap.Close()
+	}
+	if snap != nil || !errors.Is(err, mymem.ErrBusy) || db.Closed() || db.Err() != nil {
+		t.Fatalf("expected busy and usable source, snapshot=%t err=%v closed=%t failure=%v", snap != nil, err, db.Closed(), db.Err())
+	}
+	exec("SELECT RELEASE_LOCK('keep_release')")
+	waitFor("SELECT COUNT(*)=1 FROM t")
+	for {
+		snap, err = db.Snapshot(ctx, opts)
+		if !errors.Is(err, mymem.ErrBusy) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Close()
+	verifyForkCommittedOnly(t, ctx, snap, "1")
+}

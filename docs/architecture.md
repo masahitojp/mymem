@@ -54,7 +54,11 @@ Go caller (DialContext -> buffered in-memory pipe, zero OS TCP)
   tracks authentication, dispatch and teardown. Idle packet reads stay
   outside the gate. MySQL reports transaction and WRITE lock state on
   command exit. Once active work drains, only the pinned session can issue
-  commands. It checks the event scheduler and XA recovery list and runs
+  commands. A separate counter tracks scheduled jobs from before thread
+  creation through cleanup, including failed spawns. Capture refuses with
+  `busy` while any remain, since a job could be waiting on a paused client.
+  New jobs wait at the sealed gate. The administrator also checks the
+  scheduler setting and XA recovery list and runs
   `FLUSH ENGINE LOGS`. A global read lock would conflict with READ locks
   and HANDLER cursors. `BlockMemFS.CutRootAt` takes an atomic copy-on-write
   root while the source keeps writable handles. Each fork performs InnoDB

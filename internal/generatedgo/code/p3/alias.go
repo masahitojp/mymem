@@ -830,7 +830,7 @@ func Fn16335(m *base.Module, l0 int32, l1 int32, l2 int32, l3 int32)
 func Fn16342(m *base.Module, l0 int32) int32
 //go:linkname Fn16350 github.com/masahitojp/mymem/internal/generatedgo/code/p1.Fn16350
 func Fn16350(m *base.Module, l0 int32, l1 int32, l2 int32) int32
-//go:linkname Fn16351 github.com/masahitojp/mymem/internal/generatedgo/code/p15.Fn16351
+//go:linkname Fn16351 github.com/masahitojp/mymem/internal/generatedgo/code/p17.Fn16351
 func Fn16351(m *base.Module, l0 int32, l1 int32, l2 int32)
 //go:linkname Fn16361 github.com/masahitojp/mymem/internal/generatedgo/code/p16.Fn16361
 func Fn16361(m *base.Module, l0 int32, l1 int32, l2 int32, l3 int32, l4 int32) int32

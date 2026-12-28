@@ -104,9 +104,13 @@ source. Each fork starts without session state or temporary tables and with
 empty MEMORY tables. Subsequent writes are isolated.
 
 Leave one connection slot available for the internal administrator, keep
-the event scheduler off and use a deadline. Capture waits for handshakes,
-running commands and disconnect cleanup. New connections and commands wait
-during the cut. Once the filesystem cut starts it runs to completion.
+the event scheduler off and use a deadline. Switching the scheduler off
+can leave earlier jobs running. If any remain, capture returns `ErrBusy`
+in Go or `Busy` in Python. The source stays open. Retry once those jobs finish.
+
+Capture waits for handshakes, running commands and disconnect cleanup.
+New connections and commands wait during the cut. Once the filesystem cut
+starts it runs to completion.
 
 Commit or roll back open transactions and resolve prepared XA transactions
 first (`ErrTransactionActive` / `TransactionActive`). Release WRITE table locks

@@ -674,7 +674,7 @@ func Fn3443(m *base.Module, l0 int32) int32
 func Fn3448(m *base.Module, l0 int32)
 //go:linkname Fn3451 github.com/masahitojp/mymem/internal/generatedgo/code/p2.Fn3451
 func Fn3451(m *base.Module, l0 int32, l1 int32) int32
-//go:linkname Fn3454 github.com/masahitojp/mymem/internal/generatedgo/code/p18.Fn3454
+//go:linkname Fn3454 github.com/masahitojp/mymem/internal/generatedgo/code/p15.Fn3454
 func Fn3454(m *base.Module, l0 int32)
 //go:linkname Fn3457 github.com/masahitojp/mymem/internal/generatedgo/code/p14.Fn3457
 func Fn3457(m *base.Module, l0 int32, l1 int32) int32
@@ -1718,7 +1718,7 @@ func Fn9443(m *base.Module, l0 int32, l1 int32, l2 int32) int32
 func Fn9444(m *base.Module, l0 int32, l1 int32, l2 int32, l3 int32) int32
 //go:linkname Fn9447 github.com/masahitojp/mymem/internal/generatedgo/code/p18.Fn9447
 func Fn9447(m *base.Module, l0 int32, l1 int32, l2 int32) int32
-//go:linkname Fn9462 github.com/masahitojp/mymem/internal/generatedgo/code/p14.Fn9462
+//go:linkname Fn9462 github.com/masahitojp/mymem/internal/generatedgo/code/p10.Fn9462
 func Fn9462(m *base.Module, l0 int32, l1 int32, l2 int32) int32
 //go:linkname Fn9463 github.com/masahitojp/mymem/internal/generatedgo/code/p18.Fn9463
 func Fn9463(m *base.Module, l0 int32, l1 int32, l2 int32) int32
@@ -1756,7 +1756,7 @@ func Fn9514(m *base.Module, l0 int32) int32
 func Fn9517(m *base.Module, l0 int32) int32
 //go:linkname Fn9518 github.com/masahitojp/mymem/internal/generatedgo/code/p16.Fn9518
 func Fn9518(m *base.Module, l0 int32, l1 int32, l2 int32, l3 int32, l4 int32) int32
-//go:linkname Fn9519 github.com/masahitojp/mymem/internal/generatedgo/code/p15.Fn9519
+//go:linkname Fn9519 github.com/masahitojp/mymem/internal/generatedgo/code/p11.Fn9519
 func Fn9519(m *base.Module, l0 int32, l1 int32, l2 int32, l3 int32, l4 int32) int32
 //go:linkname Fn9520 github.com/masahitojp/mymem/internal/generatedgo/code/p9.Fn9520
 func Fn9520(m *base.Module, l0 int32, l1 int32, l2 int32) int32
@@ -2464,7 +2464,7 @@ func Fn16344(m *base.Module, l0 int32) int32
 func Fn16345(m *base.Module, l0 int32) int32
 //go:linkname Fn16346 github.com/masahitojp/mymem/internal/generatedgo/code/p12.Fn16346
 func Fn16346(m *base.Module, l0 int32) int32
-//go:linkname Fn16351 github.com/masahitojp/mymem/internal/generatedgo/code/p15.Fn16351
+//go:linkname Fn16351 github.com/masahitojp/mymem/internal/generatedgo/code/p17.Fn16351
 func Fn16351(m *base.Module, l0 int32, l1 int32, l2 int32)
 //go:linkname Fn16368 github.com/masahitojp/mymem/internal/generatedgo/code/p16.Fn16368
 func Fn16368(m *base.Module, l0 int32, l1 int32, l2 int32) int32
@@ -8114,6 +8114,8 @@ func Fn64402(m *base.Module, l0 int32, l1 int32, l2 int32) int32
 func Fn64412(m *base.Module, l0 int32, l1 int32)
 //go:linkname Fn64466 github.com/masahitojp/mymem/internal/generatedgo/code/p17.Fn64466
 func Fn64466(m *base.Module, l0 int32) int32
+//go:linkname Fn64490 github.com/masahitojp/mymem/internal/generatedgo/code/p11.Fn64490
+func Fn64490(m *base.Module, l0 int32) int32
 //go:linkname Fn64491 github.com/masahitojp/mymem/internal/generatedgo/code/p8.Fn64491
 func Fn64491(m *base.Module, l0 int32, l1 int32) int32
 //go:linkname Fn64505 github.com/masahitojp/mymem/internal/generatedgo/code/p16.Fn64505
@@ -8300,7 +8302,7 @@ func Fn66450(m *base.Module, l0 int32, l1 int32, l2 int32, l3 int32)
 func Fn66451(m *base.Module, l0 int32, l1 int32)
 //go:linkname Fn66463 github.com/masahitojp/mymem/internal/generatedgo/code/p17.Fn66463
 func Fn66463(m *base.Module, l0 int32) int32
-//go:linkname Fn66467 github.com/masahitojp/mymem/internal/generatedgo/code/p14.Fn66467
+//go:linkname Fn66467 github.com/masahitojp/mymem/internal/generatedgo/code/p18.Fn66467
 func Fn66467(m *base.Module, l0 int32)
 //go:linkname Fn66528 github.com/masahitojp/mymem/internal/generatedgo/code/p18.Fn66528
 func Fn66528(m *base.Module, l0 int32) int32

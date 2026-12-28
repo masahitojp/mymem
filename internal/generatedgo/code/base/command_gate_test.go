@@ -57,12 +57,16 @@ func TestCommandGateDrain(t *testing.T) {
 	}
 	g.event(1, commandEnter, 0)
 	g.event(1, commandLeave, 0)
+	waiting := make(chan struct{})
+	g.NotifyCommandWait(waiting)
 	entered := make(chan struct{})
 	go func() { g.event(2, commandEnter, 0); close(entered); g.event(2, commandLeave, 0) }()
 	select {
 	case <-entered:
 		t.Fatal("command escaped barrier")
-	case <-time.After(20 * time.Millisecond):
+	case <-waiting:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
 	}
 	g.Resume()
 	select {
@@ -111,5 +115,26 @@ func TestCommandGateDispatchAllocations(t *testing.T) {
 	readySession(&g, 1)
 	if n := testing.AllocsPerRun(100, func() { g.event(1, commandEnter, 0); g.event(1, commandLeave, 0) }); n != 0 {
 		t.Fatalf("%v allocations per dispatch", n)
+	}
+}
+
+func TestCommandGateEventWorkers(t *testing.T) {
+	var g CommandGate
+	readySession(&g, 1)
+	g.event(0, eventStart, 0)
+	g.event(0, eventStart, 0)
+	g.event(0, eventDone, 0) // failed spawn still leaves the first job outstanding
+	for _, want := range []bool{true, false} {
+		state, err := g.Pause(t.Context(), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		g.Resume()
+		if state.EventWorker != want || state.Count != 1 {
+			t.Fatalf("worker=%t: %+v", want, state)
+		}
+		if want {
+			g.event(0, eventDone, 0)
+		}
 	}
 }
