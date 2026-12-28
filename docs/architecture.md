@@ -64,7 +64,8 @@ Go caller (DialContext -> buffered in-memory pipe, zero OS TCP)
   and HANDLER cursors. `BlockMemFS.CutRootAt` takes an atomic copy-on-write
   root while the source keeps writable handles. Each fork performs InnoDB
   recovery on its own copy. The host releases the gate locally even if the
-  control connection fails.
+  control connection fails. The [KeepDatabase TLA+ model](formal/keep-database/)
+  checks capture ordering, failure handling and progress under finite load.
 - **MyISAM index consistency** depends on the pinned guest's
   `storage/myisam/mi_preload.cc` flushing delayed key blocks before preload.
   While the gate is sealed, the control connection verifies global SELECT

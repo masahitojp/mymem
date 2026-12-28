@@ -36,15 +36,16 @@ type SnapshotOptions struct {
 	// ErrBusy; LOCK TABLES READ and HANDLER are allowed and kept.
 	// KeepDatabase returns ErrBusy if the event scheduler is enabled or a
 	// previously scheduled job is still running. Retry after all jobs finish.
-	// New commands wait during capture, which cannot be interrupted once accepted.
+	// New commands wait during capture. Once the filesystem cut starts, it
+	// runs to completion. The host resumes commands locally on success or
+	// failure, even if the control connection is lost.
 	// Forks from either snapshot mode start with empty MEMORY tables and without
 	// temporary tables. The source keeps its own tables.
 	// The internal administrator needs unrestricted global SELECT to enumerate
 	// persistent MyISAM tables. Loading their indexes flushes delayed writes
 	// and can increase capture time for large indexes.
 	// The capture needs one free connection slot and the default database.
-	// If neither the capture lock release nor the internal session closure can
-	// be confirmed, the source becomes unusable (ErrUnusable).
+	// A failed capture reports ErrUnusable if the guest itself has failed.
 	KeepDatabase bool
 	// MaxForks limits reserved, starting, live and cleaning-up children.
 	// Zero resolves a finite memory-based default once at capture. Positive
