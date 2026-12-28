@@ -14,6 +14,7 @@ import unittest
 from unittest import mock
 
 import mysql.connector as connector
+from mysql.connector.constants import ServerFlag
 import mymem
 from mymem._session import Session
 
@@ -309,6 +310,60 @@ class ApplicationAccount(unittest.TestCase):
                     shutil.copy2(source, target)
                     with snap.fork(host_binary=target) as remote:
                         self.check_endpoint(remote, settings, pure)
+
+    def test_query_timeout_snapshot_defaults(self):
+        with mymem.start(query_timeout=0.4) as source, source.snapshot(max_forks=1) as snap:
+            for name, make in (
+                ("fork", snap.fork),
+                ("start", lambda **kw: mymem.start(snapshot=snap, **kw)),
+                ("Database", lambda **kw: mymem.Database(snapshot=snap, **kw)),
+            ):
+                with self.subTest(path=name, inherited=True), make() as child:
+                    with connector.connect(**child.connection_info(), use_pure=True,
+                                           connection_timeout=5, read_timeout=5) as conn:
+                        with self.assertRaises(connector.Error):
+                            conn.cmd_query("SELECT SLEEP(2)")
+                            conn.get_rows()
+                    with self.assertRaisesRegex(mymem.HostError, "query timeout"):
+                        child.status()
+                # An explicit 30 must not be confused with an omitted argument.
+                with self.subTest(path=name, inherited=False), make(query_timeout=30) as child:
+                    with connector.connect(**child.connection_info(), use_pure=True,
+                                           connection_timeout=5, read_timeout=5) as conn:
+                        conn.cmd_query("SELECT SLEEP(0.7)")
+                        self.assertEqual(conn.get_rows()[0], [(0,)])
+
+    def test_query_timeout_server_cursor_fetch(self):
+        budget = 1.0
+        with mymem.start(query_timeout=budget) as db:
+            with connector.connect(**db.connection_info(), use_pure=True,
+                                   connection_timeout=5, read_timeout=5) as conn:
+                conn._socket.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
+                stmt = conn.cmd_stmt_prepare(
+                    b"WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL "
+                    b"SELECT n+1 FROM seq WHERE n<768) SELECT REPEAT('x', 16384) FROM seq")
+                sid = stmt["statement_id"]
+                _, columns, eof = conn.cmd_stmt_execute(sid, flags=1)  # CURSOR_TYPE_READ_ONLY
+                self.assertTrue(eof["status_flag"] & ServerFlag.STATUS_CURSOR_EXISTS)
+                conn.cmd_stmt_fetch(sid, rows=1)
+                rows, eof = conn.get_rows(binary=True, columns=columns)
+                self.assertEqual(len(rows), 1)
+                self.assertTrue(eof["status_flag"] & ServerFlag.STATUS_CURSOR_EXISTS)
+                time.sleep(budget + 0.3)
+                self.assertFalse(db.closed)
+
+                # Prove the next FETCH started, then leave ~12 MiB unread.
+                conn.cmd_stmt_fetch(sid, rows=768)
+                rows, eof = conn.get_rows(count=1, binary=True, columns=columns)
+                self.assertEqual(len(rows), 1)
+                self.assertIsNone(eof)
+                deadline = time.monotonic() + 5
+                while not db.closed and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                with self.assertRaisesRegex(mymem.HostError, "query timeout") as error:
+                    db.status()
+                self.assertEqual(error.exception.code, "unusable")
+                self.assertTrue(error.exception.closed)
 
     def test_query_timeout_transfer_rejects_before_reservation(self):
         with mymem.start() as db, db.snapshot(max_forks=1) as snap:

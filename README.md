@@ -100,7 +100,10 @@ MySQL and do not increment its rejection counter.
 Tests with longer commands should set a larger budget before starting the
 database. For a two-minute budget, use
 `mymem.Start(ctx, mymem.Options{QueryTimeout: 2 * time.Minute})` in Go or
-`mymem.start(query_timeout=120)` in Python. Python requires a host with
+`mymem.start(query_timeout=120)` in Python. Python's `snap.fork()`,
+`mymem.start(snapshot=snap)` and `mymem.Database(snapshot=snap)` inherit
+the snapshot's budget unless you explicitly pass `query_timeout`.
+Python requires a host with
 `query-timeout-v1`, including when using the default or transferring a
 snapshot. Upgrade any custom `MYMEM_HOST_BINARY` with the Python package.
 

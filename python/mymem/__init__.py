@@ -125,22 +125,25 @@ class Database:
     """A disposable MySQL instance.
 
     query_timeout is the per-command budget in seconds (default 30).
+    Starting from a snapshot inherits its budget unless explicitly overridden.
     It includes result delivery and in-command client input. Expiry
     invalidates every connection to this instance. Close it after failure.
     Client cancellation alone does not invalidate the database.
     """
 
     def __init__(self, *, host_binary=None, runtime=None, module=None, log_path=None,
-                 wasmer_dir=None, query_timeout=30, startup_timeout=120,
+                 wasmer_dir=None, query_timeout=_OMITTED, startup_timeout=120,
                  shutdown_timeout=30, snapshot=None, fork_timeout=None, sql_mode=None,
                  server_options=None, tls=_OMITTED, user=_OMITTED, password=_OMITTED, database=_OMITTED):
         if wasmer_dir is not None:
             raise ValueError("wasmer_dir is retired; generated-Go requires no Wasmer cache")
+        if snapshot is not None and not isinstance(snapshot, Snapshot):
+            raise TypeError("snapshot must be a live Snapshot handle; saved snapshots are no longer supported")
+        if query_timeout is _OMITTED:
+            query_timeout = 30 if snapshot is None else snapshot._options.get("query_timeout", 30)
         for v in (query_timeout, startup_timeout, shutdown_timeout):
             _positive(v)
         requested_log = Path(log_path).absolute() if log_path is not None else None
-        if snapshot is not None and not isinstance(snapshot, Snapshot):
-            raise TypeError("snapshot must be a live Snapshot handle; saved snapshots are no longer supported")
         if snapshot is not None and tls is not _OMITTED:
             raise ValueError("tls cannot be overridden on fork")
         if tls is not _OMITTED and not isinstance(tls, bool):
