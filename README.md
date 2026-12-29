@@ -20,6 +20,9 @@ or the [Python example](https://github.com/masahitojp/mymem/blob/main/docs/quick
 See [environments and limits](https://github.com/masahitojp/mymem/blob/main/docs/quickstart.md#environments-and-limits)
 and [troubleshooting](https://github.com/masahitojp/mymem/blob/main/docs/quickstart.md#recovery).
 
+For downloads from GitHub Releases, see
+[verifying release files](https://github.com/masahitojp/mymem/blob/main/docs/releasing.md#verify-a-github-release-file).
+
 See the [Go and Python beta compatibility policy](https://github.com/masahitojp/mymem/blob/main/docs/compatibility.md)
 for supported APIs, lifecycle guarantees and migration steps from alpha.
 
