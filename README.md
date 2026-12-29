@@ -53,6 +53,14 @@ with mymem.start(user="app", password="sample7", database="app_test") as db:
   disposable test credentials. The local passwordless administrator remains
   available. Connection info and DSNs contain the password.
 
+### Migrating server options
+
+Remove `innodb_snapshot_isolation` from Go `ServerOptions` and Python
+`server_options`, even if set to `OFF`. Earlier alpha builds accepted this
+MariaDB option without applying it. MySQL 8.4 does not support it, so
+startup now returns `invalid_options`. This change leaves MySQL consistent
+reads and mymem's `Snapshot` API unchanged.
+
 ### Connection limits
 
 Set `max_connections` at startup to test pool exhaustion with fewer clients.

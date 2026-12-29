@@ -43,6 +43,15 @@ class ApplicationAccount(unittest.TestCase):
                     self.check_connection_limit(live, pure, tls=True)
                     live.reset()
 
+    def test_reject_mariadb_snapshot_isolation(self):
+        for key, value in (("innodb_snapshot_isolation", "ON"), ("InnoDB-Snapshot-Isolation", "OFF")):
+            with self.subTest(key=key), self.assertRaisesRegex(mymem.HostError, "unsupported server option") as error:
+                with mymem.start(server_options={key: value}):
+                    self.fail("accepted MariaDB-only option")
+            self.assertEqual(error.exception.code, "invalid_options")
+            self.assertEqual(error.exception.stage, "startup_options")
+            self.assertFalse(error.exception.closed)
+
     def test_invalid_connection_limit(self):
         with self.assertRaises(ValueError):
             mymem.start(server_options={"max_connections": 2})
