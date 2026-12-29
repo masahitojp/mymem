@@ -36,6 +36,18 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
+      - name: Require the dispatch commit for new releases
+        if: inputs.operation == 'release'
+        shell: bash
+        env:
+          CANDIDATE_REF: ${{ inputs.candidate_ref }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || "$GITHUB_REF" != refs/heads/main ||
+                "$GITHUB_SHA" != "$CANDIDATE_REF" ]]; then
+            echo "::error::Dispatch release on main at the exact candidate. Requalify if main advanced."
+            exit 1
+          fi
       - name: Checkout SHA-256 repository (full history & tags)
         shell: bash
         env:
@@ -155,6 +167,8 @@ jobs:
   bundle-and-guard:
     name: Bundle source, provenance, and READY guard
     needs: qualify-and-build
+    outputs:
+      manifest: ${{ steps.inventory.outputs.manifest }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -175,12 +189,13 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: wheel-*
           path: dist
           merge-multiple: true
-      - name: Verify all 4 wheels and build GPL source + provenance + SHA256SUMS
+      - id: inventory
+        name: Verify all 4 wheels and build GPL source + provenance + SHA256SUMS
         shell: bash
         env:
           VERSION: ${{ inputs.version }}
@@ -192,6 +207,22 @@ jobs:
           done
           test "$count" -eq 4
           python3 scripts/build_release_bundle.py --version "$VERSION" --dist-dir dist
+          # Only the four expected platform wheels and three release metadata/source files.
+          PYTHONPATH=scripts python3 - <<'PYTHON'
+          import os
+          from pathlib import Path
+          from build_wheel import PLATFORMS, read_python_version
+
+          version = os.environ["VERSION"]
+          py = read_python_version(Path.cwd())
+          expected = {f"mymem-{py}-{spec['wheel_tag']}.whl" for spec in PLATFORMS.values()}
+          expected.update({"SHA256SUMS", f"mymem-{version}-source.tar.gz", f"mymem-{version}-provenance.json"})
+          actual = {path.name for path in Path("dist").iterdir()}
+          if len(expected) != 7 or actual != expected:
+              raise SystemExit(f"Unexpected or missing release files: {actual ^ expected}")
+          PYTHON
+          manifest=$(sha256sum dist/SHA256SUMS | cut -d' ' -f1)
+          echo "manifest=$manifest" >> "$GITHUB_OUTPUT"
           cat dist/SHA256SUMS
           echo "READY: verified 4 platform wheels, Go modules (<500 MiB), GPL source, provenance, and SHA256SUMS." >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
@@ -200,9 +231,76 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  attest:
+    name: Attest and verify the qualified bundle before tagging
+    needs: bundle-and-guard
+    if: inputs.operation == 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      # No checkout or candidate scripts in the signing job.
+      - &download-bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-bundle-${{ inputs.version }}
+          path: dist
+      - &check-bundle
+        name: Match the qualified manifest and every file
+        shell: bash
+        env:
+          MANIFEST: ${{ needs.bundle-and-guard.outputs.manifest }}
+        run: |
+          set -euo pipefail
+          cd dist
+          export LC_ALL=C
+          shopt -s dotglob nullglob
+          files=(*)
+          test "${#files[@]}" -eq 7
+          test -n "$MANIFEST"
+          test "$(sha256sum SHA256SUMS | cut -d' ' -f1)" = "$MANIFEST"
+          sha256sum mymem-* | cmp - SHA256SUMS
+          jq -e --arg sha "$GITHUB_SHA" '.source_commit == $sha' mymem-*-provenance.json
+      - name: Sign all seven subjects
+        id: provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*
+          create-storage-record: false
+      - name: Verify the issued bundle
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: &verify-attestations |
+          set -euo pipefail
+          # On PyPI retries the dispatch may be newer than the validated tag.
+          source_commit=${TAG_COMMIT-"$GITHUB_SHA"}
+          test -n "$source_commit"
+          options=(--format json)
+          if [[ -n "${BUNDLE+x}" ]]; then
+            options+=(--bundle "${BUNDLE:?missing attestation bundle}")
+          fi
+          workflow="$GITHUB_REPOSITORY/.github/workflows/release.yml"
+          for file in dist/*; do
+            echo "Verifying $file"
+            gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" \
+              --source-ref refs/heads/main --source-digest "$source_commit" \
+              --signer-workflow "$workflow" "${options[@]}" |
+              jq -e --arg sha "$source_commit" --arg builder "https://github.com/$workflow@refs/heads/main" '
+                any(.[].verificationResult;
+                  .signature.certificate.buildSignerURI == $builder and
+                  .statement.predicate.runDetails.builder.id == $builder and
+                  .statement.predicate.buildDefinition.internalParameters.github.event_name == "workflow_dispatch" and
+                  any(.statement.predicate.buildDefinition.resolvedDependencies[]; .digest.gitCommit == $sha))'
+          done
+
   publish:
     name: Tag Go modules & publish GitHub Release
-    needs: bundle-and-guard
+    needs: [bundle-and-guard, attest]
     if: inputs.operation == 'release'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -223,10 +321,8 @@ jobs:
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
             -c protocol.version=2 fetch --tags origin "$CANDIDATE_REF"
           git checkout --detach FETCH_HEAD
-      - uses: actions/download-artifact@v8
-        with:
-          name: release-bundle-${{ inputs.version }}
-          path: dist
+      - *download-bundle
+      - *check-bundle
       - name: Create and push Go submodule & root tags
         shell: bash
         env:
@@ -266,9 +362,37 @@ jobs:
             $prerelease_flag \
             dist/*
 
+  verify-published:
+    name: Verify public tag, assets and discoverable attestations
+    needs: [bundle-and-guard, publish]
+    if: inputs.operation == 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      attestations: read
+    steps:
+      - name: Resolve the annotated root tag and download public files
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          commit=$(git ls-remote --exit-code "https://github.com/$GITHUB_REPOSITORY.git" \
+            "refs/tags/$VERSION^{}" | cut -f1)
+          test "$commit" = "$GITHUB_SHA"
+          gh release download "$VERSION" -R "$GITHUB_REPOSITORY" --dir dist
+      - *check-bundle
+      - name: Verify all seven via GitHub discovery
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: *verify-attestations
+
   publish-pypi:
     name: Publish wheels to PyPI (OIDC)
-    needs: publish
+    needs: [bundle-and-guard, verify-published]
     if: inputs.operation == 'release' && inputs.publish_pypi == true
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -278,11 +402,10 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v8
-        with:
-          name: release-bundle-${{ inputs.version }}
-          path: dist
-      - name: Keep only wheel files for PyPI upload
+      - *download-bundle
+      - *check-bundle
+      - &stage-wheels
+        name: Keep only wheel files for PyPI upload
         run: |
           mkdir -p pypi-dist
           cp dist/mymem-*.whl pypi-dist/
@@ -302,28 +425,46 @@ jobs:
     permissions:
       id-token: write
       contents: read
+      attestations: read
     steps:
-      - name: Download and verify wheels from GitHub Release
+      - id: retry
+        name: Download and verify wheels from GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          mkdir -p pypi-dist
+          export LC_ALL=C
           gh release download "$VERSION" --repo "$GITHUB_REPOSITORY" \
-            --pattern 'mymem-*.whl' --pattern 'SHA256SUMS' --dir pypi-dist
-          cd pypi-dist
-          test "$(ls -1 mymem-*.whl | wc -l)" -eq 4
-          grep '\.whl$' SHA256SUMS | sha256sum -c
-          rm -f SHA256SUMS
+            --pattern 'mymem-*.whl' --pattern 'SHA256SUMS' --dir dist
+          cd dist
+          shopt -s nullglob
+          wheels=(mymem-*.whl)
+          test "${#wheels[@]}" -eq 4
+          grep '\.whl$' SHA256SUMS > "$RUNNER_TEMP/wheel-checksums"
+          sha256sum "${wheels[@]}" | cmp - "$RUNNER_TEMP/wheel-checksums"
+          # Closed list of pre-attestation tags. Missing evidence never selects this path.
+          if [[ "$VERSION" =~ ^v0\.1\.0-alpha\.([1-9]|1[0-3])$ ]]; then
+            legacy=(mymem-0.1.0a"${BASH_REMATCH[1]}"-*.whl)
+            test "${#legacy[@]}" -eq 4
+            echo "legacy=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Verify retry wheels and SHA256SUMS against the original tag commit
+        if: steps.retry.outputs.legacy != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_COMMIT: ${{ inputs.candidate_ref }}
+        run: *verify-attestations
+      - *stage-wheels
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: pypi-dist/
 
   public-smoke:
     name: Public smoke (${{ matrix.platform }})
-    needs: publish
+    needs: verify-published
     if: inputs.operation == 'release'
     strategy:
       fail-fast: false

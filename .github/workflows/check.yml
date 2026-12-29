@@ -49,6 +49,8 @@ jobs:
           python3 -m unittest discover -s scripts -p 'test_guest_*.py' -v
           python3 -m py_compile scripts/*.py guest/patches/mysql84/*.py
           python3 scripts/check_version.py
+      - name: Release verification regression tests (offline)
+        run: python3 .github/tests/test_release.py -v
       - name: Go core unit tests (-race)
         env:
           GOWORK: auto
