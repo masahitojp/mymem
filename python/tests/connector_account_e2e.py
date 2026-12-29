@@ -1,4 +1,5 @@
 """Required real-driver suite, separate from the dependency-free wheel smoke test."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 import shutil
@@ -364,6 +365,47 @@ class ApplicationAccount(unittest.TestCase):
                     db.status()
                 self.assertEqual(error.exception.code, "unusable")
                 self.assertTrue(error.exception.closed)
+
+    def test_transfer_waiters_share_one_unreserved_host(self):
+        with tempfile.TemporaryDirectory() as tmp, mymem.start() as db, \
+                db.snapshot(max_forks=1) as snap, snap.fork() as occupied:
+            target = Path(tmp) / Path(snap._session.binary).name
+            shutil.copy2(snap._session.binary, target)
+            waiting = threading.Event()
+            reserve = snap._reserve
+            targets = []
+
+            def launch(binary):
+                session = Session(binary)
+                targets.append(session._process)
+                return session
+
+            def report_wait(*args):
+                waiting.set()
+                return reserve(*args)
+
+            def attempt(timeout):
+                try:
+                    with snap.fork(host_binary=target, timeout=timeout):
+                        self.fail("fork succeeded with the only slot occupied")
+                except mymem.HostError as exc:
+                    return exc.code
+
+            with mock.patch("mymem._session.Session", side_effect=launch), \
+                    mock.patch.object(snap, "_reserve", side_effect=report_wait), \
+                    ThreadPoolExecutor(max_workers=3) as workers:
+                first = workers.submit(attempt, 15)
+                try:
+                    self.assertTrue(waiting.wait(5))
+                    others = [workers.submit(attempt, 0.5) for _ in range(2)]
+                    self.assertEqual([w.result(timeout=5) for w in others], ["pool_timeout"] * 2)
+                    self.assertEqual(len(targets), 1)
+                    self.assertIsNone(targets[0].poll())
+                    self.assertFalse(occupied.closed)
+                finally:
+                    snap.close()
+                self.assertEqual(first.result(timeout=5), "closed")
+                self.assertIsNotNone(targets[0].poll())
 
     def test_query_timeout_transfer_rejects_before_reservation(self):
         with mymem.start() as db, db.snapshot(max_forks=1) as snap:

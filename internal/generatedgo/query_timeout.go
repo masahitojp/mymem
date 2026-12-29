@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/masahitojp/mymem/internal/host"
@@ -36,18 +37,32 @@ func (s *mysql84Service) queryExpired(budget time.Duration) {
 // the client response, or subsequent traffic.
 type controlConn struct {
 	net.Conn
+	mu     sync.Mutex
 	mark   func(int32) bool
 	prefix []byte
 }
 
 func (c *controlConn) Write(b []byte) (int, error) {
+	c.mu.Lock()
+	var err error
 	if c.mark != nil {
-		if err := c.greeting(b); err != nil {
-			_ = c.Conn.Close()
-			return 0, err
-		}
+		err = c.greeting(b)
+	}
+	c.mu.Unlock()
+	if err != nil {
+		_ = c.Close()
+		return 0, err
 	}
 	return c.Conn.Write(b)
+}
+
+func (c *controlConn) Close() error {
+	// A peer can disconnect before the entire ID has been written.
+	err := c.Conn.Close()
+	c.mu.Lock()
+	c.discardGreeting()
+	c.mu.Unlock()
+	return err
 }
 
 var errControlGreeting = errors.New("invalid internal MySQL greeting or missing login session")
@@ -81,8 +96,12 @@ func (c *controlConn) greeting(b []byte) error {
 	default:
 		return errControlGreeting
 	}
+	c.discardGreeting()
+	return nil
+}
+
+func (c *controlConn) discardGreeting() {
 	clear(c.prefix)
 	c.prefix = nil
 	c.mark = nil
-	return nil
 }

@@ -121,6 +121,34 @@ def _require_start_features(session, account, tls):
         raise HostError("Host lacks application-account-v1", code="unsupported", stage="account")
 
 
+def _reserve_target(snapshot, binary, source, handle, deadline):
+    """Check the live target before spending a slot. Retire failures before yielding the turn."""
+    from ._session import Session
+    with snapshot._target_turn(deadline):
+        target = Session(binary)
+        try:
+            target.retain()
+        except BaseException:
+            target._finish(force=True)
+            raise
+        try:
+            _require_start_features(target, snapshot._account, snapshot._tls)
+            if target.guest_identity != source.guest_identity:
+                raise HostError("Snapshot guest identity mismatch", code="snapshot_failed", closed=False)
+            if "fork-limit-v1" not in target.capabilities:
+                raise HostError("Target host lacks fork-limit-v1", code="unsupported", stage="fork_capability")
+            if snapshot._sql_mode is not None and "sql-mode-v1" not in target.capabilities:
+                raise HostError("Host lacks sql-mode-v1; use the matching new host binary/wheel",
+                                code="unsupported", stage="start_options", closed=False)
+            if snapshot._server_options is not None and "server-options-v1" not in target.capabilities:
+                raise HostError("Target host lacks server-options-v1; use the matching new host binary/wheel",
+                                code="unsupported", stage="startup_options", closed=False)
+            return target, snapshot._reserve(source, handle, deadline)
+        except BaseException:
+            target.release()
+            raise
+
+
 class Database:
     """A disposable MySQL instance.
 
@@ -216,29 +244,13 @@ class Database:
                 source_handle = snapshot._handle
             try:
                 _require_start_features(session, self._account, self._tls)
-                if str(Path(resolved["host_binary"]).absolute()) != session.binary:
+                deadline = None if fork_timeout is None else time.monotonic() + fork_timeout
+                if str(Path(resolved["host_binary"]).absolute()) == session.binary:
+                    reservation = snapshot._reserve(session, source_handle, deadline)
+                else:
                     source_session = session
-                    replacement = Session(resolved["host_binary"])
-                    try:
-                        replacement.retain()
-                    except BaseException:
-                        replacement._finish(force=True)
-                        raise
-                    session = replacement
-                    _require_start_features(session, self._account, self._tls)
-                    if session.guest_identity != source_session.guest_identity:
-                        raise HostError("Snapshot guest identity mismatch", code="snapshot_failed", closed=False)
-                    if "fork-limit-v1" not in session.capabilities:
-                        raise HostError("Target host lacks fork-limit-v1", code="unsupported", stage="fork_capability")
-                    if snapshot._sql_mode is not None and "sql-mode-v1" not in session.capabilities:
-                        raise HostError("Host lacks sql-mode-v1; use the matching new host binary/wheel",
-                                        code="unsupported", stage="start_options", closed=False)
-                    if effective_server_options is not None and "server-options-v1" not in session.capabilities:
-                        raise HostError("Target host lacks server-options-v1; use the matching new host binary/wheel",
-                                        code="unsupported", stage="startup_options", closed=False)
-                # Reject an incompatible target before reserving the source slot.
-                reservation = snapshot._reserve(snapshot._session, source_handle, fork_timeout)
-                if source_session is not None:
+                    session, reservation = _reserve_target(
+                        snapshot, resolved["host_binary"], source_session, source_handle, deadline)
                     transfer = source_session.root / ("handoff-" + uuid.uuid4().hex)
                     from ._handoff import RemoteLease
                     self._remote = RemoteLease(snapshot, source_session, source_handle, reservation, transfer, session)

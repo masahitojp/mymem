@@ -62,7 +62,15 @@ Go caller (DialContext -> buffered in-memory pipe, zero OS TCP)
   greeting precedes TLS. External TCP and DialContext sessions never use
   this wrapper, including clients logged in as root. An initial error
   packet passes through to the driver. An invalid or unbound greeting
-  closes the control pipe.
+  closes the control pipe. Close discards any partial greeting.
+- **Cross-host Python forks** check the target host's capabilities before
+  reserving a slot. Each snapshot allows one unreserved target process
+  at a time. Other cross-host callers wait without launching a process.
+  They share one deadline per request across this wait and slot acquisition.
+  Target startup and cleanup can still outlast that deadline. Local forks
+  and snapshot close do not acquire the target lock. The
+  [TLA+ models](formal/query-timeout/) cover this admission rule and query
+  timeout ordering.
 - **Online snapshot** (`KeepDatabase`) pauses host admission and pins one
   private administrator connection. The per-instance WASIX command gate
   tracks authentication, dispatch and teardown. Idle packet reads stay
