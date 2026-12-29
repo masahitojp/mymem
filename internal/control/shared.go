@@ -425,15 +425,17 @@ func (m *manager) call(ctx context.Context, r Request) (result map[string]any, e
 					d.captureDebt = errors.Join(d.captureDebt, cleanup)
 				}
 			}
+			cause := d.server.Failure()
 			if consumed {
 				m.finishConsumed(d, r.Handle, result, e)
-			} else if r.KeepDatabase {
-				if cause := d.server.Failure(); cause != nil {
-					closeErr := d.close()
-					result["closed"] = true
-					m.finishConsumed(d, r.Handle, result, closeErr)
-					e = diagnostic.Wrap("unusable", "host_control", errors.Join(e, cause, closeErr))
+				if errors.Is(cause, host.ErrQueryTimeout) {
+					e = diagnostic.Wrap("unusable", "host_control", errors.Join(e, cause))
 				}
+			} else if cause != nil && (r.KeepDatabase || errors.Is(cause, host.ErrQueryTimeout)) {
+				closeErr := d.close()
+				result["closed"] = true
+				m.finishConsumed(d, r.Handle, result, closeErr)
+				e = diagnostic.Wrap("unusable", "host_control", errors.Join(e, cause, closeErr))
 			}
 			return result, e
 		}
@@ -562,7 +564,7 @@ func runWith(parent context.Context, in io.Reader, out io.Writer, m *manager, op
 	var encMu sync.Mutex
 	enc := json.NewEncoder(out)
 	send := func(v any) error { encMu.Lock(); defer encMu.Unlock(); return enc.Encode(v) }
-	if e := send(map[string]any{"event": "ready", "protocol": 2, "capabilities": []string{"live-v1", "fork-limit-v1", "keep-database-v1", "sql-mode-v1", "server-options-v1", "application-account-v1", "server-tls-v1"}, "pid": os.Getpid(), "guest_sha256": binding.GuestSHA256}); e != nil {
+	if e := send(map[string]any{"event": "ready", "protocol": 2, "capabilities": []string{"live-v1", "fork-limit-v1", "keep-database-v1", "sql-mode-v1", "server-options-v1", "application-account-v1", "server-tls-v1", "query-timeout-v1"}, "pid": os.Getpid(), "guest_sha256": binding.GuestSHA256}); e != nil {
 		return e
 	}
 	messages := make(chan Request)

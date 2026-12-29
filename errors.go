@@ -14,6 +14,7 @@ var (
 	ErrBusy              = errors.New("database is busy")
 	ErrTransactionActive = errors.New("transaction is active")
 	ErrClosed            = errors.New("database or snapshot is closed")
+	ErrQueryTimeout      = host.ErrQueryTimeout
 	ErrUnusable          = errors.New("database instance is no longer usable")
 )
 

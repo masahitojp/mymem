@@ -192,6 +192,12 @@ func (db *Database) Snapshot(ctx context.Context, opts SnapshotOptions) (*Snapsh
 				db.settleFork(e, cleanup == nil && db.disposalComplete())
 			}
 		}
+		// Rollback can overlap a still-running external command. Preserve
+		// its timeout even when abort has already consumed the source.
+		if cause := server.Failure(); errors.Is(cause, ErrQueryTimeout) {
+			db.failure = &HostError{Code: "unusable", Closed: true, Err: errors.Join(ErrUnusable, cause)}
+			return nil, &HostError{Code: "unusable", Closed: true, Err: errors.Join(db.failure, e)}
+		}
 		var rejected *host.Rejected
 		if !consumed && cleanup == nil && errors.As(e, &rejected) && rejected.Code == "busy" {
 			e = snapshotBusyError{cause: e}

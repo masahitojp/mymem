@@ -112,24 +112,66 @@ def _account_options(snapshot, user, password, database):
 
 
 def _require_start_features(session, account, tls):
+    if "query-timeout-v1" not in session.capabilities:
+        raise HostError("Host lacks query-timeout-v1; use the matching new host binary/wheel",
+                        code="unsupported", stage="startup_options", closed=False)
     if tls and "server-tls-v1" not in session.capabilities:
         raise HostError("Host lacks server-tls-v1", code="unsupported", stage="startup_options")
     if account is not None and "application-account-v1" not in session.capabilities:
         raise HostError("Host lacks application-account-v1", code="unsupported", stage="account")
 
 
+def _reserve_target(snapshot, binary, source, handle, deadline):
+    """Check the live target before spending a slot. Retire failures before yielding the turn."""
+    from ._session import Session
+    with snapshot._target_turn(deadline):
+        target = Session(binary)
+        try:
+            target.retain()
+        except BaseException:
+            target._finish(force=True)
+            raise
+        try:
+            _require_start_features(target, snapshot._account, snapshot._tls)
+            if target.guest_identity != source.guest_identity:
+                raise HostError("Snapshot guest identity mismatch", code="snapshot_failed", closed=False)
+            if "fork-limit-v1" not in target.capabilities:
+                raise HostError("Target host lacks fork-limit-v1", code="unsupported", stage="fork_capability")
+            if snapshot._sql_mode is not None and "sql-mode-v1" not in target.capabilities:
+                raise HostError("Host lacks sql-mode-v1; use the matching new host binary/wheel",
+                                code="unsupported", stage="start_options", closed=False)
+            if snapshot._server_options is not None and "server-options-v1" not in target.capabilities:
+                raise HostError("Target host lacks server-options-v1; use the matching new host binary/wheel",
+                                code="unsupported", stage="startup_options", closed=False)
+            return target, snapshot._reserve(source, handle, deadline)
+        except BaseException:
+            target.release()
+            raise
+
+
 class Database:
+    """A disposable MySQL instance.
+
+    query_timeout is the per-command budget in seconds (default 30).
+    Starting from a snapshot inherits its budget unless explicitly overridden.
+    It includes result delivery and in-command client input. Expiry
+    invalidates every connection to this instance. Close it after failure.
+    Client cancellation alone does not invalidate the database.
+    """
+
     def __init__(self, *, host_binary=None, runtime=None, module=None, log_path=None,
-                 wasmer_dir=None, query_timeout=30, startup_timeout=120,
+                 wasmer_dir=None, query_timeout=_OMITTED, startup_timeout=120,
                  shutdown_timeout=30, snapshot=None, fork_timeout=None, sql_mode=None,
                  server_options=None, tls=_OMITTED, user=_OMITTED, password=_OMITTED, database=_OMITTED):
         if wasmer_dir is not None:
             raise ValueError("wasmer_dir is retired; generated-Go requires no Wasmer cache")
+        if snapshot is not None and not isinstance(snapshot, Snapshot):
+            raise TypeError("snapshot must be a live Snapshot handle; saved snapshots are no longer supported")
+        if query_timeout is _OMITTED:
+            query_timeout = 30 if snapshot is None else snapshot._options.get("query_timeout", 30)
         for v in (query_timeout, startup_timeout, shutdown_timeout):
             _positive(v)
         requested_log = Path(log_path).absolute() if log_path is not None else None
-        if snapshot is not None and not isinstance(snapshot, Snapshot):
-            raise TypeError("snapshot must be a live Snapshot handle; saved snapshots are no longer supported")
         if snapshot is not None and tls is not _OMITTED:
             raise ValueError("tls cannot be overridden on fork")
         if tls is not _OMITTED and not isinstance(tls, bool):
@@ -202,38 +244,21 @@ class Database:
                 source_handle = snapshot._handle
             try:
                 _require_start_features(session, self._account, self._tls)
-                reservation = snapshot._reserve(session, source_handle, fork_timeout)
-                if str(Path(resolved["host_binary"]).absolute()) != session.binary:
+                deadline = None if fork_timeout is None else time.monotonic() + fork_timeout
+                if str(Path(resolved["host_binary"]).absolute()) == session.binary:
+                    reservation = snapshot._reserve(session, source_handle, deadline)
+                else:
                     source_session = session
-                    try:
-                        replacement = Session(resolved["host_binary"])
-                        try:
-                            replacement.retain()
-                        except BaseException:
-                            replacement._finish(force=True)
-                            raise
-                        session = replacement
-                        _require_start_features(session, self._account, self._tls)
-                        if session.guest_identity != source_session.guest_identity:
-                            raise HostError("Snapshot guest identity mismatch", code="snapshot_failed", closed=False)
-                        if "fork-limit-v1" not in session.capabilities:
-                            raise HostError("Target host lacks fork-limit-v1", code="unsupported", stage="fork_capability")
-                        if snapshot._sql_mode is not None and "sql-mode-v1" not in session.capabilities:
-                            raise HostError("Host lacks sql-mode-v1; use the matching new host binary/wheel",
-                                            code="unsupported", stage="start_options", closed=False)
-                        if effective_server_options is not None and "server-options-v1" not in session.capabilities:
-                            raise HostError("Target host lacks server-options-v1; use the matching new host binary/wheel",
-                                            code="unsupported", stage="startup_options", closed=False)
-                        transfer = source_session.root / ("handoff-" + uuid.uuid4().hex)
-                        from ._handoff import RemoteLease
-                        self._remote = RemoteLease(snapshot, source_session, source_handle, reservation, transfer, session)
-                        reply = source_session.request("handoff", handle=source_handle, reservation=reservation,
-                                                       transfer_path=str(transfer), response_timeout=startup_timeout+_STARTUP_REPLY_MARGIN,
-                                                       _cleanup=self._remote.late_export)
-                        self._remote.exported = True
-                        transfer = Path(reply["transfer_path"])
-                    except BaseException:
-                        raise
+                    session, reservation = _reserve_target(
+                        snapshot, resolved["host_binary"], source_session, source_handle, deadline)
+                    transfer = source_session.root / ("handoff-" + uuid.uuid4().hex)
+                    from ._handoff import RemoteLease
+                    self._remote = RemoteLease(snapshot, source_session, source_handle, reservation, transfer, session)
+                    reply = source_session.request("handoff", handle=source_handle, reservation=reservation,
+                                                   transfer_path=str(transfer), response_timeout=startup_timeout+_STARTUP_REPLY_MARGIN,
+                                                   _cleanup=self._remote.late_export)
+                    self._remote.exported = True
+                    transfer = Path(reply["transfer_path"])
             except BaseException:
                 if self._remote is None:
                     if reservation is not None:
@@ -242,7 +267,9 @@ class Database:
                             if session is not snapshot._session: session.release()
                             snapshot._session.release()
                     else:
-                        session.release()
+                        if session is not snapshot._session:
+                            session.release()
+                        snapshot._session.release()
                 else:
                     if session is not source_session: session.release()
                 raise

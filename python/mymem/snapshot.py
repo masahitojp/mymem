@@ -1,4 +1,5 @@
 """An immutable, process-local baseline. Persistence is intentionally absent."""
+from contextlib import contextmanager
 import threading
 import time
 
@@ -13,6 +14,7 @@ class Snapshot:
         capacity(max_forks)
         self = cls.__new__(cls)
         self._lock = threading.RLock()
+        self._target_lock = threading.Lock()
         self._session = session
         self._handle = handle
         self._options = options.copy()
@@ -44,22 +46,38 @@ class Snapshot:
             raise ValueError("server_options cannot be overridden on fork")
         return Database(**{**self._options, **options, "snapshot": self, "fork_timeout": timeout})
 
-    def _reserve(self, session, handle, timeout):
+    def _remaining(self, deadline, occupied="unknown"):
         from . import HostError
-        from ._forklimit import wait_nanoseconds
-        wait_nanoseconds(timeout)
-        deadline = None if timeout is None else time.monotonic()+timeout
-        occupied = 'unknown'  # No responsive capacity observation yet.
+        if self._admission_closed.is_set():
+            raise HostError("Snapshot is closed", code="closed", stage="fork_wait", closed=False)
+        if self._admission_error is not None:
+            raise self._admission_error
+        left = None if deadline is None else deadline - time.monotonic()
+        if left is not None and left <= 0:
+            raise HostError(f"Fork capacity wait timed out (max_forks={self._max_forks}, "
+                            f"occupied_slots={occupied}; close owned children or increase max_forks)",
+                            code="pool_timeout", stage="fork_wait", closed=False)
+        return left
+
+    @contextmanager
+    def _target_turn(self, deadline):
+        # Only one unreserved target host per snapshot. Close and local forks
+        # never take this lock. Recheck closure even for unbounded waiters.
         while True:
-            if self._admission_closed.is_set():
-                raise HostError("Snapshot is closed", code="closed", stage="fork_wait", closed=False)
-            if self._admission_error is not None:
-                raise self._admission_error
-            left = None if deadline is None else deadline-time.monotonic()
-            if left is not None and left <= 0:
-                raise HostError(f"Fork capacity wait timed out (max_forks={self._max_forks}, "
-                                f"occupied_slots={occupied}; close owned children or increase max_forks)",
-                                code="pool_timeout", stage="fork_wait", closed=False)
+            left = self._remaining(deadline)
+            if self._target_lock.acquire(timeout=.25 if left is None else min(.25, left)):
+                break
+        try:
+            self._remaining(deadline)
+            yield
+        finally:
+            self._target_lock.release()
+
+    def _reserve(self, session, handle, deadline):
+        from . import HostError
+        occupied = "unknown"
+        while True:
+            left = self._remaining(deadline, occupied)
             reply = session.request("fork_reserve", handle=handle,
                                     response_timeout=5 if left is None else min(5,left))
             if reply["full"]:

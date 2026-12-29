@@ -138,3 +138,95 @@ func TestCommandGateEventWorkers(t *testing.T) {
 		}
 	}
 }
+
+func TestQueryDeadlineIdentity(t *testing.T) {
+	var g CommandGate
+	expired := 0
+	g.SetQueryTimeout(time.Hour, func() { expired++ })
+	defer g.stop()
+	readySession(&g, 1)
+	if g.MarkInternal(1) || g.MarkInternal(2) {
+		t.Fatal("tag accepted outside login")
+	}
+	g.event(2, loginStart, 0)
+	if !g.MarkInternal(2) || g.MarkInternal(2) {
+		t.Fatal("internal login must bind once")
+	}
+	g.event(2, loginReady, 0)
+	for _, id := range []int32{1, 2} {
+		for _, cmd := range []int32{3, 22, 23, 28, 14, 24, 25, 26} {
+			g.event(id, commandEnter, cmd)
+			s := g.sessions[id]
+			q := s.query
+			want := id == 1 && (cmd == 3 || cmd == 22 || cmd == 23 || cmd == 28)
+			if (q != nil) != want {
+				t.Fatalf("id=%d cmd=%d armed=%t", id, cmd, q != nil)
+			}
+			g.event(id, commandLeave, 0)
+			if q != nil {
+				g.event(id, commandEnter, 3)
+				g.mu.Lock()
+				g.expireLocked(id, s, q) // late callback on same session
+				g.mu.Unlock()
+				g.event(id, commandLeave, 0)
+			}
+		}
+	}
+	g.event(1, commandEnter, 3)
+	old := g.sessions[1]
+	q := old.query
+	g.event(1, commandLeave, 0)
+	for _, id := range []int32{1, 2} {
+		g.event(id, cleanupStart, 0)
+		g.event(id, cleanupDone, 0)
+		readySession(&g, id)
+		g.event(id, commandEnter, 23)
+		if g.sessions[id].query == nil {
+			t.Fatal("new owner inherited exemption")
+		}
+	}
+	g.mu.Lock()
+	g.expireLocked(1, old, q)
+	if expired != 0 {
+		t.Fatal("stale timer expired a later command")
+	}
+	for _, s := range g.sessions {
+		s.query.due = time.Now().Add(-time.Second)
+	}
+	g.mu.Unlock()
+	g.event(1, commandLeave, 0)
+	g.event(2, commandLeave, 0)
+	if expired != 1 || !g.event(1, commandEnter, 3) {
+		t.Fatal("overdue leave must invalidate exactly once and block dispatch")
+	}
+}
+
+func TestQueryDeadlineWhilePaused(t *testing.T) {
+	var g CommandGate
+	expired := make(chan struct{})
+	g.SetQueryTimeout(100*time.Millisecond, func() { close(expired) })
+	defer g.stop()
+	readySession(&g, 1)
+	readySession(&g, 2)
+	if _, err := g.Pause(t.Context(), 1); err != nil {
+		t.Fatal(err)
+	}
+	wait := make(chan struct{})
+	g.NotifyCommandWait(wait)
+	entered := make(chan struct{})
+	go func() { g.event(2, commandEnter, 3); close(entered) }()
+	<-wait
+	select {
+	case <-expired:
+		t.Fatal("charged gate wait")
+	case <-time.After(150 * time.Millisecond):
+	}
+	g.Resume()
+	<-entered
+	select {
+	case <-expired:
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing timeout")
+	}
+	g.event(2, commandLeave, 0)
+}

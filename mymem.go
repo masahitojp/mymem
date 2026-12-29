@@ -14,9 +14,11 @@
 // success. Snapshot.Fork starts independent databases from the saved state.
 // Snapshots are process-local baselines; persistence and loading are not supported.
 //
-// A host query timeout or client cancellation during a query invalidates that
-// database instance. Database.Err reports the reason and ErrUnusable; close it
-// and start or fork another instance. Direct-linked execution does not guarantee
+// A host query timeout invalidates the instance. Database.Err matches both
+// ErrQueryTimeout and ErrUnusable. Close the database and start or fork another.
+// Client cancellation alone does not invalidate the instance. A command that
+// continues running remains subject to its host deadline.
+// Direct-linked execution does not guarantee
 // forced reclamation of a non-cooperative guest. DSN enables client parameter interpolation
 // for the text protocol, not server-side prepared statements.
 package mymem
@@ -46,12 +48,15 @@ type Options struct {
 	// User and Password opt into a disposable application account. Database
 	// defaults to test. Leave all three empty to use the built-in root account.
 	User, Password, Database string
-	NativeDir                string            // Deprecated: legacy-only; a nonempty value is rejected.
-	StartupTimeout           time.Duration     // Zero defaults to 120 seconds.
-	ShutdownTimeout          time.Duration     // Zero defaults to 30 seconds.
-	QueryTimeout             time.Duration     // Zero defaults to 30 seconds; expiry invalidates this instance.
-	SQLMode                  *string           // Nil preserves MySQL 8.4's default; "" clears all modes.
-	ServerOptions            map[string]string // Allowlisted per-instance MySQL 8.4 options (e.g. "local_infile": "ON" for trusted test clients).
+	NativeDir                string        // Deprecated: legacy-only; a nonempty value is rejected.
+	StartupTimeout           time.Duration // Zero defaults to 120 seconds.
+	ShutdownTimeout          time.Duration // Zero defaults to 30 seconds.
+	// QueryTimeout bounds each external SQL command, including lock waits
+	// and client I/O during dispatch. A batch shares one deadline. Idle time
+	// and snapshot gate waits are excluded. Zero defaults to 30 seconds.
+	QueryTimeout  time.Duration
+	SQLMode       *string           // Nil preserves MySQL 8.4's default; "" clears all modes.
+	ServerOptions map[string]string // Allowlisted per-instance MySQL 8.4 options (e.g. "local_infile": "ON" for trusted test clients).
 }
 
 func (o Options) account() host.Account {

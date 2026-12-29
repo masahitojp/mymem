@@ -1,4 +1,5 @@
 """Required real-driver suite, separate from the dependency-free wheel smoke test."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 import shutil
@@ -14,6 +15,7 @@ import unittest
 from unittest import mock
 
 import mysql.connector as connector
+from mysql.connector.constants import ServerFlag
 import mymem
 from mymem._session import Session
 
@@ -310,12 +312,163 @@ class ApplicationAccount(unittest.TestCase):
                     with snap.fork(host_binary=target) as remote:
                         self.check_endpoint(remote, settings, pure)
 
+    def test_query_timeout_snapshot_defaults(self):
+        with mymem.start(query_timeout=0.4) as source, source.snapshot(max_forks=1) as snap:
+            for name, make in (
+                ("fork", snap.fork),
+                ("start", lambda **kw: mymem.start(snapshot=snap, **kw)),
+                ("Database", lambda **kw: mymem.Database(snapshot=snap, **kw)),
+            ):
+                with self.subTest(path=name, inherited=True), make() as child:
+                    with connector.connect(**child.connection_info(), use_pure=True,
+                                           connection_timeout=5, read_timeout=5) as conn:
+                        with self.assertRaises(connector.Error):
+                            conn.cmd_query("SELECT SLEEP(2)")
+                            conn.get_rows()
+                    with self.assertRaisesRegex(mymem.HostError, "query timeout"):
+                        child.status()
+                # An explicit 30 must not be confused with an omitted argument.
+                with self.subTest(path=name, inherited=False), make(query_timeout=30) as child:
+                    with connector.connect(**child.connection_info(), use_pure=True,
+                                           connection_timeout=5, read_timeout=5) as conn:
+                        conn.cmd_query("SELECT SLEEP(0.7)")
+                        self.assertEqual(conn.get_rows()[0], [(0,)])
+
+    def test_query_timeout_server_cursor_fetch(self):
+        budget = 1.0
+        with mymem.start(query_timeout=budget) as db:
+            with connector.connect(**db.connection_info(), use_pure=True,
+                                   connection_timeout=5, read_timeout=5) as conn:
+                conn._socket.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
+                stmt = conn.cmd_stmt_prepare(
+                    b"WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL "
+                    b"SELECT n+1 FROM seq WHERE n<768) SELECT REPEAT('x', 16384) FROM seq")
+                sid = stmt["statement_id"]
+                _, columns, eof = conn.cmd_stmt_execute(sid, flags=1)  # CURSOR_TYPE_READ_ONLY
+                self.assertTrue(eof["status_flag"] & ServerFlag.STATUS_CURSOR_EXISTS)
+                conn.cmd_stmt_fetch(sid, rows=1)
+                rows, eof = conn.get_rows(binary=True, columns=columns)
+                self.assertEqual(len(rows), 1)
+                self.assertTrue(eof["status_flag"] & ServerFlag.STATUS_CURSOR_EXISTS)
+                time.sleep(budget + 0.3)
+                self.assertFalse(db.closed)
+
+                # Prove the next FETCH started, then leave ~12 MiB unread.
+                conn.cmd_stmt_fetch(sid, rows=768)
+                rows, eof = conn.get_rows(count=1, binary=True, columns=columns)
+                self.assertEqual(len(rows), 1)
+                self.assertIsNone(eof)
+                deadline = time.monotonic() + 5
+                while not db.closed and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                with self.assertRaisesRegex(mymem.HostError, "query timeout") as error:
+                    db.status()
+                self.assertEqual(error.exception.code, "unusable")
+                self.assertTrue(error.exception.closed)
+
+    def test_transfer_waiters_share_one_unreserved_host(self):
+        with tempfile.TemporaryDirectory() as tmp, mymem.start() as db, \
+                db.snapshot(max_forks=1) as snap, snap.fork() as occupied:
+            target = Path(tmp) / Path(snap._session.binary).name
+            shutil.copy2(snap._session.binary, target)
+            waiting = threading.Event()
+            reserve = snap._reserve
+            targets = []
+
+            def launch(binary):
+                session = Session(binary)
+                targets.append(session._process)
+                return session
+
+            def report_wait(*args):
+                waiting.set()
+                return reserve(*args)
+
+            def attempt(timeout):
+                try:
+                    with snap.fork(host_binary=target, timeout=timeout):
+                        self.fail("fork succeeded with the only slot occupied")
+                except mymem.HostError as exc:
+                    return exc.code
+
+            with mock.patch("mymem._session.Session", side_effect=launch), \
+                    mock.patch.object(snap, "_reserve", side_effect=report_wait), \
+                    ThreadPoolExecutor(max_workers=3) as workers:
+                first = workers.submit(attempt, 15)
+                try:
+                    self.assertTrue(waiting.wait(5))
+                    others = [workers.submit(attempt, 0.5) for _ in range(2)]
+                    self.assertEqual([w.result(timeout=5) for w in others], ["pool_timeout"] * 2)
+                    self.assertEqual(len(targets), 1)
+                    self.assertIsNone(targets[0].poll())
+                    self.assertFalse(occupied.closed)
+                finally:
+                    snap.close()
+                self.assertEqual(first.result(timeout=5), "closed")
+                self.assertIsNotNone(targets[0].poll())
+
+    def test_query_timeout_transfer_rejects_before_reservation(self):
+        with mymem.start() as db, db.snapshot(max_forks=1) as snap:
+            with mock.patch("mymem._session.Session") as target, mock.patch.object(snap, "_reserve") as reserve:
+                target.return_value.capabilities = ("fork-limit-v1", "server-tls-v1")
+                with self.assertRaisesRegex(mymem.HostError, "query-timeout-v1") as error:
+                    snap.fork(host_binary=sys.executable)
+                self.assertEqual(error.exception.code, "unsupported")
+                reserve.assert_not_called()
+                target.return_value.release.assert_called_once()
+            with snap.fork(timeout=5) as child:
+                self.assertFalse(child.closed)
+
+    def test_query_timeout_tls_and_generation_isolation(self):
+        with mymem.start(tls=True, query_timeout=0.4) as source, \
+                source.snapshot(keep_database=True, max_forks=2) as snap:
+            def expire(db, pure, prepared):
+                conn = connector.connect(**db.connection_info(), use_pure=pure,
+                                         connection_timeout=5, read_timeout=6)
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute("SHOW SESSION STATUS LIKE 'Ssl_cipher'")
+                        self.assertTrue(cur.fetchone()[1])
+                    cur = conn.cursor(prepared=prepared)
+                    with self.assertRaises(connector.Error):
+                        cur.execute("SELECT SLEEP(4)")
+                        cur.fetchall()
+                finally:
+                    try:
+                        conn.close()
+                    except connector.Error:
+                        pass
+
+            for pure in (False, True):
+                for prepared in (False, True):
+                    with self.subTest(pure=pure, prepared=prepared), snap.fork(timeout=5) as child:
+                        expire(child, pure, prepared)
+                        with self.assertRaisesRegex(mymem.HostError, "query timeout") as error:
+                            child.status()
+                        self.assertEqual(error.exception.code, "unusable")
+                        self.assertTrue(error.exception.closed)
+                        with self.assertRaisesRegex(mymem.HostError, "query timeout") as capture:
+                            child.snapshot(keep_database=prepared)
+                        self.assertEqual(capture.exception.code, "unusable")
+                        self.assertTrue(capture.exception.closed)
+                    self.assertFalse(source.closed)
+            with snap.live() as live:
+                generation = live.status()["generation"]
+                expire(live, True, True)
+                self.assertEqual(live.status()["state"], "failed")
+                live.reset(timeout=10)
+                self.assertGreater(live.status()["generation"], generation)
+                time.sleep(0.5)
+                self.assertEqual(live.status()["state"], "ready")
+            with snap.fork(timeout=5) as a, snap.fork(timeout=5) as b:
+                self.assertFalse(a.closed or b.closed)
+
     def test_transfer_rejects_old_host_and_releases_slot(self):
         with mymem.start(user="app", password="sample7") as db:
             self.assertEqual(db.connection_info()["database"], "test")
             with db.snapshot(max_forks=1) as snap:
                 with mock.patch("mymem._session.Session") as target:
-                    target.return_value.capabilities = ("fork-limit-v1",)
+                    target.return_value.capabilities = ("fork-limit-v1", "query-timeout-v1")
                     with self.assertRaises(mymem.HostError) as error:
                         snap.fork(host_binary=sys.executable)
                     self.assertEqual(error.exception.code, "unsupported")
@@ -424,7 +577,7 @@ class ApplicationAccount(unittest.TestCase):
     def test_tls_transfer_rejects_old_host(self):
         with mymem.start(tls=True) as db, db.snapshot(max_forks=1) as snap:
             with mock.patch("mymem._session.Session") as target:
-                target.return_value.capabilities = ("fork-limit-v1", "application-account-v1")
+                target.return_value.capabilities = ("fork-limit-v1", "application-account-v1", "query-timeout-v1")
                 with self.assertRaises(mymem.HostError) as error:
                     snap.fork(host_binary=sys.executable)
                 self.assertEqual(error.exception.code, "unsupported")
