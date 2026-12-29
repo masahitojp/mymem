@@ -12,6 +12,14 @@ in-memory copy-on-write `BlockMemFS`.
 - **`Live` endpoint**: stable `127.0.0.1` TCP endpoint across `Live.Reset` for
   browser/HTTP/integration test suites.
 
+## Quickstart
+
+Seed once and run two isolated tests with the published packages.
+Follow the [Go example](https://github.com/masahitojp/mymem/blob/main/docs/quickstart.md#go)
+or the [Python example](https://github.com/masahitojp/mymem/blob/main/docs/quickstart.md#python).
+See [environments and limits](https://github.com/masahitojp/mymem/blob/main/docs/quickstart.md#environments-and-limits)
+and [troubleshooting](https://github.com/masahitojp/mymem/blob/main/docs/quickstart.md#recovery).
+
 See the [Go and Python beta compatibility policy](https://github.com/masahitojp/mymem/blob/main/docs/compatibility.md)
 for supported APIs, lifecycle guarantees and migration steps from alpha.
 
