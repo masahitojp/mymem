@@ -5,7 +5,7 @@ inserts row **1** and takes one snapshot. Test A commits row **2** in its
 own fork. Test B commits row **3** in a fresh fork. Seeing **1, 3** in
 test B proves that the seed survived and test A's write stayed private.
 
-These examples use the published **alpha.13** packages. Start in an empty
+These examples use the published **beta.1** packages. Start in an empty
 directory for each language. You need no repository checkout, Docker or
 running MySQL service. Use the default passwordless local administrator
 only for disposable tests. See [supported environments and limits](#environments-and-limits)
@@ -19,7 +19,7 @@ MySQL module for the first time can take several minutes.
 ```sh
 export GOWORK=off
 go mod init example.org/quickstart
-go get github.com/masahitojp/mymem@v0.1.0-alpha.13 github.com/go-sql-driver/mysql@v1.10.1
+go get github.com/masahitojp/mymem@v0.1.0-beta.1 github.com/go-sql-driver/mysql@v1.10.1
 ```
 
 Save as `quickstart_test.go`. The seed pool closes before snapshot capture.
@@ -117,7 +117,7 @@ Python mode of Connector/Python.
 ```sh
 unset MYMEM_HOST_BINARY PYTHONPATH
 python3.11 -m venv .venv
-.venv/bin/python -m pip install --only-binary=:all: mymem==0.1.0a13 mysql-connector-python==26.10.0
+.venv/bin/python -m pip install --only-binary=:all: mymem==0.1.0b1 mysql-connector-python==26.10.0
 ```
 
 Save as `quickstart.py`. Each insert commits immediately. The connection
@@ -210,8 +210,8 @@ that handle and report any cleanup error.
 
 ## Environments and limits
 
-The examples above were run on macOS arm64 with alpha.13. The other rows
-list [published wheel targets](https://github.com/masahitojp/mymem/releases/tag/v0.1.0-alpha.13)
+The examples above were run on macOS arm64 with beta.1. The other rows
+list [published wheel targets](https://github.com/masahitojp/mymem/releases/tag/v0.1.0-beta.1)
 and the Python versions used for wheel checks.
 
 | Platform | Python wheel | Quickstart verification |
