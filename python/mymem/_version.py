@@ -3,8 +3,8 @@
 MAJOR = 0
 MINOR = 1
 PATCH = 0
-STAGE = "alpha"
-SERIAL = 13
+STAGE = "beta"
+SERIAL = 1
 
 _PEP440_STAGE = {
     "": "",
