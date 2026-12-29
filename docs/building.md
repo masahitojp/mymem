@@ -7,6 +7,9 @@ GOTOOLCHAIN=go1.26.11 go test -race ./internal/... ./internal/generatedgo/code/b
 PYTHONPATH=python python3 -m unittest discover -s python/tests -p 'test_*_unit.py' -v
 ```
 
+For an optional comparison against a pinned Docker reference, see
+[Comparing application SQL with MySQL 8.4](mysql84-parity.md).
+
 ## 2. Build MySQL 8.4.13.1 WASIX32 guest and patched `wasm2go`
 
 Requires Linux amd64, Go 1.26.11, CMake, Ninja, GCC/G++, Python 3, curl, and
@@ -27,8 +30,8 @@ The WASIX32 build compiles MySQL 8.4.13.1 with `MinSizeRel` (`-Os`) + ThinLTO
 `-Oz` specifically on `sql_gis` (Boost.Geometry, via `guest/patches/mysql84/wasix-sql-gis-oz.py`),
 unused storage engines (`ARCHIVE`, `BLACKHOLE`, `FEDERATED`) / profiling / client
 protocol tracing disabled, and 21 `DISABLE_PSI_*=ON` flags (`DISABLE_PSI_THREAD=OFF`
-is retained for `service_pfs_resource_group.cc`). This keeps full MySQL 8.4 feature
-compatibility (InnoDB, MyISAM, MEMORY, TempTable, CSV, JSON, CTE/Window, GIS, ngram)
+is retained for `service_pfs_resource_group.cc`). The build includes these MySQL 8.4
+features (InnoDB, MyISAM, MEMORY, TempTable, CSV, JSON, CTE/Window, GIS, ngram)
 while keeping the generated Go module at ~425 MiB uncompressed, below Go's
 500 MiB `MaxZipFile` ceiling.
 
