@@ -277,6 +277,9 @@ jobs:
           BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
         run: &verify-attestations |
           set -euo pipefail
+          # On PyPI retries the dispatch may be newer than the validated tag.
+          source_commit=${TAG_COMMIT-"$GITHUB_SHA"}
+          test -n "$source_commit"
           options=(--format json)
           if [[ -n "${BUNDLE+x}" ]]; then
             options+=(--bundle "${BUNDLE:?missing attestation bundle}")
@@ -285,9 +288,9 @@ jobs:
           for file in dist/*; do
             echo "Verifying $file"
             gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" \
-              --source-ref refs/heads/main --source-digest "$GITHUB_SHA" \
+              --source-ref refs/heads/main --source-digest "$source_commit" \
               --signer-workflow "$workflow" "${options[@]}" |
-              jq -e --arg sha "$GITHUB_SHA" --arg builder "https://github.com/$workflow@refs/heads/main" '
+              jq -e --arg sha "$source_commit" --arg builder "https://github.com/$workflow@refs/heads/main" '
                 any(.[].verificationResult;
                   .signature.certificate.buildSignerURI == $builder and
                   .statement.predicate.runDetails.builder.id == $builder and
@@ -401,7 +404,8 @@ jobs:
     steps:
       - *download-bundle
       - *check-bundle
-      - name: Keep only wheel files for PyPI upload
+      - &stage-wheels
+        name: Keep only wheel files for PyPI upload
         run: |
           mkdir -p pypi-dist
           cp dist/mymem-*.whl pypi-dist/
@@ -421,21 +425,39 @@ jobs:
     permissions:
       id-token: write
       contents: read
+      attestations: read
     steps:
-      - name: Download and verify wheels from GitHub Release
+      - id: retry
+        name: Download and verify wheels from GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          mkdir -p pypi-dist
+          export LC_ALL=C
           gh release download "$VERSION" --repo "$GITHUB_REPOSITORY" \
-            --pattern 'mymem-*.whl' --pattern 'SHA256SUMS' --dir pypi-dist
-          cd pypi-dist
-          test "$(ls -1 mymem-*.whl | wc -l)" -eq 4
-          grep '\.whl$' SHA256SUMS | sha256sum -c
-          rm -f SHA256SUMS
+            --pattern 'mymem-*.whl' --pattern 'SHA256SUMS' --dir dist
+          cd dist
+          shopt -s nullglob
+          wheels=(mymem-*.whl)
+          test "${#wheels[@]}" -eq 4
+          grep '\.whl$' SHA256SUMS > "$RUNNER_TEMP/wheel-checksums"
+          sha256sum "${wheels[@]}" | cmp - "$RUNNER_TEMP/wheel-checksums"
+          # Closed list of pre-attestation tags. Missing evidence never selects this path.
+          if [[ "$VERSION" =~ ^v0\.1\.0-alpha\.([1-9]|1[0-3])$ ]]; then
+            legacy=(mymem-0.1.0a"${BASH_REMATCH[1]}"-*.whl)
+            test "${#legacy[@]}" -eq 4
+            echo "legacy=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Verify retry wheels and SHA256SUMS against the original tag commit
+        if: steps.retry.outputs.legacy != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_COMMIT: ${{ inputs.candidate_ref }}
+        run: *verify-attestations
+      - *stage-wheels
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: pypi-dist/

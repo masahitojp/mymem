@@ -66,9 +66,17 @@ separate and pip does not run the command above.
   checks the manifest and independently discovers the attestations on GitHub.
   Success unlocks the four-platform public smoke checks and optional PyPI
   upload (`publish_pypi=true` with the `pypi` Trusted Publisher environment).
-- `operation=publish-pypi` remains a separate retry path for existing releases.
-  It checks the tag and wheel checksums and issues no GitHub attestations.
-  For attested versions, confirm public verification succeeded before using it.
+- `operation=publish-pypi` checks the candidate against the original tag and
+  verifies the four downloaded wheels and `SHA256SUMS` against that commit's
+  GitHub attestations. The dispatch commit may be newer. Only the verified
+  wheels go to PyPI. A missing or invalid attestation stops the retry.
+  The only checksum-only exceptions are `v0.1.0-alpha.1` through
+  `v0.1.0-alpha.13`, which predate signing. Retries never issue attestations.
+
+Run `python3 .github/tests/test_release.py -v` for the offline workflow checks.
+They use Ruby's YAML parser, Bash, jq and sha256sum. A stub replaces the GitHub
+CLI, so these tests exercise policy and failure handling without signing or
+publishing files.
 
 ### Failure recovery
 
