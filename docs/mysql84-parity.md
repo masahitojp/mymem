@@ -9,8 +9,10 @@ server. The normal wheel tests run independently.
 
 Start in the repository root with a local Docker daemon on a Unix socket,
 CPython 3.11 with OpenSSL 3, and Go 1.26.11. Use a clean checkout and rebuild
-the wheel for each revision. The printed Git SHA identifies the checkout.
-The installed package path helps detect a stale wheel.
+the wheel for each revision. Before starting either server, the test checks
+that the bundled Go host has a clean VCS stamp matching HEAD and that the
+installed Python sources match the checkout. Missing stamps, local edits
+and stale wheels fail this check. Keep the Go toolchain available for `go version -m`.
 
 ```sh
 set -eu
@@ -30,9 +32,11 @@ go test -count=1 -timeout=3m -run '^TestMySQL84(TempTableSpill|ConnectionLimit)$
 Each invocation creates a fresh mymem database and a disposable container
 with a random administrator password and a loopback-only port. It accepts
 no external DSN. The test changes global variables and creates accounts
-only on these instances. The parent removes its container and anonymous
-volumes even on a worker timeout. If the parent is forcibly killed, check
-the printed container name before removing any leftover test instance.
+only on these instances. The parent uses Docker's recorded container ID to remove
+the container and anonymous volumes even on a worker timeout. If cleanup
+also fails, the original failure is retained with a cleanup note.
+If the parent is forcibly killed, check the printed container name before
+removing any leftover test instance.
 The pulled image and temporary build directory remain available for reuse.
 
 ## What a pass means

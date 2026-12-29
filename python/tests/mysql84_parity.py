@@ -8,6 +8,8 @@ import platform
 import secrets
 import signal
 import subprocess
+import sys
+import tempfile
 import time
 
 import mysql.connector as sql
@@ -43,21 +45,32 @@ def reference():
     password = secrets.token_hex(16)
     name = "mymem-parity-" + secrets.token_hex(10)
     print("container", name, flush=True)
-    try:
-        docker("run", "-d", "--rm", "--pull=never", "--name", name,
-               "-p", "127.0.0.1::3306", "-e", "MYSQL_ROOT_PASSWORD", IMAGE,
-               "--max-connections=2", "--temptable-max-mmap=0",
-               env=dict(os.environ, MYSQL_ROOT_PASSWORD=password))
-        port = int(docker("port", name, "3306/tcp").removeprefix("127.0.0.1:"))
-        for _ in range(45):
-            if "port: 3306 " in docker("logs", name):
-                break
-            time.sleep(1)
-        else:
-            raise TimeoutError("reference startup")
-        yield port, password
-    finally:
-        docker("rm", "-f", "-v", name)
+    with tempfile.TemporaryDirectory() as directory:
+        cidfile = Path(directory) / "cid"
+        try:
+            docker("run", "-d", "--pull=never", "--name", name, "--cidfile", str(cidfile),
+                   "-p", "127.0.0.1::3306", "-e", "MYSQL_ROOT_PASSWORD", IMAGE,
+                   "--max-connections=2", "--temptable-max-mmap=0",
+                   env=dict(os.environ, MYSQL_ROOT_PASSWORD=password))
+            cid = cidfile.read_text().strip()
+            port = int(docker("port", cid, "3306/tcp").removeprefix("127.0.0.1:"))
+            for _ in range(45):
+                if "port: 3306 " in docker("logs", cid):
+                    break
+                time.sleep(1)
+            else:
+                raise TimeoutError("reference startup")
+            yield port, password
+        finally:
+            # docker run can fail after creation. Never remove by name on failure.
+            primary = sys.exception()
+            try:
+                if cidfile.exists() and (cid := cidfile.read_text().strip()):
+                    docker("rm", "-f", "-v", cid)
+            except (OSError, subprocess.SubprocessError) as cleanup:
+                if primary is None:
+                    raise
+                primary.add_note(f"Also failed to remove {name}: {cleanup}")
 
 
 def cases(pipe, port, password):
@@ -244,12 +257,30 @@ def run(label, target=None):
             child.join()
 
 
-if __name__ == "__main__":
+def verify_build():
     root = Path(__file__).resolve().parents[2]
-    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
-    print(sha, platform.platform(), sql.__version__, mymem.__file__, flush=True)
     if os.getenv("MYMEM_HOST_BINARY") or sql.__version__ != "26.10.0":
         raise RuntimeError("Use the matching wheel and pinned connector")
+    if subprocess.check_output(["git", "status", "--porcelain"], cwd=root):
+        raise RuntimeError("Run parity checks from a clean checkout")
+    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    package = Path(mymem.__file__).resolve().parent
+    host = package / "_native" / "mymem-host"
+    metadata = subprocess.check_output(["go", "version", "-m", str(host)], text=True)
+    settings = {line.strip() for line in metadata.splitlines()}
+    if not {f"build\tvcs.revision={sha}", "build\tvcs.modified=false"} <= settings:
+        raise RuntimeError(f"Rebuild the wheel from clean HEAD {sha}: host revision mismatch or missing stamp")
+
+    def sources(directory):
+        return {p.relative_to(directory): p.read_bytes() for p in directory.rglob("*.py")}
+
+    if sources(package) != sources(root / "python" / "mymem"):
+        raise RuntimeError("Installed Python sources differ from this checkout")
+    print(sha, platform.platform(), sql.__version__, package, flush=True)
+
+
+if __name__ == "__main__":
+    verify_build()
     local = run("mymem")
     with reference() as target:
         remote = run("mysql", target)
