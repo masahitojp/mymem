@@ -12,6 +12,9 @@ in-memory copy-on-write `BlockMemFS`.
 - **`Live` endpoint**: stable `127.0.0.1` TCP endpoint across `Live.Reset` for
   browser/HTTP/integration test suites.
 
+See the [Go and Python beta compatibility policy](https://github.com/masahitojp/mymem/blob/main/docs/compatibility.md)
+for supported APIs, lifecycle guarantees and migration steps from alpha.
+
 ## Use your application's test account
 
 Pass a disposable username and password to keep the same application settings
