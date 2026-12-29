@@ -39,7 +39,7 @@ func TestServerOptionFlagDisallowedWithSharedAndSnapshotInfo(t *testing.T) {
 	for _, flagArg := range []string{"--shared", "--snapshot-info"} {
 		t.Run(flagArg, func(t *testing.T) {
 			var out bytes.Buffer
-			err := runArgs([]string{flagArg, "--server-option=innodb_snapshot_isolation=OFF"}, &out)
+			err := runArgs([]string{flagArg, "--server-option=local_infile=OFF"}, &out)
 			if err == nil {
 				t.Fatalf("expected error combining %s with --server-option", flagArg)
 			}
@@ -57,11 +57,12 @@ func TestServerOptionFlagValidationAndForwarding(t *testing.T) {
 			args []string
 			sub  string
 		}{
-			{"missing_equals", []string{"--server-option=innodb_snapshot_isolation"}, "expected key=value"},
-			{"duplicate_normalized", []string{"--server-option=innodb_snapshot_isolation=ON", "--server-option=innodb-snapshot-isolation=OFF"}, "duplicate"},
+			{"missing_equals", []string{"--server-option=local_infile"}, "expected key=value"},
+			{"duplicate_normalized", []string{"--server-option=local_infile=ON", "--server-option=local-infile=OFF"}, "duplicate"},
 			{"invalid_limit", []string{"--server-option=max_connections=152"}, "1 to 151"},
+			{"mariadb_only", []string{"--server-option=innodb_snapshot_isolation=OFF"}, "unsupported"},
 			{"unsupported_key", []string{"--server-option=unknown_option=32"}, "unsupported"},
-			{"bad_value", []string{"--server-option=innodb_snapshot_isolation=0"}, "ON or OFF"},
+			{"bad_value", []string{"--server-option=local_infile=0"}, "ON or OFF"},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -86,12 +87,12 @@ func TestServerOptionFlagValidationAndForwarding(t *testing.T) {
 		}
 
 		var out bytes.Buffer
-		err := runArgs([]string{"--server-option=InnoDB-Snapshot-Isolation=off"}, &out)
+		err := runArgs([]string{"--server-option=Local-Infile=off"}, &out)
 		if !errors.Is(err, sentinel) {
 			t.Fatalf("err=%v, want sentinel", err)
 		}
-		if len(got) != 1 || got["innodb_snapshot_isolation"] != "OFF" {
-			t.Fatalf("forwarded ServerOptions=%v, want {innodb_snapshot_isolation: OFF}", got)
+		if len(got) != 1 || got["local_infile"] != "OFF" {
+			t.Fatalf("forwarded ServerOptions=%v, want {local_infile: OFF}", got)
 		}
 	})
 }

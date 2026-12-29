@@ -24,17 +24,17 @@ func TestNormalizeAndRenderMyCnf(t *testing.T) {
 		}
 	})
 
-	t.Run("innodb_snapshot_isolation_valid", func(t *testing.T) {
+	t.Run("local_infile_valid", func(t *testing.T) {
 		cases := []struct {
 			key  string
 			val  string
 			want string
 		}{
-			{"innodb_snapshot_isolation", "OFF", "OFF"},
-			{"innodb_snapshot_isolation", "off", "OFF"},
-			{"innodb-snapshot-isolation", "Off", "OFF"},
-			{"INNODB_SNAPSHOT_ISOLATION", "on", "ON"},
-			{"InnoDB-Snapshot-Isolation", "ON", "ON"},
+			{"local_infile", "OFF", "OFF"},
+			{"local_infile", "off", "OFF"},
+			{"local-infile", "Off", "OFF"},
+			{"LOCAL_INFILE", "on", "ON"},
+			{"Local-Infile", "ON", "ON"},
 		}
 		for _, tc := range cases {
 			in := map[string]string{tc.key: tc.val}
@@ -42,17 +42,17 @@ func TestNormalizeAndRenderMyCnf(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Normalize(%v) err = %v", in, err)
 			}
-			if norm[KeyInnoDBSnapshotIsolation] != tc.want {
+			if norm[KeyLocalInfile] != tc.want {
 				t.Fatalf("Normalize(%v) = %v, want %q", in, norm, tc.want)
 			}
 			// Mutating caller map must not affect normalized output.
 			in[tc.key] = "mutated"
-			if norm[KeyInnoDBSnapshotIsolation] != tc.want {
+			if norm[KeyLocalInfile] != tc.want {
 				t.Fatalf("normalized map mutated via caller map")
 			}
 			cnf := string(RenderMyCnf(norm))
-			wantCnf := "[server]\ninnodb-buffer-pool-load-at-startup=OFF\ninnodb-snapshot-isolation=" + tc.want + "\n" +
-				"[embedded]\ninnodb-buffer-pool-load-at-startup=OFF\ninnodb-snapshot-isolation=" + tc.want + "\n"
+			wantCnf := "[server]\ninnodb-buffer-pool-load-at-startup=OFF\nlocal-infile=" + tc.want + "\n" +
+				"[embedded]\ninnodb-buffer-pool-load-at-startup=OFF\nlocal-infile=" + tc.want + "\n"
 			if cnf != wantCnf {
 				t.Fatalf("RenderMyCnf = %q, want %q", cnf, wantCnf)
 			}
@@ -66,12 +66,12 @@ func TestNormalizeAndRenderMyCnf(t *testing.T) {
 			sub  string
 		}{
 			{"unknown_key", map[string]string{"unknown_option": "100"}, "unsupported"},
-			{"duplicate_normalized_key", map[string]string{"innodb_snapshot_isolation": "ON", "innodb-snapshot-isolation": "OFF"}, "duplicate"},
-			{"bad_value", map[string]string{"innodb_snapshot_isolation": "0"}, "ON or OFF"},
-			{"empty_value", map[string]string{"innodb_snapshot_isolation": ""}, "ON or OFF"},
-			{"value_with_newline", map[string]string{"innodb_snapshot_isolation": "OFF\n[mysqld]"}, "ON or OFF"},
-			{"key_with_space", map[string]string{" innodb_snapshot_isolation": "OFF"}, "invalid"},
-			{"key_with_newline", map[string]string{"innodb_snapshot_isolation\n": "OFF"}, "invalid"},
+			{"duplicate_normalized_key", map[string]string{"local_infile": "ON", "local-infile": "OFF"}, "duplicate"},
+			{"bad_value", map[string]string{"local_infile": "0"}, "ON or OFF"},
+			{"empty_value", map[string]string{"local_infile": ""}, "ON or OFF"},
+			{"value_with_newline", map[string]string{"local_infile": "OFF\n[mysqld]"}, "ON or OFF"},
+			{"key_with_space", map[string]string{" local_infile": "OFF"}, "invalid"},
+			{"key_with_newline", map[string]string{"local_infile\n": "OFF"}, "invalid"},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -86,13 +86,13 @@ func TestNormalizeAndRenderMyCnf(t *testing.T) {
 		if Clone(nil) != nil || Clone(map[string]string{}) != nil {
 			t.Fatalf("Clone empty should return nil")
 		}
-		orig := map[string]string{KeyInnoDBSnapshotIsolation: "OFF"}
+		orig := map[string]string{KeyLocalInfile: "OFF"}
 		cp := Clone(orig)
 		if !maps.Equal(orig, cp) {
 			t.Fatalf("Clone mismatch: %v vs %v", orig, cp)
 		}
-		orig[KeyInnoDBSnapshotIsolation] = "ON"
-		if cp[KeyInnoDBSnapshotIsolation] != "OFF" {
+		orig[KeyLocalInfile] = "ON"
+		if cp[KeyLocalInfile] != "OFF" {
 			t.Fatalf("Clone aliased original map")
 		}
 	})
@@ -101,10 +101,10 @@ func TestNormalizeAndRenderMyCnf(t *testing.T) {
 func TestLocalInfile(t *testing.T) {
 	for _, value := range []string{"ON", "OFF"} {
 		opts, err := Normalize(map[string]string{
-			"LOCAL-INFILE":             strings.ToLower(value),
-			KeyInnoDBSnapshotIsolation: "OFF",
+			"LOCAL-INFILE":    strings.ToLower(value),
+			KeyMaxConnections: "4",
 		})
-		if err != nil || opts[KeyLocalInfile] != value || opts[KeyInnoDBSnapshotIsolation] != "OFF" {
+		if err != nil || opts[KeyLocalInfile] != value || opts[KeyMaxConnections] != "4" {
 			t.Fatalf("unexpected options: %v, %v", opts, err)
 		}
 	}

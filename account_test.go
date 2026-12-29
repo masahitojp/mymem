@@ -349,6 +349,20 @@ func checkLocalInfile(t *testing.T, dsn string, enabled bool, inMemory *Database
 	}
 }
 
+func TestRejectMariaDBSnapshotIsolation(t *testing.T) {
+	for key, value := range map[string]string{"innodb_snapshot_isolation": "ON", "InnoDB-Snapshot-Isolation": "OFF"} {
+		db, err := Start(t.Context(), Options{ServerOptions: map[string]string{key: value}})
+		if db != nil {
+			db.Close()
+			t.Fatalf("accepted %s", key)
+		}
+		var h *HostError
+		if !errors.As(err, &h) || h.Code != "invalid_options" || h.Stage != "startup_options" || h.Closed || !strings.Contains(err.Error(), "unsupported server option") {
+			t.Fatalf("%s: %v", key, err)
+		}
+	}
+}
+
 func TestLocalInfile(t *testing.T) {
 	if testing.Short() {
 		t.Skip("MySQL E2E")
@@ -363,7 +377,7 @@ func TestLocalInfile(t *testing.T) {
 		return db
 	}
 	for _, prewarm := range []int{0, 1} {
-		opts := map[string]string{"local_infile": "ON", "innodb_snapshot_isolation": "OFF", "max_connections": "4"}
+		opts := map[string]string{"local_infile": "ON", "max_connections": "4"}
 		db := start(opts)
 		defer db.Close()
 		opts["local_infile"] = "OFF"
