@@ -202,8 +202,9 @@ that handle and report any cleanup error.
   but capacity depends on the workload. Avoid parsing error messages.
 - **Replacement failed.** Keep traffic paused. Retry reset explicitly or
   close Live and create a new endpoint.
-- **Unusable database.** Check `errors.Is(db.Err(), mymem.ErrUnusable)` in
-  Go or `HostError.code == "unusable"` on a Python exception from `db.status()`.
+- **Unusable database.** In Go, check `errors.Is(db.Err(), mymem.ErrUnusable)`.
+  In Python, wrap `db.status()` in a `try` block and check
+  `exc.code == "unusable"` inside `except mymem.HostError as exc:`.
   Close the failed instance and start or fork another. A client timeout
   alone does not tell you whether the server stopped executing the command.
 
