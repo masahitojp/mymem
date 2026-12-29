@@ -1,0 +1,61 @@
+name: Issue 65 SHA-256 fixture
+on:
+  push:
+    branches: [probe/65-sha256-attestation]
+
+permissions: {}
+
+jobs:
+  probe:
+    if: github.repository == 'masahitojp/mymem' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Check candidate guard and generate only the probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          matches() { [[ "$1" =~ ^[0-9a-f]{64}$ && "$1" == "$GITHUB_SHA" ]]; }
+          if matches 79224b9536d0ae3ef301024541a84b1e4736b169fc4de3ead6faf6d302f2bdf8; then exit 1; fi
+          matches "$GITHUB_SHA"
+          printf 'mymem #65 probe only, no release\ncommit=%s\nrun=%s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" > probe65.txt
+          sha256sum probe65.txt
+          gh version
+      - name: Attest the fixture
+        id: fixture
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: probe65.txt
+          create-storage-record: false
+      - name: Verify source, signer, bytes and discovery
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.fixture.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          workflow="$GITHUB_REPOSITORY/.github/workflows/probe65.yml"
+          verify() {
+            gh attestation verify probe65.txt -R "$GITHUB_REPOSITORY" --source-ref "$GITHUB_REF" --source-digest "$1" --signer-workflow "$2" "${@:3}"
+          }
+          verify "$GITHUB_SHA" "$workflow" --bundle "$BUNDLE" --format json > result.json
+          jq -e --arg sha "$GITHUB_SHA" --arg builder "https://github.com/$workflow@$GITHUB_REF" '
+            .[0].verificationResult |
+            {source:.signature.certificate.sourceRepositoryDigest, signer:.signature.certificate.buildSignerURI,
+             commit:.statement.predicate.buildDefinition.resolvedDependencies[0].digest.gitCommit,
+             builder:.statement.predicate.runDetails.builder.id} |
+            ., (.source==$sha and .commit==$sha and .signer==$builder and .builder==$builder)' result.json
+          reject() {
+            if verify "$1" "$2" --bundle "$BUNDLE"; then echo "unexpected acceptance"; exit 1; fi
+          }
+          reject 79224b9536d0ae3ef301024541a84b1e4736b169fc4de3ead6faf6d302f2bdf8 "$workflow"
+          reject "$GITHUB_SHA" "$GITHUB_REPOSITORY/.github/workflows/release.yml"
+          cp probe65.txt original
+          printf x >> probe65.txt
+          reject "$GITHUB_SHA" "$workflow"
+          mv original probe65.txt
+          verify "$GITHUB_SHA" "$workflow"
