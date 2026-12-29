@@ -45,7 +45,10 @@ Set an explicit limit when a test depends on capacity.
   account. Connection details can contain credentials.
 - Startup, shutdown and per-command timeouts default to 120, 30 and 30 seconds,
   respectively. Go uses zero durations for these defaults. Python takes
-  positive, finite seconds. Use a Go context to bound snapshot and reset calls.
+  positive, finite seconds. In Go, use a context to set a deadline for
+  `Snapshot` or `Live.Reset`. Snapshot sealing and reset cleanup can continue
+  past the deadline. If reset has already committed, cancellation still
+  results in success.
 - Omit `SQLMode` / `sql_mode` to keep the MySQL default. Pass
   `mymem.SQLMode("")` / `sql_mode=""` to clear it. Supported startup server
   options are `local_infile` (default `OFF`) and `max_connections` (1–151,
@@ -59,8 +62,11 @@ Set an explicit limit when a test depends on capacity.
 | Mode | Before capture | After success |
 | --- | --- | --- |
 | Default | Commit or roll back, close physical connections including idle pool sessions, then wait for disconnect. Connected clients cause `busy`. | The source is consumed. |
-| `Rollback` / `rollback=True` | After preflight, the server terminates client sessions and rolls back pending ordinary InnoDB writes. | The source is consumed. Committed data survives. |
-| `KeepDatabase` / `keep_database=True` | Finish transactions, release WRITE locks and stop scheduled work. Commands can wait during capture. | The source and its sessions remain open. Forks start without temporary tables and with empty MEMORY tables. |
+| `Rollback` / `rollback=True` | After preflight, the server terminates client sessions and rolls back pending ordinary InnoDB writes. | The source is consumed. The snapshot preserves committed rows in persistent InnoDB tables. |
+| `KeepDatabase` / `keep_database=True` | Finish transactions, release WRITE locks and stop scheduled work. Commands can wait during capture. | The source and its sessions remain open, retaining temporary tables and MEMORY rows. |
+
+In all three modes, forks start without temporary tables and with empty
+MEMORY tables.
 
 Leave a connection slot for the internal administrator. Resolve prepared XA
 transactions, including detached ones, before capture. A preflight refusal
@@ -99,8 +105,12 @@ Ordinary SQL errors come from the driver. For lifecycle failures, use
 | Busy | `ErrBusy` | `Busy` | Remove the blocker and retry. |
 | Active transaction | `ErrTransactionActive` | `TransactionActive` | Finish the transaction or resolve prepared XA. |
 | Capacity exhausted | `ErrCapacity` | `capacity` | Release the required resource before retrying. |
-| Closed handle | `ErrClosed` | `closed` | Obtain a new handle. |
+| Closed handle | `ErrClosed` | `closed` or `unusable`, depending on the operation | Obtain a new handle. |
 | Instance invalidated | `ErrUnusable` | `unusable` | Close the instance and start or fork a replacement. |
+
+After `db.close()` in Python, `db.status()` raises `HostError` with
+`code="closed"`. Calling `db.connection_info()` raises `HostError` with
+`code="unusable"`. Both errors have `closed=True`.
 
 ### Python test integration
 
