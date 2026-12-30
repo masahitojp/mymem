@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/masahitojp/mymem/internal/host"
 	"github.com/masahitojp/mymem/internal/snapshot"
 )
@@ -23,7 +24,9 @@ func TestKeepDatabaseCommandBoundary(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
-	raw, err := StartMySQL84(ctx, nil, 0, io.Discard, host.StartOptions{TLS: true})
+	raw, err := StartMySQL84(ctx, nil, 0, io.Discard, host.StartOptions{
+		TLS: true, ServerOptions: map[string]string{"local_infile": "ON"},
+	})
 	must(err)
 	s := raw.(*mysql84Service)
 	defer s.Close(ctx)
@@ -39,7 +42,7 @@ func TestKeepDatabaseCommandBoundary(t *testing.T) {
 	c, e := p.Conn(ctx)
 	must(e)
 	defer c.Close()
-	_, e = c.ExecContext(ctx, "CREATE TABLE t(i INT PRIMARY KEY)")
+	_, e = c.ExecContext(ctx, "CREATE TABLE t(i INT PRIMARY KEY) ENGINE=InnoDB")
 	must(e)
 	_, e = c.ExecContext(ctx, "INSERT INTO t VALUES(1)")
 	must(e)
@@ -79,6 +82,8 @@ func TestKeepDatabaseCommandBoundary(t *testing.T) {
 		e error
 	}
 	done := make(chan result, 1)
+	batches := []string{"10\n11\n", "20\n21\n"}
+	uploads := startKeepUploads(t, ctx, s, p, batches)
 	go func() { v, e := s.SnapshotKeep(ctx); done <- result{v, e} }()
 	select {
 	case <-cut:
@@ -86,6 +91,14 @@ func TestKeepDatabaseCommandBoundary(t *testing.T) {
 		t.Fatal(r.e)
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
+	}
+	for range batches {
+		select {
+		case err := <-uploads:
+			must(err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
 	}
 	written := make(chan error, 1)
 	go func() { _, e := stmt.ExecContext(ctx, 3); written <- e }()
@@ -114,16 +127,18 @@ func TestKeepDatabaseCommandBoundary(t *testing.T) {
 	var got string
 	q := "SELECT GROUP_CONCAT(i ORDER BY i) FROM t"
 	must(c.QueryRowContext(ctx, q).Scan(&got))
-	if got != "1,3" {
-		t.Fatal(got)
+	const sourceRows = "1,3,10,11,20,21"
+	const snapshotRows = "1,10,11,20,21"
+	if got != sourceRows {
+		t.Fatalf("source rows = %q, want %q", got, sourceRows)
 	}
 	for i := 0; i < 2; i++ {
 		x, e := StartMySQL84(ctx, r.v, 0, io.Discard, host.StartOptions{TLS: true})
 		must(e)
 		f := pool(x.(*mysql84Service))
 		must(f.QueryRowContext(ctx, q).Scan(&got))
-		if got != "1" {
-			t.Fatal(got)
+		if got != snapshotRows {
+			t.Fatalf("fork %d rows = %q, want %q", i, got, snapshotRows)
 		}
 		_, e = f.ExecContext(ctx, "INSERT INTO t VALUES(4)")
 		must(e)
@@ -131,9 +146,52 @@ func TestKeepDatabaseCommandBoundary(t *testing.T) {
 		must(x.Close(ctx))
 	}
 	must(c.QueryRowContext(ctx, q).Scan(&got))
-	if got != "1,3" {
-		t.Fatal(got)
+	if got != sourceRows {
+		t.Fatalf("source after forks = %q, want %q", got, sourceRows)
 	}
+}
+
+// Exercise Complete in KeepDatabase.tla. Both commands have reached mysqld
+// before SnapshotKeep starts. Withhold their rows until admission closes,
+// so both autocommits must occur during capture, before the filesystem cut.
+func startKeepUploads(t *testing.T, ctx context.Context, s *mysql84Service, p *sql.DB, batches []string) <-chan error {
+	t.Helper()
+	entered := make(chan struct{}, len(batches))
+	results := make(chan error, len(batches))
+	for i, data := range batches {
+		name := fmt.Sprintf("keepComplete%d", i)
+		mysql.RegisterReaderHandler(name, func() io.Reader {
+			entered <- struct{}{}
+			for {
+				s.mu.Lock()
+				capturing, changed := s.keepDone != nil, s.disconnectChange
+				s.mu.Unlock()
+				if capturing {
+					return strings.NewReader(data)
+				}
+				select {
+				case <-changed:
+				case <-ctx.Done():
+					return strings.NewReader("")
+				}
+			}
+		})
+		t.Cleanup(func() { mysql.DeregisterReaderHandler(name) })
+		go func() {
+			_, err := p.ExecContext(ctx, "LOAD DATA LOCAL INFILE 'Reader::"+name+"' INTO TABLE t")
+			results <- err
+		}()
+	}
+	for range batches {
+		select {
+		case <-entered:
+		case err := <-results:
+			t.Fatalf("upload ended before capture: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	return results
 }
 
 func TestKeepDatabaseMyISAMRefusal(t *testing.T) {

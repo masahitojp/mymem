@@ -84,6 +84,7 @@ FlushLogs ==
     /\ phase = "flush" /\ phase' = "ready" /\ logs' = rows
     /\ UNCHANGED <<rows, keys, gate, conflict, image, failed, env>>
 Cut ==
+    /\ Fault # "DisableCut"
     /\ phase = "ready" /\ phase' = "release"
     /\ image' = [contents |-> rows, index |-> keys, durable |-> logs]
     /\ UNCHANGED <<gate, conflict, failed, env, data>>
@@ -117,8 +118,14 @@ Quiescent == phase \in {"preload","flush","ready"} =>
 Consistent == image # Empty =>
     /\ image.contents = image.index /\ image.contents = image.durable
     /\ image.contents \subseteq rows
+\* Compare before Resume allows later source writes.
+Complete == phase = "release" /\ ~failed => image.contents = rows
 NoFailedImage == failed => image = Empty
 Released == phase = "done" => gate = "open"
 Immutable == [][image # Empty => image' = image]_vars
 Progress == <>Finished
+
+\* Reach.cfg asks TLC for a counterexample, separately from Fixed.cfg.
+ReturnedImage == Finished /\ gate = "open" /\ ~failed /\ image.contents # {}
+NoReturnedImage == ~ReturnedImage
 =============================================================================
