@@ -62,6 +62,29 @@ jobs:
         run: |
           python3 -m unittest discover -s python/tests -p 'test_*_unit.py' -v
 
+  keep-database-tlc:
+    name: KeepDatabase TLC
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - *checkout
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Verify TLC 1.8.0 and check KeepDatabase
+        working-directory: docs/formal/keep-database
+        shell: bash
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="${JAVA_HOME_11_X64:?JDK 11 is required}"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          export TLA_JAR="$RUNNER_TEMP/tla2tools.jar"
+          python3 -B fetch_tlc.py "$TLA_JAR"
+          java -version
+          python3 --version
+          python3 -B check_reachability.py --all
+          python3 -B test_reachability.py -v
+
   e2e-linux:
     name: Go & Python wheel E2E (ubuntu-24.04)
     runs-on: ubuntu-24.04
