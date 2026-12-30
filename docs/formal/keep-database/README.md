@@ -15,9 +15,52 @@ fail to start. The source starts with a committed row and a dirty index.
 
 ## Reproduce
 
-From this directory, set `TLA_JAR` to the absolute path of the
-[TLA+ tools v1.8.0 jar](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0)
-(SHA-256 `660e7b331afbf57249801377f8352d12d953c838bf94e1dedd6b4c42bc6766c8`).
+Run the commands in this directory. CI pins the
+[TLA+ tools release](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0)
+and accepts replacement builds under that tag. Each run logs the asset ID
+and SHA-256. The digest comes from the same GitHub release as the jar, so
+this detects transfer errors and mismatched assets but trusts the upstream
+publisher. To reproduce a past run exactly, retain the verified jar and
+compare its SHA-256 with that run's log. A replaced asset may disappear.
+
+### Full CI suite (#79)
+
+The KeepDatabase TLC job in [Check](../../../.github/workflows/check.yml)
+runs independently on pull requests targeting main and pushes to main.
+It uses Ubuntu 24.04, Java 11 and Python 3.12 with a five-minute job limit.
+To fetch the current jar with Python and curl, run:
+
+```bash
+set -euo pipefail
+export TLA_JAR="$(mktemp -d)/tla2tools.jar"
+python3 -B fetch_tlc.py "$TLA_JAR"
+```
+
+The helper reads the public GitHub API without credentials and downloads
+by asset ID. Missing or ambiguous metadata, a digest mismatch, or an API
+failure (including rate limiting) stops the job. There is no fallback to an
+unchecked download. If upstream replaced the asset mid-run, retry the job
+to fetch fresh metadata.
+
+With a verified jar, both commands below run offline:
+
+```sh
+python3 -B check_reachability.py --all
+python3 -B test_reachability.py -v
+```
+
+The first command runs all nine searches. It starts with the four
+[self-test searches](#check-that-a-capture-can-succeed-78), then requires
+the five named violations below. A control that passes, violates a different
+invariant or times out fails the job. The checker also verifies the file
+inventory and the Fault assignment immediately following SPECIFICATION Spec.
+This distinguishes the two defects that both violate Quiescent.
+The second command tests the checker, including modified model copies.
+Expect zero exits and no skipped tests. Download or digest failures stop
+the job before Java runs. For a model failure, inspect the reported config,
+expected result and TLC output.
+
+### Inspect an individual configuration
 
 ```sh
 java -XX:+UseParallelGC -cp "$TLA_JAR" tlc2.TLC -workers 2 -coverage 1 \
@@ -81,7 +124,8 @@ The tests remove a committed row from all three parts of the image and
 require Fixed.cfg to report a Complete violation. They also exercise the
 output classifier and run modified copies with Cut disabled, a different
 invariant violation and a malformed configuration.
-Without `TLA_JAR`, only the classifier tests run.
+Without `TLA_JAR`, the offline download, configuration and classifier tests
+still run, but the real TLC mutation tests are skipped.
 
 For the corresponding guest test, run
 `go test -count=1 -run '^TestKeepDatabaseCommandBoundary$' ./internal/generatedgo`
