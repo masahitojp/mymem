@@ -36,8 +36,17 @@ export TLA_JAR="$(mktemp -d)/tla2tools.jar"
 python3 -B fetch_tlc.py "$TLA_JAR"
 ```
 
-The helper reads the public GitHub API without credentials and downloads
-by asset ID. Missing or ambiguous metadata, a digest mismatch, or an API
+CI passes the read-only `GITHUB_TOKEN` only to the fetch step. Locally the
+helper uses this environment variable if set, or makes anonymous requests
+if unset. Both the release lookup and asset download use the GitHub API.
+An authentication failure stops the fetch without an anonymous retry.
+
+On failure, check the HTTP status and any numeric `X-RateLimit-Limit`,
+`X-RateLimit-Remaining`, `X-RateLimit-Used`, `X-RateLimit-Reset` (Unix
+seconds) and `Retry-After` (seconds) values in the log. A 403 alone
+does not establish that the rate limit was exceeded.
+
+The helper downloads by asset ID. Missing or ambiguous metadata, a digest mismatch, or an API
 failure (including rate limiting) stops the job. There is no fallback to an
 unchecked download. If upstream replaced the asset mid-run, retry the job
 to fetch fresh metadata.
