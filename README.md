@@ -116,6 +116,33 @@ proxy. If no slot opens, TCP clients can still see a disconnect and Go's
 in-memory `DialContext` can return `ErrCapacity`. These attempts never reach
 MySQL and do not increment its rejection counter.
 
+### Diagnose temporary table spills
+
+Performance Schema is off in the bundled guest. To check whether a query
+created internal temporary tables, take two readings on the **same
+connection**. In Go, reserve a `*sql.Conn` with `pool.Conn(ctx)`. In Python,
+reuse one connection and fetch the full result of each statement.
+
+```sql
+SHOW SESSION STATUS LIKE 'Created_tmp_tables';
+SHOW SESSION STATUS LIKE 'Created_tmp_disk_tables';
+
+-- Replace this example with the query under investigation.
+SELECT COUNT(*) FROM (SELECT DISTINCT b FROM tt) AS x;
+
+SHOW SESSION STATUS LIKE 'Created_tmp_tables';
+SHOW SESSION STATUS LIKE 'Created_tmp_disk_tables';
+```
+
+Subtract each first reading from its second reading. For example, if the
+first counter increases by 2 and the second by 0, MySQL recorded two
+internal temporary tables and no disk temporary tables. A positive change
+in the second counter indicates disk temporary table use.
+Run no other SQL on that connection between readings. A pool may route
+separate calls to different sessions, and `SHOW GLOBAL STATUS` includes
+other connections. These counters measure table creations, not bytes.
+They cannot tell you how much guest memory or host RAM the query used.
+
 ### Query deadlines
 
 **Migration:** the previously ignored 30-second default is now enforced.
