@@ -100,6 +100,12 @@ func initColdBaselineLive(ctx context.Context, errmsgSys []byte, stderr io.Write
 		return nil, fmt.Errorf("write init.sql: %w", err)
 	}
 
+	icu, err := mountICU(fsys)
+	if err != nil {
+		return nil, fmt.Errorf("mount ICU for initialization: %w", err)
+	}
+	defer icu.Close()
+
 	initArgs := append(baseMysqldOptions(),
 		"--tls-version=",
 		"--innodb-fast-shutdown=0",
@@ -387,14 +393,19 @@ func StartMySQL84(
 	if err != nil {
 		return nil, fmt.Errorf("mount prepared BlockMemFS datadir: %w", err)
 	}
+	icu, err := mountICU(fsys)
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("mount ICU: %w", err), maps.Close())
+	}
+	closeMounts := func() error { return errors.Join(icu.Close(), maps.Close()) }
 	if err := ctx.Err(); err != nil {
-		_ = maps.Close()
+		_ = closeMounts()
 		return nil, err
 	}
 
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
-		_ = maps.Close()
+		_ = closeMounts()
 		return nil, fmt.Errorf("listen loopback port: %w", err)
 	}
 	port := ln.Addr().(*net.TCPAddr).Port
@@ -447,7 +458,7 @@ func StartMySQL84(
 		_ = ln.Close()
 		_ = bridge.Close()
 		<-svc.acceptDone
-		runErr = errors.Join(runErr, maps.Close())
+		runErr = errors.Join(runErr, closeMounts())
 		svc.mu.Lock()
 		svc.exitErr = runErr
 		if !svc.closed && svc.failure == nil {

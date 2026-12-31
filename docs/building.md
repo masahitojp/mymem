@@ -239,3 +239,22 @@ test process. The mymem package leaves your application's environment unchanged.
 
 The benchmark alternates default and configured runs, waits for ready
 standbys, verifies child identity and reports median and p95 milliseconds.
+
+## ICU regular expressions
+
+The [pinned ICU data](../internal/generatedgo/icu/README.md) lives alongside
+the generated code and survives retranslation. A process builds one immutable
+file tree on first use. Initialization, Start and Fork mount private copy-on-write
+views at `/db/lib/private`, outside the snapshotted datadir. No host ICU
+installation is required.
+
+After refreshing the resources, run these checks from the repository root.
+
+```sh
+go test -count=1 -run ICU ./internal/generatedgo .
+PYTHONPATH=python python3 -m unittest discover -s python/tests -p test_packaging_unit.py
+```
+
+During baseline creation check that MY-013829 is absent. The SQL checks cover
+Unicode word boundaries, grapheme clusters and named characters. A clean
+startup log alone cannot detect a missing dictionary.
