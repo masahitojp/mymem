@@ -1,8 +1,11 @@
 """Unit tests for version consistency and wheel packaging across all v0.1 platforms."""
 from pathlib import Path
+import hashlib
 import importlib.util
+import json
 import tempfile
 import unittest
+import zipfile
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -37,6 +40,18 @@ class TestPackagingUnit(unittest.TestCase):
         self.assertLess(mib, 500.0)
         cv.check_go_mod_requires(REPO_ROOT, None)
 
+    def test_mysql_icu_resources(self) -> None:
+        icu = REPO_ROOT / "internal/generatedgo/icu"
+        mysql = json.loads((REPO_ROOT / "guest/inputs.json").read_text())["mysql"]
+        self.assertIn(mysql["source_commit"], (icu / "README.md").read_text())
+        paths = sorted(p for p in (icu / "icudt77l").rglob("*") if p.is_file())
+        self.assertEqual(len(paths), 42)
+        expected = [
+            f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(icu).as_posix()}"
+            for p in paths
+        ]
+        self.assertEqual((icu / "SHA256SUMS").read_text().splitlines(), expected)
+
     def test_build_wheel_manifests_all_four_platforms(self) -> None:
         bw = _load_script("build_wheel.py")
         self.assertEqual(
@@ -52,6 +67,12 @@ class TestPackagingUnit(unittest.TestCase):
             for plat in sorted(bw.PLATFORMS):
                 whl = bw.build_wheel(REPO_ROOT, plat, out_dir, host_binary=dummy)
                 manifest = bw.verify_wheel(whl, expected_platform=plat)
+                with zipfile.ZipFile(whl) as archive:
+                    notices = next(n for n in archive.namelist() if n.endswith("/licenses/THIRD_PARTY_LICENSES"))
+                    icu = (REPO_ROOT / "internal/generatedgo/icu/LICENSE.txt").read_bytes()
+                    self.assertIn(b"UNICODE LICENSE V3", icu)
+                    self.assertIn(b"Chinese/Japanese Word Break Dictionary Data", icu)
+                    self.assertIn(icu, archive.read(notices))
                 self.assertEqual(manifest["platform"], plat)
                 self.assertEqual(manifest["runtime_kind"], "generated-go")
                 self.assertEqual(len(manifest["guest_sha256"]), 64)

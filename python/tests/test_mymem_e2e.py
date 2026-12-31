@@ -158,11 +158,17 @@ class TestMyMemPythonE2E(unittest.TestCase):
         if not host_binary and not bundled_manifest.is_file():
             self.skipTest("MYMEM_HOST_BINARY is not set and no bundled wheel is installed")
 
+        # Exercise the bundled word-break data through the installed wheel.
+        word_break = (
+            "SELECT REGEXP_LIKE('東京', "
+            "CONCAT('(?w)', CHAR(92 USING utf8mb4) COLLATE utf8mb4_general_ci, 'b東京'))"
+        )
         t0 = time.monotonic()
         with mymem.start(host_binary=host_binary) as db:
             start_ms = (time.monotonic() - t0) * 1000
             info = db.connection_info()
             with _connect(info) as conn:
+                self.assertEqual(conn.query(word_break), [("1",)])
                 version = conn.query("SELECT VERSION()")[0][0]
                 self.assertIsNotNone(version)
                 self.assertTrue(version.startswith("8.4."), f"expected MySQL 8.4.x, got {version!r}")
@@ -180,6 +186,7 @@ class TestMyMemPythonE2E(unittest.TestCase):
                 with snap.fork() as fork1:
                     fork1_ms = (time.monotonic() - t_fork) * 1000
                     with _connect(fork1.connection_info()) as c1:
+                        self.assertEqual(c1.query(word_break), [("1",)])
                         self.assertEqual(c1.query("SELECT id, name FROM items ORDER BY id"), [("1", "seed")])
                         c1.query("INSERT INTO items VALUES (2, 'fork1')")
                         self.assertEqual(
@@ -216,6 +223,7 @@ class TestMyMemPythonE2E(unittest.TestCase):
                     self.assertGreater(live.status()["generation"], gen_before)
 
                     with _connect(live.connection_info()) as cl2:
+                        self.assertEqual(cl2.query(word_break), [("1",)])
                         self.assertEqual(cl2.query("SELECT id, name FROM items ORDER BY id"), [("1", "seed")])
 
                 print(
