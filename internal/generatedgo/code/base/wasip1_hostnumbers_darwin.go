@@ -2,16 +2,10 @@
 
 package base
 
-// Numbers of the operating system (see "the numbers of the operating
-// system" in wasip1_native_posix.go). A family is a kind of number, and a
-// name is the one the number has in C.
-
 import "syscall"
 
-// hostNumbers holds the numbers of darwin that package syscall has on every
-// architecture of darwin, by family and name.
 var hostNumbers = map[int32][]hostNumber{
-	1: { // errno
+	1: {
 		{"E2BIG", int64(syscall.E2BIG)},
 		{"EACCES", int64(syscall.EACCES)},
 		{"EADDRINUSE", int64(syscall.EADDRINUSE)},
@@ -119,7 +113,7 @@ var hostNumbers = map[int32][]hostNumber{
 		{"ERPCMISMATCH", int64(syscall.ERPCMISMATCH)},
 		{"ESHLIBVERS", int64(syscall.ESHLIBVERS)},
 	},
-	2: { // signal
+	2: {
 		{"SIGHUP", int64(syscall.SIGHUP)},
 		{"SIGINT", int64(syscall.SIGINT)},
 		{"SIGQUIT", int64(syscall.SIGQUIT)},
@@ -153,7 +147,7 @@ var hostNumbers = map[int32][]hostNumber{
 		{"SIGEMT", int64(syscall.SIGEMT)},
 		{"SIGINFO", int64(syscall.SIGINFO)},
 	},
-	3: { // open
+	3: {
 		{"O_RDONLY", int64(syscall.O_RDONLY)},
 		{"O_WRONLY", int64(syscall.O_WRONLY)},
 		{"O_RDWR", int64(syscall.O_RDWR)},
@@ -171,24 +165,24 @@ var hostNumbers = map[int32][]hostNumber{
 		{"O_TRUNC", int64(syscall.O_TRUNC)},
 		{"O_CLOEXEC", int64(syscall.O_CLOEXEC)},
 	},
-	5: { // af
+	5: {
 		{"AF_UNSPEC", int64(syscall.AF_UNSPEC)},
 		{"AF_INET", int64(syscall.AF_INET)},
 		{"AF_INET6", int64(syscall.AF_INET6)},
 		{"AF_UNIX", int64(syscall.AF_UNIX)},
 		{"AF_LOCAL", int64(syscall.AF_LOCAL)},
 	},
-	6: { // socktype
+	6: {
 		{"SOCK_STREAM", int64(syscall.SOCK_STREAM)},
 		{"SOCK_DGRAM", int64(syscall.SOCK_DGRAM)},
 		{"SOCK_RAW", int64(syscall.SOCK_RAW)},
 		{"SOCK_SEQPACKET", int64(syscall.SOCK_SEQPACKET)},
 		{"SOCK_RDM", int64(syscall.SOCK_RDM)},
 	},
-	8: { // sol
+	8: {
 		{"SOL_SOCKET", int64(syscall.SOL_SOCKET)},
 	},
-	9: { // so
+	9: {
 		{"SO_ACCEPTCONN", int64(syscall.SO_ACCEPTCONN)},
 		{"SO_BROADCAST", int64(syscall.SO_BROADCAST)},
 		{"SO_DEBUG", int64(syscall.SO_DEBUG)},
@@ -207,7 +201,7 @@ var hostNumbers = map[int32][]hostNumber{
 		{"SO_SNDTIMEO", int64(syscall.SO_SNDTIMEO)},
 		{"SO_TYPE", int64(syscall.SO_TYPE)},
 	},
-	10: { // ip
+	10: {
 		{"IP_ADD_MEMBERSHIP", int64(syscall.IP_ADD_MEMBERSHIP)},
 		{"IP_ADD_SOURCE_MEMBERSHIP", int64(syscall.IP_ADD_SOURCE_MEMBERSHIP)},
 		{"IP_DROP_MEMBERSHIP", int64(syscall.IP_DROP_MEMBERSHIP)},
@@ -223,7 +217,7 @@ var hostNumbers = map[int32][]hostNumber{
 		{"IP_TOS", int64(syscall.IP_TOS)},
 		{"IP_TTL", int64(syscall.IP_TTL)},
 	},
-	11: { // ipv6
+	11: {
 		{"IPV6_JOIN_GROUP", int64(syscall.IPV6_JOIN_GROUP)},
 		{"IPV6_LEAVE_GROUP", int64(syscall.IPV6_LEAVE_GROUP)},
 		{"IPV6_MULTICAST_HOPS", int64(syscall.IPV6_MULTICAST_HOPS)},
@@ -233,11 +227,11 @@ var hostNumbers = map[int32][]hostNumber{
 		{"IPV6_UNICAST_HOPS", int64(syscall.IPV6_UNICAST_HOPS)},
 		{"IPV6_V6ONLY", int64(syscall.IPV6_V6ONLY)},
 	},
-	12: { // tcp
+	12: {
 		{"TCP_MAXSEG", int64(syscall.TCP_MAXSEG)},
 		{"TCP_NODELAY", int64(syscall.TCP_NODELAY)},
 	},
-	13: { // msg
+	13: {
 		{"MSG_PEEK", int64(syscall.MSG_PEEK)},
 		{"MSG_WAITALL", int64(syscall.MSG_WAITALL)},
 		{"MSG_TRUNC", int64(syscall.MSG_TRUNC)},
@@ -247,7 +241,7 @@ var hostNumbers = map[int32][]hostNumber{
 		{"MSG_DONTROUTE", int64(syscall.MSG_DONTROUTE)},
 		{"MSG_CTRUNC", int64(syscall.MSG_CTRUNC)},
 	},
-	20: { // fcntl
+	20: {
 		{"F_DUPFD", int64(syscall.F_DUPFD)},
 		{"F_DUPFD_CLOEXEC", int64(syscall.F_DUPFD_CLOEXEC)},
 		{"F_GETFD", int64(syscall.F_GETFD)},
@@ -260,7 +254,7 @@ var hostNumbers = map[int32][]hostNumber{
 		{"F_GETOWN", int64(syscall.F_GETOWN)},
 		{"F_SETOWN", int64(syscall.F_SETOWN)},
 	},
-	21: { // ioctl
+	21: {
 		{"TIOCEXCL", int64(syscall.TIOCEXCL)},
 		{"TIOCNXCL", int64(syscall.TIOCNXCL)},
 		{"TIOCSCTTY", int64(syscall.TIOCSCTTY)},
@@ -271,7 +265,7 @@ var hostNumbers = map[int32][]hostNumber{
 		{"TIOCSWINSZ", int64(syscall.TIOCSWINSZ)},
 		{"TIOCNOTTY", int64(syscall.TIOCNOTTY)},
 	},
-	23: { // termios
+	23: {
 		{"VEOF", int64(syscall.VEOF)},
 		{"VEOL", int64(syscall.VEOL)},
 		{"VERASE", int64(syscall.VERASE)},
@@ -338,15 +332,12 @@ var hostNumbers = map[int32][]hostNumber{
 	},
 }
 
-// hostNumbersFromHeaders holds the numbers of darwin that package syscall
-// lacks, as the system's C headers define them, by family and name. The
-// architectures of darwin share them.
 var hostNumbersFromHeaders = map[int32][]hostNumber{
-	1: { // errno
+	1: {
 		{"ENOTCAPABLE", 107},
 		{"EQFULL", 106},
 	},
-	4: { // poll
+	4: {
 		{"POLLIN", 1},
 		{"POLLPRI", 2},
 		{"POLLOUT", 4},
@@ -358,16 +349,16 @@ var hostNumbersFromHeaders = map[int32][]hostNumber{
 		{"POLLWRNORM", 4},
 		{"POLLWRBAND", 256},
 	},
-	12: { // tcp
+	12: {
 		{"TCP_FASTOPEN", 261},
 		{"TCP_KEEPCNT", 258},
 		{"TCP_KEEPINTVL", 257},
 		{"TCP_NOTSENT_LOWAT", 513},
 	},
-	13: { // msg
+	13: {
 		{"MSG_NOSIGNAL", 524288},
 	},
-	14: { // ai
+	14: {
 		{"AI_PASSIVE", 1},
 		{"AI_CANONNAME", 2},
 		{"AI_NUMERICHOST", 4},
@@ -376,14 +367,14 @@ var hostNumbersFromHeaders = map[int32][]hostNumber{
 		{"AI_ADDRCONFIG", 1024},
 		{"AI_NUMERICSERV", 4096},
 	},
-	15: { // ni
+	15: {
 		{"NI_NUMERICHOST", 2},
 		{"NI_NUMERICSERV", 8},
 		{"NI_NOFQDN", 1},
 		{"NI_NAMEREQD", 4},
 		{"NI_DGRAM", 16},
 	},
-	16: { // eai
+	16: {
 		{"EAI_AGAIN", 2},
 		{"EAI_BADFLAGS", 3},
 		{"EAI_FAIL", 4},
@@ -397,7 +388,7 @@ var hostNumbersFromHeaders = map[int32][]hostNumber{
 		{"EAI_NODATA", 7},
 		{"EAI_ADDRFAMILY", 1},
 	},
-	17: { // lc
+	17: {
 		{"LC_ALL", 0},
 		{"LC_COLLATE", 1},
 		{"LC_CTYPE", 2},
@@ -406,12 +397,12 @@ var hostNumbersFromHeaders = map[int32][]hostNumber{
 		{"LC_NUMERIC", 4},
 		{"LC_TIME", 5},
 	},
-	18: { // sighow
+	18: {
 		{"SIG_BLOCK", 1},
 		{"SIG_UNBLOCK", 2},
 		{"SIG_SETMASK", 3},
 	},
-	19: { // sa
+	19: {
 		{"SA_NOCLDSTOP", 8},
 		{"SA_NOCLDWAIT", 32},
 		{"SA_NODEFER", 16},
@@ -420,11 +411,11 @@ var hostNumbersFromHeaders = map[int32][]hostNumber{
 		{"SA_SIGINFO", 64},
 		{"SA_ONSTACK", 1},
 	},
-	21: { // ioctl
+	21: {
 		{"FIONREAD", 1074030207},
 		{"FIONBIO", 2147772030},
 	},
-	22: { // langinfo
+	22: {
 		{"ABDAY_1", 14},
 		{"ABDAY_2", 15},
 		{"ABDAY_3", 16},
@@ -483,7 +474,7 @@ var hostNumbersFromHeaders = map[int32][]hostNumber{
 		{"YESEXPR", 52},
 		{"YESSTR", 54},
 	},
-	23: { // termios
+	23: {
 		{"NCCS", 20},
 		{"TCSANOW", 0},
 		{"TCSADRAIN", 1},

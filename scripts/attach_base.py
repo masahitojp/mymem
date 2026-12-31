@@ -225,62 +225,88 @@ def main() -> None:
             raise RuntimeError("unexpected generated Module.M field in base.go")
         text = text.replace(cached_field_before, cached_field_after, 1)
 
-    grow_before = """\t\tm.MemSize.Store(want)
-\t\treturn prev
-\t}
-\tif want <= uint64(cap(m.Memory)) {
+    grow_before = """func MemoryGrow(m *Module, n int32) int32 {
 
-\t\tm.Memory = m.Memory[:want]
-\t\tm.MemSize.Store(want)
-\t\treturn prev
-\t}
+	m.MemMu.Lock()
+	defer m.MemMu.Unlock()
+	cur := m.MemSize.Load()
+	prev := int32(cur >> 16)
+	if n == 0 {
+		return prev
+	}
+	if n < 0 {
+		return -1
+	}
+	want := cur + uint64(n)*65536
+	if want > m.MaxMem {
+		return -1
+	}
+	if want > WasmMemHardCap() {
+		return -1
+	}
+	if m.MemShared {
 
-\tnewCap := uint64(cap(m.Memory)) * 2
-\tif newCap < want {
-\t\tnewCap = want
-\t}
-\tif m.MaxMem != 0 && newCap > m.MaxMem {
-\t\tnewCap = m.MaxMem
-\t}
-\tif newCap > WasmMemHardCap() {
-\t\tnewCap = WasmMemHardCap()
-\t}
-\tgrown := make([]byte, want, newCap)
-\tcopy(grown, m.Memory)
-\tm.Memory = grown
-\tm.MemSize.Store(want)"""
-    grow_after = """\t\tm.MemSize.Store(want)
-\t\tm.CachedMemSize = want
-\t\treturn prev
-\t}
-\tif want <= uint64(cap(m.Memory)) {
+		if want > uint64(len(m.Memory)) {
+			return -1
+		}
+		if m.PrepareMemoryGrow != nil && m.PrepareMemoryGrow(cur, want) != nil {
+			return -1
+		}
+		m.MemSize.Store(want)
+		return prev
+	}
+	if m.MemReserve != nil && want <= uint64(len(m.MemReserve)) {
 
-\t\tm.Memory = m.Memory[:want]
-\t\tm.MemSize.Store(want)
-\t\tm.CachedMemSize = want
-\t\treturn prev
-\t}
+		if err := commitLinearMemory(m.MemReserve, cur, want); err != nil {
 
-\tnewCap := uint64(cap(m.Memory)) * 2
-\tif newCap < want {
-\t\tnewCap = want
-\t}
-\tif m.MaxMem != 0 && newCap > m.MaxMem {
-\t\tnewCap = m.MaxMem
-\t}
-\tif newCap > WasmMemHardCap() {
-\t\tnewCap = WasmMemHardCap()
-\t}
-\tgrown := make([]byte, want, newCap)
-\tcopy(grown, m.Memory)
-\tm.Memory = grown
-\tm.MemSize.Store(want)
-\tm.CachedMemSize = want"""
+			println("wasm2go: memory.grow:", err.Error())
+			return -1
+		}
+		m.Memory = m.MemReserve[:want:want]
+		m.MemSize.Store(want)
+		return prev
+	}
+	if want <= uint64(cap(m.Memory)) {
+
+		m.Memory = m.Memory[:want]
+		m.MemSize.Store(want)
+		return prev
+	}
+
+	newCap := uint64(cap(m.Memory)) * 2
+	if newCap < want {
+		newCap = want
+	}
+	newCap = min(newCap, m.MaxMem, WasmMemHardCap())
+
+	grown, err := AdoptLinearMemory(m, want, newCap)
+	if err != nil {
+
+		println("wasm2go: memory.grow:", err.Error())
+		return -1
+	}
+	copy(grown, m.Memory)
+	m.Memory = grown
+	m.MemSize.Store(want)
+
+	m.M = unsafe.Pointer(unsafe.SliceData(m.Memory))
+	return prev
+}
+"""
+    # Refresh the local cache on all four successful growth paths.
+    grow_after = re.sub(
+        r"(?m)^([ \t]*)m[.]MemSize[.]Store[(]want[)]$",
+        r"\g<0>\n\1m.CachedMemSize = want",
+        grow_before,
+    )
     if grow_after not in text:
         if text.count(grow_before) != 1:
             raise RuntimeError("unexpected generated MemoryGrow MemSize.Store path in base.go")
         text = text.replace(grow_before, grow_after, 1)
 
+    if text.count("m.MemSize.Store(0)") != 1 or text.count(".MemSize.Store(") != 5:
+        raise RuntimeError("unexpected generated MemSize stores")
+    text = text.replace("m.MemSize.Store(0)", "m.MemSize.Store(0)\n\tm.CachedMemSize = 0")
     ea_before = """//go:noinline
 func MemoryEA(m *Module, addr, offset, size uint64) uint64 {
 \tif !MemoryInBounds(m, addr, offset, size) {
@@ -376,9 +402,9 @@ def patch_wasix_find_relpath(code_dir: Path) -> None:
             end = txt.find("\n}\n", m.start())
             body = txt[m.start():end] if end != -1 else txt[m.start():]
             if (
-                "+ int32(-46)" in body
-                and "int32(47)" in body
-                and "= uint16(" in body
+                "+ -46 {" in body
+                and "== 47 {" in body
+                and "= h(" in body
                 and "base.MemoryEA(m, 0," in body
             ):
                 hits.append((path, m))

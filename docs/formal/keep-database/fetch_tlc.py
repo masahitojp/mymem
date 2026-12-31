@@ -2,21 +2,52 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 RELEASES = "https://api.github.com/repos/tlaplus/tlaplus/releases"
 TAG = "v1.8.0"
 
 
+def report_failure(headers):
+    # Redirects can carry signed URLs. Never print raw headers or response bodies.
+    for line in headers.decode("ascii", errors="replace").splitlines():
+        status = re.match(r"HTTP/[\d.]+ (\d{3})\b", line)
+        if status:
+            print(f"TLC HTTP {status[1]}", file=sys.stderr)
+        elif re.fullmatch(r"(?:x-ratelimit-(?:limit|remaining|used|reset)|retry-after):\s*[0-9]+",
+                          line, re.I):
+            print(line, file=sys.stderr)
+
+
 def download(url, accept):
-    return subprocess.check_output([
-        "curl", "--proto", "=https", "--proto-redir", "=https", "-fsSL",
-        "--connect-timeout", "10", "--max-time", "30", "--retry", "2",
-        "--retry-max-time", "60", "-H", f"Accept: {accept}", url,
-    ])
+    if not url.startswith(RELEASES + "/"):
+        raise ValueError("unexpected TLC API URL")
+    env = os.environ.copy()
+    token = env.pop("GITHUB_TOKEN", "")
+    if token and not re.fullmatch(r"[A-Za-z0-9._~+/=-]+", token):
+        raise ValueError("invalid GITHUB_TOKEN")
+    # Keep credentials out of argv and curl's environment. Disable curlrc so
+    # local tracing or --location-trusted cannot expose the header on redirects.
+    headers = f"Accept: {accept}\n"
+    if token:
+        headers += f"Authorization: Bearer {token}\n"
+    with tempfile.TemporaryDirectory() as tmp:
+        response = Path(tmp) / "headers"
+        try:
+            return subprocess.check_output([
+                "curl", "-q", "--proto", "=https", "--proto-redir", "=https", "-fsL",
+                "--connect-timeout", "10", "--max-time", "30", "--retry", "2",
+                "--retry-max-time", "60", "-H", "@-", "--dump-header", str(response), url,
+            ], input=headers.encode("ascii"), env=env)
+        except subprocess.CalledProcessError:
+            if response.exists():
+                report_failure(response.read_bytes())
+            raise
 
 
 def fetch(destination):

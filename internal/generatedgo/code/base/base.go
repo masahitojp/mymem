@@ -21,6 +21,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"sort"
 	"strconv"
@@ -143,6 +144,7 @@ type Module struct {
 	ThreadStart            func(*Module, int32, int32)
 	ForkChild              func(*Module) int32
 	ForkModule             func(m *Module, wasi *WasiStubs, memory []byte, memSize uint64) *Module
+	MemReserve             []byte
 }
 
 func I32(x int32) int32 { return x }
@@ -151,10 +153,12 @@ func I64(x int64) int64 { return x }
 
 // ui32 / ui64 reinterpret a signed integer as its unsigned bit
 // equivalent at runtime. Used for the operands of wasm unsigned
-// comparisons (i32.lt_u etc.) — emitting `uint32(int32(-N))` directly
-// fails Go's compile-time constant rule because the negative typed
-// constant isn't representable in uint32; routing through these
-// function-call boundaries forces runtime conversion.
+// comparisons and shifts (i32.lt_u, i32.shr_u etc.) that may be
+// constant expressions — emitting `uint32(int32(-N))` directly fails
+// Go's compile-time constant rule because the negative typed constant
+// isn't representable in uint32; routing through these function-call
+// boundaries forces runtime conversion. An operand that is never
+// constant is converted with plain uint32 / uint64 instead.
 func Ui32(x int32) uint32 { return uint32(x) }
 
 func Ui64(x int64) uint64 { return uint64(x) }
@@ -204,6 +208,13 @@ func Wasm_trap_memcopy_oob() { panic("wasm: memory.copy out of bounds") }
 
 //go:noinline
 func Wasm_trap_meminit_oob() { panic("wasm: memory.init out of bounds") }
+
+// wasm_trap_memory_oob panics with memoryOutOfBounds: the target of the
+// memory64 access checks, in generated code and in asm (directly, or
+// through the asm bundle's gcasmTrapMemoryOOB).
+//
+//go:noinline
+func Wasm_trap_memory_oob() { panic(memoryOutOfBounds{}) }
 
 func I32_div_s(x, y int32) int32 {
 	if y == -1 && x == math.MinInt32 {
@@ -420,6 +431,144 @@ func MemorySize(m *Module) int32 {
 // with codegen's wasmMemHardCapBytes).
 func WasmMemHardCap() uint64 { return (1 << 32) - (1 << 17) }
 
+// initLinearMemory returns m's linear memory, minBytes long (see
+// adoptLinearMemory). It panics when the host refuses the reservation:
+// running without one would leave guest accesses unconfined.
+func InitLinearMemory(m *Module, minBytes, capBytes uint64) []byte {
+	mem, err := AdoptLinearMemory(m, minBytes, capBytes)
+	if err != nil {
+		panic("wasm2go: " + err.Error())
+	}
+	return mem
+}
+
+// reservationLimit is how far m's memory may grow in the reservation the
+// runtime makes for it: linearMemoryLimit, or where each instance has a
+// limit of its own (linearMemoryInstanceLimit), m's limit, maxMem, which
+// the generated code compares m's memory64 accesses with. The constructor
+// sets maxMem before it allocates the memory.
+func ReservationLimit(m *Module) uint64 {
+	if linearMemoryInstanceLimit {
+		return min(m.MaxMem, linearMemoryLimit)
+	}
+	return linearMemoryLimit
+}
+
+// adoptLinearMemory allocates a linear memory for m: in a guarded reservation
+// where the host supports one (see newLinearMemory), recorded in m.memReserve,
+// and otherwise on the heap with capBytes capacity. The reservation is not Go
+// heap. Its release is tied to m.threads, which m and every wasi-threads agent
+// copy of it share (and which, holding pointers, is never a tiny allocation
+// whose cleanup could be held back by its neighbours), so it is released once
+// none of them is reachable — and a slice of it is valid only while one is.
+func AdoptLinearMemory(m *Module, minBytes, capBytes uint64) ([]byte, error) {
+	if !guardedLinearMemory {
+		return heapLinearMemory(minBytes, capBytes)
+	}
+	mem, reserve, err := newLinearMemory(minBytes, ReservationLimit(m))
+	if err != nil {
+		return nil, err
+	}
+	m.MemReserve = reserve
+	c := runtime.AddCleanup(m.Threads, releaseLinearMemory, reserve)
+	m.Threads.memCleanup = &c
+	return mem, nil
+}
+
+// releaseMemory gives back now the reservation the runtime made for m's
+// memory, instead of when the garbage collector finds the instance
+// unreachable: a reservation is address space, which a process that makes
+// instances faster than it collects them runs out of. The caller vouches
+// that nothing runs the instance's code or touches its memory any more;
+// the instance is left without a memory. A memory the constructor was
+// handed stays its caller's to release, and heap memory the collector's.
+// Once the runtime has made a reservation for m, the memory never moves
+// again, so the reservation is m.memReserve.
+func ReleaseMemory(m *Module) {
+	c := m.Threads.memCleanup
+
+	if c == nil || m.MemReserve == nil {
+		return
+	}
+	c.Stop()
+	m.Threads.memCleanup = nil
+	reserve := m.MemReserve
+	m.Memory, m.MemReserve, m.M = nil, nil, nil
+	m.MemSize.Store(0)
+	m.CachedMemSize = 0
+	releaseLinearMemory(reserve)
+}
+
+// adoptCallerMemory returns the memory a constructor was handed, memSize
+// bytes of which are the guest's, as the instance's memory; shared tells a
+// shared memory, whose slice spans the whole memory handed in.
+//
+// Where memory is not guarded it is taken as it is. A mapping of
+// linearmem's (SharedImage.Memory, MapMemory, ForkMemory) is taken in
+// place: the pages past it fault, and those past memory.size are closed
+// too, so that an access there traps; memory.grow opens them again as far
+// as the mapping reaches (m.memReserve) and moves the memory into a
+// reservation of the instance's own past that, as it moves a Go
+// allocation: a mapping of a file has no file under its reservation's
+// tail. The mapping stays its caller's to release. A shared
+// memory's pages stay open as far as the mapping: other agents use them as
+// memSize grows. Any other memory (a Go allocation) has nothing past it to
+// fault on, so its first memSize bytes are copied into a reservation of the
+// instance's own, which grows as far as the memory handed in; that memory
+// is then no longer the guest's.
+func AdoptCallerMemory(m *Module, memory []byte, memSize uint64, shared bool) []byte {
+	if !guardedLinearMemory {
+		return memory
+	}
+	if reserve, ok := linearMappingReservation(memory); ok {
+		if linearMemoryInstanceLimit {
+
+			m.MaxMem = min(m.MaxMem, uint64(len(reserve))-linearMemoryGuard)
+		}
+		if shared {
+			return memory
+		}
+		if err := decommitLinearMemory(reserve, memSize, uint64(len(memory))); err != nil {
+			panic("wasm2go: " + err.Error())
+		}
+		m.MemReserve = reserve[:len(memory)]
+		return reserve[:memSize:memSize]
+	}
+	if memSize > linearMemoryLimit {
+		panic("wasm2go: memory size exceeds the memory's limit")
+	}
+	open := memSize
+	if shared {
+		open = min(uint64(len(memory)), linearMemoryLimit)
+	}
+	mem, err := AdoptLinearMemory(m, open, uint64(len(memory)))
+	if err != nil {
+		panic("wasm2go: " + err.Error())
+	}
+	copy(mem, memory[:memSize])
+	return mem
+}
+
+// memoryAccessTrap maps a value recovered at an export entry point: a memory
+// fault inside m's guarded linear-memory reservation is a guest out-of-bounds
+// access and becomes the wasm trap, any other fault is a host bug and is
+// re-raised, and every other value passes through unchanged.
+func MemoryAccessTrap(m *Module, r any) any {
+	f, ok := r.(interface{ Addr() uintptr })
+	if !ok {
+		return r
+	}
+	if guardedLinearMemory && uint64(f.Addr()-uintptr(m.M)) < ReservationLimit(m)+linearMemoryGuard {
+		return memoryOutOfBounds{}
+	}
+	panic(r)
+}
+
+// setPanicOnFault is debug.SetPanicOnFault for the generated entry points,
+// which call it without importing runtime/debug next to parameters named
+// after the module's imports.
+func SetPanicOnFault(enabled bool) bool { return debug.SetPanicOnFault(enabled) }
+
 // memoryGrow grows m.memory by n wasm pages (64 KiB each). Returns the
 // previous page count, or -1 if the new size would exceed maxMem or
 // wasmMemHardCap. n may be 0, which simply returns the current size.
@@ -448,7 +597,7 @@ func MemoryGrow(m *Module, n int32) int32 {
 		return -1
 	}
 	want := cur + uint64(n)*65536
-	if m.MaxMem != 0 && want > m.MaxMem {
+	if want > m.MaxMem {
 		return -1
 	}
 	if want > WasmMemHardCap() {
@@ -459,11 +608,21 @@ func MemoryGrow(m *Module, n int32) int32 {
 		if want > uint64(len(m.Memory)) {
 			return -1
 		}
-		if m.PrepareMemoryGrow != nil {
-			if err := m.PrepareMemoryGrow(cur, want); err != nil {
-				return -1
-			}
+		if m.PrepareMemoryGrow != nil && m.PrepareMemoryGrow(cur, want) != nil {
+			return -1
 		}
+		m.MemSize.Store(want)
+		m.CachedMemSize = want
+		return prev
+	}
+	if m.MemReserve != nil && want <= uint64(len(m.MemReserve)) {
+
+		if err := commitLinearMemory(m.MemReserve, cur, want); err != nil {
+
+			println("wasm2go: memory.grow:", err.Error())
+			return -1
+		}
+		m.Memory = m.MemReserve[:want:want]
 		m.MemSize.Store(want)
 		m.CachedMemSize = want
 		return prev
@@ -480,13 +639,14 @@ func MemoryGrow(m *Module, n int32) int32 {
 	if newCap < want {
 		newCap = want
 	}
-	if m.MaxMem != 0 && newCap > m.MaxMem {
-		newCap = m.MaxMem
+	newCap = min(newCap, m.MaxMem, WasmMemHardCap())
+
+	grown, err := AdoptLinearMemory(m, want, newCap)
+	if err != nil {
+
+		println("wasm2go: memory.grow:", err.Error())
+		return -1
 	}
-	if newCap > WasmMemHardCap() {
-		newCap = WasmMemHardCap()
-	}
-	grown := make([]byte, want, newCap)
 	copy(grown, m.Memory)
 	m.Memory = grown
 	m.MemSize.Store(want)
@@ -710,6 +870,27 @@ func DataDrop(m *Module, seg int) {
 	m.DataSegs[seg] = nil
 }
 
+// freshPagesMin is the least zero fill that fillZero hands back to the OS
+// instead of writing: below it, the system call and the page faults that
+// bring the pages back cost more than the writes they save. A function, as
+// the helpers a module uses are taken with the functions they call.
+func FreshPagesMin() int { return 1 << 20 }
+
+// fillZero writes zeros over b, a part of m's memory. Writing a zero still
+// gives the page memory of its own, so a large fill over a reservation the
+// runtime made for m (private, anonymous memory) replaces its whole pages
+// with fresh ones instead (zeroLinearPages): they read as zero and hold no
+// memory until the guest touches them again. A start function that zeroes
+// a large bss, for instance, then costs nothing. A shared memory is always
+// written: the other agents use its pages while they would be replaced.
+func FillZero(m *Module, b []byte) {
+	if len(b) >= FreshPagesMin() && !m.MemShared && m.Threads != nil &&
+		m.Threads.memCleanup != nil && zeroLinearPages(b) {
+		return
+	}
+	clear(b)
+}
+
 func MemoryFill(m *Module, dst int32, val int32, n int32) {
 	end := uint64(uint32(dst)) + uint64(uint32(n))
 	if end > m.MemSize.Load() {
@@ -718,13 +899,12 @@ func MemoryFill(m *Module, dst int32, val int32, n int32) {
 	if n == 0 {
 		return
 	}
+
 	b := m.Memory[uint32(dst):uint32(end)]
 	v := byte(val)
 
 	if v == 0 {
-		for k := range b {
-			b[k] = 0
-		}
+		FillZero(m, b)
 		return
 	}
 	b[0] = v
@@ -742,6 +922,7 @@ func MemoryCopy(m *Module, dst int32, src int32, n int32) {
 	if n == 0 {
 		return
 	}
+
 	copy(m.Memory[uint32(dst):uint32(dstEnd)], m.Memory[uint32(src):uint32(srcEnd)])
 }
 
@@ -845,33 +1026,18 @@ func AtomicPtr32At(m *Module, ea uint64) *uint32 {
 	return (*uint32)(unsafe.Add(m.M, uintptr(ea)))
 }
 
-//go:noinline
-func AtomicPtr64At(m *Module, ea uint64) *uint64 {
-	return (*uint64)(unsafe.Add(m.M, uintptr(ea)))
-}
-
 // atomicsContended reports whether more than the main agent can touch the
-// memory — i.e. at least one wasi thread has been spawned. Until that happens
-// the engine's own atomic ops (interrupt-flag reads, GC bookkeeping) have no
-// peer to race, so store/RMW helpers take an ordinary read-modify-write
-// instead of a LOCKed one. The 0->1 transition happens inside threadSpawn on
-// the sole agent, and the `go` statement that starts the child publishes
-// every prior non-atomic write to it, so the fast path is race-free.
+// memory: a wasi thread has been spawned, or the host has joined an instance
+// of its own to m's (JoinAgent, which takes a thread ID for it). Until that
+// happens the engine's own atomic ops (interrupt-flag reads, GC bookkeeping)
+// have no peer to race, so store/RMW helpers take an ordinary
+// read-modify-write instead of a LOCKed one. The 0->1 transition happens on
+// the sole agent (inside threadSpawn, or in the JoinAgent the host makes
+// before the joined instance runs), and the `go` statement that starts the
+// other agent publishes every prior non-atomic write to it, so the fast path
+// is race-free.
 func AtomicsContended(m *Module) bool {
 	return m.Threads != nil && m.Threads.nextTID.Load() != 0
-}
-
-// memBound is always guest-visible logical size in mariamem.
-func MemBound(m *Module) uint64 { return m.MemSize.Load() }
-
-// forceContendedAtomics is used by deterministic host-side Wait fixtures.
-func ForceContendedAtomics(m *Module) {
-	if m.Threads == nil {
-		m.Threads = &ThreadPool{}
-	}
-	if m.Threads.nextTID.Load() == 0 {
-		m.Threads.nextTID.Store(1)
-	}
 }
 
 // atomicSubword32 runs op on the byte lanes [shift, shift+bits) of the
@@ -900,38 +1066,6 @@ func AtomicSubword32(m *Module, ea uint64, bits uint, op func(old uint32) uint32
 }
 
 //go:noinline
-func AtomicRmw32At(m *Module, ea uint64, op func(old uint32) uint32) int32 {
-	p := AtomicPtr32At(m, ea)
-	if !AtomicsContended(m) {
-		cur := *p
-		*p = op(cur)
-		return int32(cur)
-	}
-	for {
-		cur := atomic.LoadUint32(p)
-		if atomic.CompareAndSwapUint32(p, cur, op(cur)) {
-			return int32(cur)
-		}
-	}
-}
-
-//go:noinline
-func AtomicRmw64At(m *Module, ea uint64, op func(old uint64) uint64) int64 {
-	p := AtomicPtr64At(m, ea)
-	if !AtomicsContended(m) {
-		cur := *p
-		*p = op(cur)
-		return int64(cur)
-	}
-	for {
-		cur := atomic.LoadUint64(p)
-		if atomic.CompareAndSwapUint64(p, cur, op(cur)) {
-			return int64(cur)
-		}
-	}
-}
-
-//go:noinline
 func AtomicRmwAdd32At(m *Module, ea uint64, v int32) int32 {
 	p := AtomicPtr32At(m, ea)
 	if !AtomicsContended(m) {
@@ -940,17 +1074,6 @@ func AtomicRmwAdd32At(m *Module, ea uint64, v int32) int32 {
 		return int32(old)
 	}
 	return int32(atomic.AddUint32(p, uint32(v)) - uint32(v))
-}
-
-//go:noinline
-func AtomicRmwSub32At(m *Module, ea uint64, v int32) int32 {
-	p := AtomicPtr32At(m, ea)
-	if !AtomicsContended(m) {
-		old := *p
-		*p = old - uint32(v)
-		return int32(old)
-	}
-	return int32(atomic.AddUint32(p, -uint32(v)) + uint32(v))
 }
 
 //go:noinline
@@ -964,66 +1087,100 @@ func AtomicRmwXchg32At(m *Module, ea uint64, v int32) int32 {
 	return int32(atomic.SwapUint32(p, uint32(v)))
 }
 
-//go:noinline
-func AtomicRmwCmpxchg32At(m *Module, ea uint64, expected, replacement int32) int32 {
-	p := AtomicPtr32At(m, ea)
-	if !AtomicsContended(m) {
-		cur := *p
-		if cur == uint32(expected) {
-			*p = uint32(replacement)
-		}
-		return int32(cur)
-	}
+func AtomicRmwAddU32(p *uint32, v uint32) uint32 { return atomic.AddUint32(p, v) - v }
+
+func AtomicRmwSubU32(p *uint32, v uint32) uint32 { return atomic.AddUint32(p, -v) + v }
+
+func AtomicRmwOrU32(p *uint32, v uint32) uint32 { return atomic.OrUint32(p, v) }
+
+func AtomicRmwXchgU32(p *uint32, v uint32) uint32 { return atomic.SwapUint32(p, v) }
+
+func AtomicRmwXorU32(p *uint32, v uint32) uint32 {
 	for {
 		cur := atomic.LoadUint32(p)
-		if cur != uint32(expected) {
-			return int32(cur)
-		}
-		if atomic.CompareAndSwapUint32(p, cur, uint32(replacement)) {
-			return int32(cur)
+		if atomic.CompareAndSwapUint32(p, cur, cur^v) {
+			return cur
 		}
 	}
 }
 
-//go:noinline
-func AtomicRmwAdd64At(m *Module, ea uint64, v int64) int64 {
-	p := AtomicPtr64At(m, ea)
-	if !AtomicsContended(m) {
-		old := *p
-		*p = old + uint64(v)
-		return int64(old)
-	}
-	return int64(atomic.AddUint64(p, uint64(v)) - uint64(v))
-}
-
-//go:noinline
-func AtomicRmwSub64At(m *Module, ea uint64, v int64) int64 {
-	p := AtomicPtr64At(m, ea)
-	if !AtomicsContended(m) {
-		old := *p
-		*p = old - uint64(v)
-		return int64(old)
-	}
-	return int64(atomic.AddUint64(p, -uint64(v)) + uint64(v))
-}
-
-//go:noinline
-func AtomicRmwCmpxchg64At(m *Module, ea uint64, expected, replacement int64) int64 {
-	p := AtomicPtr64At(m, ea)
-	if !AtomicsContended(m) {
-		cur := *p
-		if cur == uint64(expected) {
-			*p = uint64(replacement)
+// atomicRmwCmpxchgU32 stores replacement if *p is expected and returns what
+// *p held: a value it read that differs from expected, or expected once its
+// swap took place.
+func AtomicRmwCmpxchgU32(p *uint32, expected, replacement uint32) uint32 {
+	for {
+		cur := atomic.LoadUint32(p)
+		if cur != expected || atomic.CompareAndSwapUint32(p, cur, replacement) {
+			return cur
 		}
-		return int64(cur)
 	}
+}
+
+func AtomicRmwAddU64(p *uint64, v uint64) uint64 { return atomic.AddUint64(p, v) - v }
+
+func AtomicRmwSubU64(p *uint64, v uint64) uint64 { return atomic.AddUint64(p, -v) + v }
+
+func AtomicRmwOrU64(p *uint64, v uint64) uint64 { return atomic.OrUint64(p, v) }
+
+// atomicRmwCmpxchgU64 is atomicRmwCmpxchgU32 on 64 bits.
+func AtomicRmwCmpxchgU64(p *uint64, expected, replacement uint64) uint64 {
 	for {
 		cur := atomic.LoadUint64(p)
-		if cur != uint64(expected) {
-			return int64(cur)
+		if cur != expected || atomic.CompareAndSwapUint64(p, cur, replacement) {
+			return cur
 		}
-		if atomic.CompareAndSwapUint64(p, cur, uint64(replacement)) {
-			return int64(cur)
+	}
+}
+
+// atomicLane returns the word holding the lane of the given mask at p and
+// the lane's shift in it. The word is the aligned one holding p, except for
+// a 16-bit lane at 3 mod 4, which the aligned word does not hold whole: that
+// lane gets the misaligned word ending with it (2 bytes before p). A
+// misaligned lane is not trapped, as a misaligned full-width inline atomic
+// is not; the word holding it is accessed as one where the hardware allows
+// it (amd64, arm64 with LSE2) and faults where it does not. Either word ends
+// within the lane or is aligned, so no access reaches past the lane's last
+// byte into a word that memory.size does not cover. The linear memory starts
+// at an address aligned to at least 8 bytes, so p's low bits are the
+// effective address's.
+func AtomicLane(p unsafe.Pointer, mask uint32) (*uint32, uint32) {
+	a := uintptr(p) & 3
+	off := a - (a+uintptr(mask>>15))>>2
+	return (*uint32)(unsafe.Add(p, -off)), uint32(off) * 8
+}
+
+func AtomicRmwAddLane(p unsafe.Pointer, mask, v uint32) uint32 {
+	word, shift := AtomicLane(p, mask)
+	for {
+		cur := atomic.LoadUint32(word)
+		lane := (cur >> shift) & mask
+		if atomic.CompareAndSwapUint32(word, cur, cur^((lane^(lane+v))&mask)<<shift) {
+			return lane
+		}
+	}
+}
+
+func AtomicRmwXchgLane(p unsafe.Pointer, mask, v uint32) uint32 {
+	word, shift := AtomicLane(p, mask)
+	for {
+		cur := atomic.LoadUint32(word)
+		lane := (cur >> shift) & mask
+		if atomic.CompareAndSwapUint32(word, cur, cur^((lane^v)&mask)<<shift) {
+			return lane
+		}
+	}
+}
+
+// atomicRmwCmpxchgLane is the compare-exchange of the lane at p: expected
+// and replacement are wrapped to the lane's width, as the wasm instruction
+// wraps them.
+func AtomicRmwCmpxchgLane(p unsafe.Pointer, mask, expected, replacement uint32) uint32 {
+	word, shift := AtomicLane(p, mask)
+	for {
+		cur := atomic.LoadUint32(word)
+		lane := (cur >> shift) & mask
+		if lane != expected&mask || atomic.CompareAndSwapUint32(word, cur, cur^((lane^replacement)&mask)<<shift) {
+			return lane
 		}
 	}
 }
@@ -1118,93 +1275,6 @@ func AtomicLoad64_32u(m *Module, addr int32, offset int32) int64 {
 func AtomicStore32_8(m *Module, addr int32, offset int32, v int32) int32 {
 	AtomicSubword32(m, AtomicEA(m, addr, offset, 1), 8, func(uint32) uint32 { return uint32(v) })
 	return 0
-}
-
-//go:noinline
-func AtomicRmwAdd32(m *Module, addr, offset, v int32) int32 {
-	return AtomicRmwAdd32At(m, AtomicEA(m, addr, offset, 4), v)
-}
-
-//go:noinline
-func AtomicRmwSub32(m *Module, addr, offset, v int32) int32 {
-	return AtomicRmwSub32At(m, AtomicEA(m, addr, offset, 4), v)
-}
-
-//go:noinline
-func AtomicRmwOr32(m *Module, addr, offset, v int32) int32 {
-	return AtomicRmw32At(m, AtomicEA(m, addr, offset, 4), func(o uint32) uint32 { return o | uint32(v) })
-}
-
-//go:noinline
-func AtomicRmwXor32(m *Module, addr, offset, v int32) int32 {
-	return AtomicRmw32At(m, AtomicEA(m, addr, offset, 4), func(o uint32) uint32 { return o ^ uint32(v) })
-}
-
-//go:noinline
-func AtomicRmwXchg32(m *Module, addr, offset, v int32) int32 {
-	return AtomicRmwXchg32At(m, AtomicEA(m, addr, offset, 4), v)
-}
-
-//go:noinline
-func AtomicRmwCmpxchg32(m *Module, addr, offset, expected, replacement int32) int32 {
-	return AtomicRmwCmpxchg32At(m, AtomicEA(m, addr, offset, 4), expected, replacement)
-}
-
-//go:noinline
-func AtomicRmwAdd64(m *Module, addr, offset int32, v int64) int64 {
-	return AtomicRmwAdd64At(m, AtomicEA(m, addr, offset, 8), v)
-}
-
-//go:noinline
-func AtomicRmwSub64(m *Module, addr, offset int32, v int64) int64 {
-	return AtomicRmwSub64At(m, AtomicEA(m, addr, offset, 8), v)
-}
-
-//go:noinline
-func AtomicRmwOr64(m *Module, addr, offset int32, v int64) int64 {
-	return AtomicRmw64At(m, AtomicEA(m, addr, offset, 8), func(o uint64) uint64 { return o | uint64(v) })
-}
-
-//go:noinline
-func AtomicRmwCmpxchg64(m *Module, addr, offset int32, expected, replacement int64) int64 {
-	return AtomicRmwCmpxchg64At(m, AtomicEA(m, addr, offset, 8), expected, replacement)
-}
-
-//go:noinline
-func AtomicRmwAdd32_16u(m *Module, addr, offset, v int32) int32 {
-	return int32(AtomicSubword32(m, AtomicEA(m, addr, offset, 2), 16, func(o uint32) uint32 { return o + uint32(v) }))
-}
-
-//go:noinline
-func AtomicRmwXchg32_8u(m *Module, addr, offset, v int32) int32 {
-	return int32(AtomicSubword32(m, AtomicEA(m, addr, offset, 1), 8, func(uint32) uint32 { return uint32(v) }))
-}
-
-// atomicCmpxchgSubword is the compare-exchange counterpart of
-// atomicSubword32: CAS on the byte lanes [shift, shift+bits) of the aligned
-// 32-bit word containing the checked effective address ea.
-//
-//go:noinline
-func AtomicCmpxchgSubword(m *Module, ea uint64, bits uint, expected, replacement uint32) uint32 {
-	word := (*uint32)(unsafe.Pointer(&m.Memory[ea&^3]))
-	shift := uint(ea&3) * 8
-	mask := uint32(1)<<bits - 1
-	for {
-		cur := atomic.LoadUint32(word)
-		lane := (cur >> shift) & mask
-		if lane != expected&mask {
-			return lane
-		}
-		next := (cur &^ (mask << shift)) | ((replacement & mask) << shift)
-		if atomic.CompareAndSwapUint32(word, cur, next) {
-			return lane
-		}
-	}
-}
-
-//go:noinline
-func AtomicRmwCmpxchg32_8u(m *Module, addr, offset, expected, replacement int32) int32 {
-	return int32(AtomicCmpxchgSubword(m, AtomicEA(m, addr, offset, 1), 8, uint32(expected), uint32(replacement)))
 }
 
 // AtomicFence orders all agents of this instance on one atomic word.
@@ -1310,12 +1380,7 @@ func AtomicWait(m *Module, ea uint64, timeout int64, stillEqual func() bool) int
 		m.Threads.endIfStopped()
 		return 0
 	}
-	// +1ms: a guest measures its own wait with millisecond-granularity clocks
-	// (test262 asserts lapse >= timeout), so a timer that fires at exactly the
-	// requested nanosecond can look EARLY once both ends truncate. Late by a
-	// millisecond is spec-legal; early is not.
-	// Saturate the clock-granularity allowance at Go's positive duration
-	// limit. A requested positive timeout must never wrap into an expired timer.
+
 	const maxWait = time.Duration(1<<63 - 1)
 	duration := time.Duration(timeout)
 	if duration > maxWait-time.Millisecond {
@@ -1338,6 +1403,32 @@ func AtomicWait(m *Module, ea uint64, timeout int64, stillEqual func() bool) int
 	}
 }
 
+// ----- wasi-threads ---------------------------------------------------------
+//
+// A wasm thread is a goroutine. wasi_thread_spawn hands the guest a TID and
+// starts wasi_thread_start(tid, arg) — the entry wasi-libc exports — on a
+// fresh goroutine; that entry sets up the thread's stack and TLS INSIDE
+// linear memory (the guest allocated them before spawning), so the Go side
+// owns nothing but the goroutine. Growth cannot relocate a shared memory
+// (see memoryGrow), so every agent's cached m.M stays valid for its lifetime.
+//
+// threadPool stays deliberately small: a TID counter, a WaitGroup so a host
+// can await quiescence, and the wait/notify parking lot — whose map is only
+// allocated if an agent actually blocks.
+//
+// memBound returns the guest-visible logical memory size in bytes.
+func MemBound(m *Module) uint64 { return m.MemSize.Load() }
+
+// forceContendedAtomics is used by deterministic host-side Wait fixtures.
+func ForceContendedAtomics(m *Module) {
+	if m.Threads == nil {
+		m.Threads = &ThreadPool{}
+	}
+	if m.Threads.nextTID.Load() == 0 {
+		m.Threads.nextTID.Store(1)
+	}
+}
+
 // stopAgents ends the waits of m's agents on its memory with end, the end of
 // the instance (threadPool.stop). The WASI host calls it when the instance
 // ends.
@@ -1357,10 +1448,7 @@ func OnAgentEnd(m *Module, ended func(agent *Module)) {
 //
 //go:noinline
 func ThreadLaunch(m *Module, body func(child *Module, tid int32)) int32 {
-	// wasi.thread-spawn reserves zero and the upper three ID bits. Reject
-	// exhaustion before adding a worker or starting it; failed spawn must
-	// not race the guest's allocation cleanup. Never recycle IDs or reset
-	// the contention marker after workers finish.
+
 	var tid int32
 	for {
 		previous := m.Threads.nextTID.Load()
@@ -1382,12 +1470,15 @@ func ThreadLaunch(m *Module, body func(child *Module, tid int32)) int32 {
 		defer SpinAgentsAdd(-1)
 		defer m.Threads.agentEnded(child)
 
+		debug.SetPanicOnFault(true)
+
 		defer func() {
 			if r := recover(); r != nil {
 				if _, ended := r.(interface{ endsInstance() }); ended {
 
 					return
 				}
+				r = MemoryAccessTrap(child, r)
 				m.Threads.trapMu.Lock()
 				if m.Threads.trap == nil {
 					m.Threads.trap = r
@@ -1420,6 +1511,67 @@ func ThreadSpawn(m *Module, arg int32) int32 {
 	return ThreadLaunch(m, func(child *Module, tid int32) { start(child, tid, arg) })
 }
 
+// EndAgents ends the waits on m's memory, as the end of the instance does
+// (its WASI host's proc_exit): every memory.atomic.wait of an agent of m's
+// instance, parked or to come, panics with end, which the host recovers where
+// it runs the agent, and every WaitNotify of the host's is notified. The first
+// end is the one.
+func EndAgents(m *Module, end any) { m.Threads.stop(end) }
+
+// WaitNotify parks a wait of the host's on the address ea of m's memory, as
+// memory.atomic.wait parks an agent's wait there: a memory.atomic.notify of ea
+// by an agent of m's instance, or a Notify of ea, that wakes it closes
+// notified, as does the end of the instance (EndAgents). withdraw takes the
+// wait back unless it was woken, and reports whether it was (called again, it
+// reports the same). A host that waits
+// for an agent's notify together with events of its own parks first, then
+// reads what the agents notify about, and then waits on notified with its
+// events, so that no notify between its reading and its wait is lost. ea must
+// be an address of the memory, which the host's wait does not read.
+func WaitNotify(m *Module, ea uint64) (notified <-chan struct{}, withdraw func() bool) {
+	ch := make(chan struct{})
+	p := m.Threads
+	p.parkMu.Lock()
+	if p.end != nil {
+		p.parkMu.Unlock()
+		close(ch)
+		return ch, func() bool { return true }
+	}
+	if p.parked == nil {
+		p.parked = make(map[uint64][]chan struct{})
+	}
+	p.parked[ea] = append(p.parked[ea], ch)
+	p.parkMu.Unlock()
+	withdrawn := false
+	return ch, func() bool {
+		p.parkMu.Lock()
+		defer p.parkMu.Unlock()
+		if withdrawn {
+			return false
+		}
+		waiters := p.parked[ea]
+		for i, c := range waiters {
+			if c == ch {
+				p.parked[ea] = append(waiters[:i], waiters[i+1:]...)
+				if len(p.parked[ea]) == 0 {
+					delete(p.parked, ea)
+				}
+				withdrawn = true
+				return false
+			}
+		}
+		return true
+	}
+}
+
+// Notify wakes up to count waits on the address ea of m's memory, the agents'
+// memory.atomic.wait and the host's WaitNotify, as memory.atomic.notify does
+// (a negative count wakes every one), and reports how many it woke. (An
+// instance with no other agent, no wasi thread and none joined, traps a
+// memory.atomic.wait without a timeout as a deadlock before it parks: a notify
+// of the host's alone does not keep it waiting.)
+func Notify(m *Module, ea uint64, count int32) int32 { return m.Threads.wake(ea, count) }
+
 var spinRelaxColdCalls uint32
 var spinAgents int32
 var spinOversubscribed uint32
@@ -1437,17 +1589,20 @@ type ThreadPool struct {
 
 	parkMu sync.Mutex
 	parked map[uint64][]chan struct{}
-	// end is what the instance ended with once it has (stop): the waits on
-	// its memory end with it. Guarded by parkMu.
+
 	end any
-	// ended is told of each agent whose goroutine has returned
-	// (onAgentEnd). Guarded by parkMu.
+
 	ended func(agent *Module)
-	// parkedHook, when not nil, is told the address of each wait once it is
-	// parked: a test's notice that a waiter is there to be released.
+
 	parkedHook chan<- uint64
+
+	memCleanup *runtime.Cleanup
 }
 
+// stop ends the waits of the agents on the memory once the instance has
+// ended with end, the panic value its threads unwind with: every parked
+// waiter is released, and a wait that is released or begins from then on
+// panics with end. The first end is the one.
 // WaitThreads joins all launched agents and returns the first worker panic.
 // Call only after the root has stopped launching workers. Retaining the panic
 // makes repeated joins observe failure rather than turn it into success.
@@ -1459,10 +1614,6 @@ func (p *ThreadPool) WaitThreads() any {
 	return p.trap
 }
 
-// stop ends the waits of the agents on the memory once the instance has
-// ended with end, the panic value its threads unwind with: every parked
-// waiter is released, and a wait that is released or begins from then on
-// panics with end. The first end is the one.
 func (p *ThreadPool) stop(end any) {
 	p.parkMu.Lock()
 	defer p.parkMu.Unlock()
@@ -1478,7 +1629,6 @@ func (p *ThreadPool) stop(end any) {
 	p.parked = nil
 }
 
-// endIfStopped panics with the end of the instance once it has ended (stop).
 func (p *ThreadPool) endIfStopped() {
 	p.parkMu.Lock()
 	end := p.end
@@ -1488,8 +1638,6 @@ func (p *ThreadPool) endIfStopped() {
 	}
 }
 
-// agentEnded tells the ended of onAgentEnd, if any, of agent, whose goroutine
-// is returning.
 func (p *ThreadPool) agentEnded(agent *Module) {
 	p.parkMu.Lock()
 	ended := p.ended
@@ -1499,7 +1647,6 @@ func (p *ThreadPool) agentEnded(agent *Module) {
 	}
 }
 
-// wake releases up to count waiters on ea and reports how many it woke.
 func (p *ThreadPool) wake(ea uint64, count int32) int32 {
 	p.parkMu.Lock()
 	defer p.parkMu.Unlock()
@@ -1518,6 +1665,11 @@ func (p *ThreadPool) wake(ea uint64, count int32) int32 {
 	}
 	return n
 }
+
+type memoryOutOfBounds struct{}
+type MemoryOutOfBounds = memoryOutOfBounds
+
+func (memoryOutOfBounds) Error() string { return "wasm: memory access out of bounds" }
 
 // SaveGlobals returns the module's mutable globals, in a form that can be handed back
 // to RestoreGlobals. It is how a snapshot of an instance captures the state that does not
@@ -1567,10 +1719,6 @@ func (e *WasiSignalError) Error() string {
 	return "wasi: terminated by signal " + strconv.Itoa(int(e.Signal))
 }
 
-// endsInstance marks WasiExitError and WasiSignalError as the ends of the
-// whole instance: a thread of the guest that unwinds with one ends quietly
-// (threadLaunch), for the instance's other threads end with it
-// (WasiStubs.stop).
 func (e *WasiExitError) endsInstance() {}
 
 func (e *WasiSignalError) endsInstance() {}
@@ -1739,25 +1887,16 @@ type ChtimesFile interface {
 	Chtimes(atime, mtime time.Time) error
 }
 
-// fileStat is what POSIX stat reports about a file beyond os.FileInfo. A
-// backend's FileInfo carries it as its Sys value: the in-memory backend as a
-// *fileStat, a backend on the host filesystem as whatever the os package
-// provides, which fileStatOf reads through the platform companion.
 type fileStat struct {
 	dev, ino, nlink uint64
 	uid, gid        uint32
 	atime, ctime    time.Time
-	// rdev is the device a character or block special file stands for,
-	// blksize the preferred block size for I/O on the file (0: the backend
-	// names none) and blocks the number of 512-byte blocks allocated to it.
+
 	rdev    uint64
 	blksize uint32
 	blocks  uint64
 }
 
-// fileStatOf returns the POSIX metadata of the file fi describes. A FileInfo
-// that carries none describes a file with a single link, owned by uid and gid
-// 0, whose three times are its modification time.
 func fileStatOf(fi os.FileInfo) fileStat {
 	if st, ok := fi.Sys().(*fileStat); ok {
 		return *st
@@ -1768,8 +1907,6 @@ func fileStatOf(fi os.FileInfo) fileStat {
 	return fileStat{nlink: 1, atime: fi.ModTime(), ctime: fi.ModTime()}
 }
 
-// unixFileMode converts the permission and setuid/setgid/sticky bits of a
-// POSIX mode_t into an os.FileMode.
 func unixFileMode(bits uint32) os.FileMode {
 	mode := os.FileMode(bits & 0o777)
 	if bits&0o4000 != 0 {
@@ -1784,8 +1921,6 @@ func unixFileMode(bits uint32) os.FileMode {
 	return mode
 }
 
-// The file type bits of a POSIX mode_t, with the values every Unix gives
-// them: the ones a filestat_ext record carries.
 const (
 	unixTypeMask    uint32 = 0o170000
 	unixTypeFIFO    uint32 = 0o010000
@@ -1797,9 +1932,6 @@ const (
 	unixTypeSocket  uint32 = 0o140000
 )
 
-// unixTypeBits returns the file type bits of the POSIX mode_t of a file
-// whose mode is mode. A character device has os.ModeDevice set as well, so
-// it is told apart from a block device first.
 func unixTypeBits(mode os.FileMode) uint32 {
 	switch {
 	case mode.IsDir():
@@ -1818,8 +1950,6 @@ func unixTypeBits(mode os.FileMode) uint32 {
 	return unixTypeRegular
 }
 
-// unixModeBits is the inverse of unixFileMode: the low twelve bits of the
-// POSIX mode_t of a file whose mode is mode.
 func unixModeBits(mode os.FileMode) uint32 {
 	bits := uint32(mode.Perm())
 	if mode&os.ModeSetuid != 0 {
@@ -1834,10 +1964,6 @@ func unixModeBits(mode os.FileMode) uint32 {
 	return bits
 }
 
-// osFS is the FS HostFS returns for the whole host filesystem: a thin
-// pass-through, where the guest path name is the host path dir+"/"+name.
-// dir is empty for the root ("/"), and the path an FS of one of its
-// directories (osDir) finds the directory by.
 type osFS struct{ dir string }
 
 // HostFS returns the host filesystem under the host directory root as an FS:
@@ -1893,10 +2019,6 @@ func HostFS(root string) (FS, error) {
 	return rootFS{root: r, escape: escape, at: at}, nil
 }
 
-// rootEscapeOf returns the error r gives for a path that escapes it, which
-// package os does not export: what it answers for "..". It also makes sure
-// the root may be searched, which "." needs: an error of either is
-// returned.
 func rootEscapeOf(r *os.Root) (error, error) {
 	if _, err := r.Stat("."); err != nil {
 		return nil, err
@@ -1909,11 +2031,8 @@ func rootEscapeOf(r *os.Root) (error, error) {
 	return pathErr.Err, nil
 }
 
-// Close does nothing: the whole host filesystem holds nothing open.
 func (osFS) Close() error { return nil }
 
-// HostRoot returns the host directory a name is the path in: "/" for the
-// whole host filesystem.
 func (o osFS) HostRoot() string { return cmp.Or(o.dir, "/") }
 
 func (o osFS) join(name string) string {
@@ -1927,12 +2046,6 @@ func (o osFS) join(name string) string {
 	return o.dir + "/" + name
 }
 
-// OpenRoot returns the directory name as an FS of its own (osDir), whose
-// names are those of the whole host filesystem from the directory, as the
-// system's calls relative to a directory descriptor find them. Where the
-// system does not tell where a directory open is now (hostDirAt) it is
-// errors.ErrUnsupported. The directory's descriptor is one the runtime
-// makes for itself (runtimeFile).
 func (o osFS) OpenRoot(name string) (FS, error) {
 	f, err := runtimeFile(func() (*os.File, error) { return os.OpenFile(o.join(name), hostDirOpen, 0) })
 	if err != nil {
@@ -1945,21 +2058,11 @@ func (o osFS) OpenRoot(name string) (FS, error) {
 	return osDir{f: f, at: at}, nil
 }
 
-// osDir is an FS of a directory of the whole host filesystem
-// (osFS.OpenRoot): the directory open as f, whose names are the whole host
-// filesystem's from where it is now, so that a call through it does what
-// the system's call relative to its descriptor does. at is a path of the
-// host that leads to the directory itself wherever it is (/proc/self/fd/N
-// on Linux); where the system has none, the name the directory has now is
-// asked for on every call (hostFDName).
 type osDir struct {
 	f  *os.File
 	at string
 }
 
-// host returns the whole host filesystem from the directory. Where it is
-// found by the name the directory has now (darwin), a rename between that
-// look and the call makes the call by the old name.
 func (d osDir) host() (osFS, error) {
 	if d.at != "" {
 		return osFS{dir: d.at}, nil
@@ -1971,7 +2074,6 @@ func (d osDir) host() (osFS, error) {
 	return osFS{dir: dir}, nil
 }
 
-// do runs call on the whole host filesystem from the directory.
 func (d osDir) do(call func(o osFS) error) error {
 	o, err := d.host()
 	if err != nil {
@@ -2026,12 +2128,8 @@ func (d osDir) Readlink(name string) (target string, err error) {
 	return target, err
 }
 
-// Close closes the directory.
 func (d osDir) Close() error { return d.f.Close() }
 
-// sameFileAt returns nil when name is where the file open as f is: a Stat
-// of name finds that file. A name that leads elsewhere, or to nothing, is
-// ENOENT: the file has no name there now.
 func sameFileAt(f *os.File, name string) error {
 	at, err := os.Stat(name)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -2050,12 +2148,9 @@ func sameFileAt(f *os.File, name string) error {
 	return nil
 }
 
-// Chown changes the owner and group of a file of the host filesystem;
-// Lchown those of a symbolic link itself. -1 leaves an id as it is.
 func (o osFS) Chown(name string, uid, gid int) error  { return os.Chown(o.join(name), uid, gid) }
 func (o osFS) Lchown(name string, uid, gid int) error { return os.Lchown(o.join(name), uid, gid) }
 
-// Lchtimes sets the times of a symbolic link itself (hostLchtimes).
 func (o osFS) Lchtimes(name string, atime, mtime time.Time) error {
 	return hostLchtimes(o.join(name), atime, mtime)
 }
@@ -2075,34 +2170,12 @@ func (o osFS) Symlink(target, name string) error         { return os.Symlink(tar
 func (o osFS) Readlink(name string) (string, error)      { return os.Readlink(o.join(name)) }
 func (o osFS) Link(a, b string) error                    { return os.Link(o.join(a), o.join(b)) }
 
-// hostDir is an FS of a directory of a HostFS of a directory
-// (rootFS.OpenRoot): a name is found from the directory os.Root holds (in),
-// which keeps track of it across renames, and a name os.Root refuses,
-// because a symbolic link leads it out of the directory, from the root, as
-// the name the directory has there now followed by the name (rootName), so
-// that the link leads where it points inside the root and the root refuses
-// what leads out of it. f is the directory open as a file, which tells
-// where it is (hostFDName). Where in is nil (openHostDir: an instance whose
-// descriptors are the host process's, a directory that may not be searched
-// when it is opened, or one whose name another took between the two
-// opens), every name is found from the root so; a rename between that look
-// and the call makes the call by the old name, one of the root's still.
 type hostDir struct {
 	in   *rootFS
 	f    *os.File
 	root rootFS
 }
 
-// openHostDir opens the directory name of at, a directory of root or root
-// itself, as an FS of root's (hostDir): its file through os.Root as a
-// descriptor the runtime makes for itself (runtimeFile), and the os.Root
-// of it (in) once it is found to be the same directory (sameRootDir: not
-// so for one that may not be searched, or whose name another took between
-// the two opens) and the runtime does not keep its descriptors above the
-// guests' numbers (runtimeFloor), as os.Root's descriptor cannot be moved
-// there; without in, names are found from the root, which is
-// errors.ErrUnsupported where the system does not tell where a directory
-// is (no /proc, a name longer than it tells).
 func openHostDir(at rootFS, name string, root rootFS) (FS, error) {
 	f, err := runtimeFile(func() (*os.File, error) { return at.root.OpenFile(at.name(name), hostDirOpen, 0) })
 	if err != nil {
@@ -2130,8 +2203,6 @@ func openHostDir(at rootFS, name string, root rootFS) (FS, error) {
 	return hostDir{in: in, f: f, root: root}, nil
 }
 
-// sameRootDir reports whether the directory r holds is the one open as f.
-// One r may not search ("." is looked up) is taken for another.
 func sameRootDir(r *os.Root, f *os.File) bool {
 	a, err := r.Stat(".")
 	if err != nil {
@@ -2141,8 +2212,6 @@ func sameRootDir(r *os.Root, f *os.File) bool {
 	return err == nil && os.SameFile(a, b)
 }
 
-// rootName is the root's name for name, a name of the directory, from
-// where the directory is now in the root (rootRelName).
 func (d hostDir) rootName(name string) (string, error) {
 	rel, err := rootRelName(d.root, d.f)
 	if err != nil {
@@ -2157,9 +2226,6 @@ func (d hostDir) rootName(name string) (string, error) {
 	return rel + "/" + name, nil
 }
 
-// rootRelName returns r's name for the file open as f, from where both are
-// now (hostFDName): one outside r begins with "..", which r refuses as a
-// name that leads out of it.
 func rootRelName(r rootFS, f *os.File) (string, error) {
 	file, err := hostFDName(f)
 	if err != nil {
@@ -2176,13 +2242,8 @@ func rootRelName(r rootFS, f *os.File) (string, error) {
 	return filepath.ToSlash(rel), nil
 }
 
-// escaped reports whether err is in's refusal of a name that leads out of
-// the directory.
 func (d hostDir) escaped(err error) bool { return err != nil && errors.Is(err, d.root.escape) }
 
-// do runs call on in with name, and on the root with its name for name
-// where there is no in or in refuses the name for leading out. Where the
-// root has no name for it (rootName), in's refusal stands.
 func (d hostDir) do(name string, call func(r rootFS, name string) error) error {
 	var inErr error
 	if d.in != nil {
@@ -2197,7 +2258,6 @@ func (d hostDir) do(name string, call func(r rootFS, name string) error) error {
 	return call(d.root, n)
 }
 
-// do2 is do for a call of two names.
 func (d hostDir) do2(a, b string, call func(r rootFS, a, b string) error) error {
 	var inErr error
 	if d.in != nil {
@@ -2221,8 +2281,6 @@ func (d hostDir) OpenFile(name string, flag int, perm os.FileMode) (f File, err 
 	return f, err
 }
 
-// OpenRoot opens a directory of the directory as an FS of the root's, from
-// in or from the root as do finds names.
 func (d hostDir) OpenRoot(name string) (sub FS, err error) {
 	err = d.do(name, func(r rootFS, name string) error { sub, err = openHostDir(r, name, d.root); return err })
 	return sub, err
@@ -2273,7 +2331,6 @@ func (d hostDir) Readlink(name string) (target string, err error) {
 	return target, err
 }
 
-// Close closes the directory, and the os.Root of it.
 func (d hostDir) Close() error {
 	if d.in == nil {
 		return d.f.Close()
@@ -2281,17 +2338,12 @@ func (d hostDir) Close() error {
 	return errors.Join(d.in.root.Close(), d.f.Close())
 }
 
-// rootFS is the FS HostFS returns for a root other than the whole host
-// filesystem: the host directory os.Root holds, which refuses every path
-// that escapes it with escape, and at, the same directory open as a file,
-// which tells where the root is now (hostFDName).
 type rootFS struct {
 	root   *os.Root
 	escape error
 	at     *os.File
 }
 
-// name is the guest path name as os.Root takes it: "." for the root itself.
 func (rootFS) name(name string) string {
 	if name == "" {
 		return "."
@@ -2299,8 +2351,6 @@ func (rootFS) name(name string) string {
 	return name
 }
 
-// refused returns err, which is also fs.ErrPermission (EACCES) when it is
-// the root's refusal of a path that escapes it.
 func (r rootFS) refused(err error) error {
 	if err != nil && errors.Is(err, r.escape) {
 		return fmt.Errorf("%w: %w", err, fs.ErrPermission)
@@ -2308,10 +2358,6 @@ func (r rootFS) refused(err error) error {
 	return err
 }
 
-// specialModeBits are the setuid, setgid and sticky bits, which os.Root
-// creates no file with: rootFS creates the file with its permission bits
-// and then sets them with chmod, as package os does for the sticky bit of a
-// directory where mkdir(2) does not set it.
 const specialModeBits = os.ModeSetuid | os.ModeSetgid | os.ModeSticky
 
 func (r rootFS) OpenFile(name string, flag int, perm os.FileMode) (File, error) {
@@ -2381,8 +2427,6 @@ func (r rootFS) Mkdir(name string, perm os.FileMode) error {
 	return nil
 }
 
-// refuseDirectory closes f and returns EISDIR when f is a directory, which
-// open(2) with O_CREAT refuses; nil otherwise.
 func refuseDirectory(f *os.File, name string) error {
 	fi, err := f.Stat()
 	if err == nil && !fi.IsDir() {
@@ -2394,8 +2438,6 @@ func refuseDirectory(f *os.File, name string) error {
 	return errors.Join(err, f.Close())
 }
 
-// setSpecialBits adds special, setuid, setgid and sticky bits, to the mode
-// of the file open as f.
 func setSpecialBits(f *os.File, special os.FileMode) error {
 	fi, err := f.Stat()
 	if err != nil {
@@ -2410,23 +2452,15 @@ func (r rootFS) Chtimes(name string, atime, mtime time.Time) error {
 	return r.refused(r.root.Chtimes(r.name(name), atime, mtime))
 }
 
-// Unlink and Rmdir remove a file and an empty directory, each refusing the
-// other kind, through one call relative to the name's directory where the
-// host has one (unlinkAt, rmdirAt).
 func (r rootFS) Unlink(name string) error { return r.refused(r.unlinkAt(r.name(name))) }
 func (r rootFS) Rmdir(name string) error  { return r.refused(r.rmdirAt(r.name(name))) }
 
-// Lchtimes sets the times of a symbolic link itself (lchtimesAt).
 func (r rootFS) Lchtimes(name string, atime, mtime time.Time) error {
 	return r.refused(r.lchtimesAt(r.name(name), atime, mtime))
 }
 
-// OpenRoot returns the directory name as an FS of its own (openHostDir).
 func (r rootFS) OpenRoot(name string) (FS, error) { return openHostDir(r, name, r) }
 
-// Rename renames as os.Root.Rename does, which (unlike rename(2)) may
-// refuse a rename onto an existing directory with EEXIST, as os.Rename
-// does.
 func (r rootFS) Rename(a, b string) error { return r.refused(r.root.Rename(r.name(a), r.name(b))) }
 func (r rootFS) Stat(name string) (os.FileInfo, error) {
 	fi, err := r.root.Stat(r.name(name))
@@ -2445,7 +2479,6 @@ func (r rootFS) Symlink(target, name string) error {
 	return r.refused(r.root.Symlink(target, r.name(name)))
 }
 
-// Chown and Lchown change the owner and group of a file, as osFS's do.
 func (r rootFS) Chown(name string, uid, gid int) error {
 	return r.refused(r.root.Chown(r.name(name), uid, gid))
 }
@@ -2453,11 +2486,8 @@ func (r rootFS) Lchown(name string, uid, gid int) error {
 	return r.refused(r.root.Lchown(r.name(name), uid, gid))
 }
 
-// Close closes the root directory.
 func (r rootFS) Close() error { return errors.Join(r.at.Close(), r.root.Close()) }
 
-// noFS is the FS of a WASIConfig that names none: it has no file, so every
-// operation fails with fs.ErrNotExist (ENOENT).
 type noFS struct{}
 
 func (noFS) OpenFile(string, int, os.FileMode) (File, error) { return nil, fs.ErrNotExist }
@@ -2485,23 +2515,17 @@ func (noFS) Link(string, string) error                       { return fs.ErrNotE
 // (see LockFS): nothing of it is left to run.
 type MemFS struct {
 	*memTree
-	// root is the directory the names are relative to: the tree's root,
-	// or the directory of a MemFS OpenRoot returned.
+
 	root *memNode
 }
 
-// memTree is what the MemFS values of one tree share: the one returned by
-// NewMemFS and those OpenRoot returns for its directories.
 type memTree struct {
 	mu sync.Mutex
-	// maxFileSize is the size a write or a truncation can make a file;
-	// NewMemFS sets it to memMaxFileSize.
+
 	maxFileSize int64
-	// lastIno is the inode number of the node made last.
+
 	lastIno uint64
-	// lockReleased is closed, and dropped for the next waiter to make a
-	// fresh one, whenever a lock of a node is removed (Flock); nil while
-	// nobody waits.
+
 	lockReleased chan struct{}
 }
 
@@ -2511,17 +2535,13 @@ func NewMemFS() *MemFS {
 		memTree: &memTree{maxFileSize: memMaxFileSize, lastIno: 1}}
 }
 
-// newIno returns an inode number no other node of fsys has. Caller holds
-// fsys.mu.
 func (fsys *MemFS) newIno() uint64 {
 	fsys.lastIno++
 	return fsys.lastIno
 }
 
-// memDev is the device number of the files of a MemFS.
 const memDev = 1
 
-// memNode is a file or directory in a MemFS tree.
 type memNode struct {
 	ino      uint64
 	name     string
@@ -2530,21 +2550,14 @@ type memNode struct {
 	modTime  time.Time
 	data     []byte
 	children map[string]*memNode
-	// parent is the directory the node is, or was last, in; nil for the
-	// root.
+
 	parent *memNode
-	// unlinked is set once the node has no name in the tree any more (it
-	// was removed or replaced), which only its open files can still see:
-	// their stat reports a link count of zero.
+
 	unlinked bool
-	// locks holds the lock (flockShared or flockExclusive) each open file
-	// that holds one has on the node (Flock).
+
 	locks map[*memFile]int
 }
 
-// memSplit returns the elements of the path name, with ".." resolved
-// lexically (a MemFS has no symbolic links) and ".." of the root the root;
-// none for the root itself.
 func memSplit(name string) []string {
 	name = path.Clean("/" + name)
 	if name == "/" {
@@ -2553,7 +2566,6 @@ func memSplit(name string) []string {
 	return strings.Split(name[1:], "/")
 }
 
-// lookup resolves name to a node. Caller holds fsys.mu.
 func (fsys *MemFS) lookup(name string) (*memNode, error) {
 	n := fsys.root
 	if n.unlinked {
@@ -2575,7 +2587,6 @@ func (fsys *MemFS) lookup(name string) (*memNode, error) {
 	return n, nil
 }
 
-// lookupParent resolves the parent dir of name. Caller holds fsys.mu.
 func (fsys *MemFS) lookupParent(name string) (*memNode, string, error) {
 	parts := memSplit(name)
 	if len(parts) == 0 {
@@ -2655,7 +2666,6 @@ func (fsys *MemFS) Unlink(name string) error { return fsys.remove("unlink", name
 // Rmdir removes an empty directory (ENOTDIR for a file, ENOTEMPTY).
 func (fsys *MemFS) Rmdir(name string) error { return fsys.remove("rmdir", name, true) }
 
-// remove removes name, a directory when dir is true and a file otherwise.
 func (fsys *MemFS) remove(op, name string, dir bool) error {
 	fsys.mu.Lock()
 	defer fsys.mu.Unlock()
@@ -2760,8 +2770,6 @@ func (fsys *MemFS) Rename(oldName, newName string) error {
 	return nil
 }
 
-// passesThrough reports whether the parent directories of name, which
-// exist, include node: whether name lies in node. Caller holds fsys.mu.
 func (fsys *MemFS) passesThrough(name string, node *memNode) bool {
 	n := fsys.root
 	parts := memSplit(name)
@@ -2793,8 +2801,6 @@ func (fsys *MemFS) Readlink(name string) (string, error) {
 	return "", &fs.PathError{Op: "readlink", Path: name, Err: fs.ErrInvalid}
 }
 
-// memModeBits are the mode bits Chmod sets of a MemFS file: the
-// permission bits and the setuid, setgid and sticky bits.
 const memModeBits = os.ModePerm | specialModeBits
 
 // Chmod sets the permission, setuid, setgid and sticky bits of name.
@@ -2894,9 +2900,6 @@ func (fi memFileInfo) Mode() os.FileMode  { return fi.mode }
 func (fi memFileInfo) ModTime() time.Time { return fi.modTime }
 func (fi memFileInfo) IsDir() bool        { return fi.mode.IsDir() }
 
-// Sys reports the file's POSIX metadata: a MemFS has no hard links, so a
-// file has one link until it is removed, and it keeps no owner and no times
-// other than the modification time.
 func (fi memFileInfo) Sys() any {
 	st := &fileStat{dev: memDev, ino: fi.ino, nlink: 1, atime: fi.modTime, ctime: fi.modTime,
 		blksize: memBlockSize, blocks: uint64(fi.size+511) / 512}
@@ -2906,11 +2909,8 @@ func (fi memFileInfo) Sys() any {
 	return st
 }
 
-// memBlockSize is the block size an in-memory file reports for I/O.
 const memBlockSize = 4096
 
-// memDirEntry is an entry of a MemFS directory, as it was when the
-// directory was read.
 type memDirEntry struct{ info memFileInfo }
 
 func (e memDirEntry) Name() string               { return e.info.Name() }
@@ -2919,14 +2919,12 @@ func (e memDirEntry) Type() os.FileMode          { return e.info.Mode().Type() }
 func (e memDirEntry) Info() (os.FileInfo, error) { return e.info, nil }
 func (e memDirEntry) inode() uint64              { return e.info.ino }
 
-// memFile is an open handle into a MemFS node.
 type memFile struct {
 	fsys   *MemFS
 	node   *memNode
 	off    int64
 	dirOff int
-	// appending is whether the file was opened with O_APPEND: each Write
-	// starts at the end of the file.
+
 	appending bool
 }
 
@@ -2936,8 +2934,6 @@ func (f *memFile) Name() string {
 	return f.node.name
 }
 
-// parentInode returns the inode number of the directory f's node is in:
-// its own for the root.
 func (f *memFile) parentInode() uint64 {
 	f.fsys.mu.Lock()
 	defer f.fsys.mu.Unlock()
@@ -2947,7 +2943,6 @@ func (f *memFile) parentInode() uint64 {
 	return f.node.parent.ino
 }
 
-// Close removes the lock the open file holds (Flock).
 func (f *memFile) Close() error {
 	f.fsys.mu.Lock()
 	defer f.fsys.mu.Unlock()
@@ -2956,12 +2951,10 @@ func (f *memFile) Close() error {
 }
 func (f *memFile) Sync() error { return nil }
 
-// Chown fails: a MemFS keeps no owners (errors.ErrUnsupported).
 func (f *memFile) Chown(uid, gid int) error {
 	return &fs.PathError{Op: "fchown", Path: f.node.name, Err: errors.ErrUnsupported}
 }
 
-// Chmod sets the permission bits of the open file.
 func (f *memFile) Chmod(mode os.FileMode) error {
 	f.fsys.mu.Lock()
 	defer f.fsys.mu.Unlock()
@@ -3008,13 +3001,8 @@ func (f *memFile) ReadAt(p []byte, off int64) (int, error) {
 	return n, nil
 }
 
-// memMaxFileSize is the size a MemFS file can grow to. Growing a file holds
-// its data and a copy up to 1.25 times as large at once: on a 32-bit host
-// the limit is 256 MiB, so that stays far below its address space.
 const memMaxFileSize = min(1<<31-1, 1<<(strconv.IntSize-4)-1)
 
-// validateOffset returns the error of writing at or truncating to off:
-// EISDIR for a directory and EINVAL for a negative off.
 func (f *memFile) validateOffset(op string, off int64) error {
 	switch {
 	case f.node.dir:
@@ -3025,9 +3013,6 @@ func (f *memFile) validateOffset(op string, off int64) error {
 	return nil
 }
 
-// writeAt grows node.data as needed and writes p at off, up to
-// fsys.maxFileSize: it writes the bytes below it and fails with EFBIG for
-// the rest. Caller holds the lock.
 func (f *memFile) writeAt(p []byte, off int64) (int, error) {
 	if err := f.validateOffset("write", off); err != nil {
 		return 0, err
@@ -3107,8 +3092,6 @@ func (f *memFile) Truncate(size int64) error {
 	return nil
 }
 
-// Chtimes sets the modification time of the file, the only time a MemFS
-// keeps.
 func (f *memFile) Chtimes(_, mtime time.Time) error {
 	f.fsys.mu.Lock()
 	defer f.fsys.mu.Unlock()
@@ -3145,154 +3128,83 @@ func (f *memFile) ReadDir(n int) ([]os.DirEntry, error) {
 	return out, nil
 }
 
-// wasiOpen is one entry in WasiStubs' fd table. An entry for a standard
-// stream carries no file: its stdio field names which of the WasiStubs
-// streams it reads or writes. The conn arm carries a net.Conn for sockets
-// opened via Sock_accept.
-//
-// An entry can be referenced from several table slots (dup/dup2) and, after
-// Fork, from the tables of several WasiStubs that each have their own lock.
-// The fields that change after the entry is created (conn, fdflags, dirCache,
-// refs) are therefore guarded by the entry's own mu; the others are immutable.
-// mu is a leaf lock: it may be taken while a WasiStubs.mu is held, never the
-// other way round, and it is never held across blocking I/O.
 type wasiOpen struct {
 	mu       sync.Mutex
 	f        File
-	conn     net.Conn // guarded by mu; read it through netConn
+	conn     net.Conn
 	listener net.Listener
 	isDir    bool
-	isSocket bool // created by Sock_socket, Sock_open, Sock_socketpair or an accept; may not yet have a conn
-	// family (wasiSockFamily*) and dgram are what a socket of the host's
-	// (sock) is, from its making on.
+	isSocket bool
+
 	family int32
 	dgram  bool
-	// sock is what a socket of the host's has of its own (wasiSocket);
-	// nil for an entry without one.
+
 	sock *wasiSocket
-	// shutClosed is set once Sock_shutdown closes conn, which has no half
-	// close, or listener: a transfer on conn that fails then fails as
-	// after shutdown(2) (see afterShutdown), an accept on listener with
-	// EINVAL.
+
 	shutClosed atomic.Bool
-	// connClosed is set by whichever closes conn or listener first, a
-	// Sock_shutdown or closing the descriptor, before that one close; the
-	// other then does not close it again, whatever the close returned.
+
 	connClosed atomic.Bool
-	// regular is set for a regular file, as Path_open found f: a read of
-	// it fills every buffer, where one of a stream returns what has
-	// arrived. Immutable.
+
 	regular bool
-	// noRead and noWrite record the access mode the descriptor was opened
-	// with: a file opened for writing only cannot be read, the read end of
-	// a pipe cannot be written. Both false is a descriptor open both ways
-	// (a socket). They say nothing for a standard stream (stdio != 0),
-	// whose direction is its own; see access. Immutable.
+
 	noRead, noWrite bool
-	path            string        // guest path relative to the preopen root
-	fdflags         int32         // last fdflags set via Path_open or Fd_fdstat_set_flags; guarded by mu
-	dirCache        []os.DirEntry // guarded by mu
-	// root is the directory as an FS of its own (FS.OpenRoot), which the
-	// names relative to the descriptor are given to (atName): for a
-	// directory path_open opened of an FS that has it; nil otherwise.
-	// Immutable; closed with the descriptor.
+	path            string
+	fdflags         int32
+	dirCache        []os.DirEntry
+
 	root FS
-	// stdio marks an entry that refers to a standard stream of the
-	// instance (1/2/3 = the configured stdin/stdout/stderr; 0 = not one).
-	// Fds 0/1/2 start out with such entries; closing one never touches the
-	// stream itself.
+
 	stdio int8
-	// refs counts the table slots that hold this entry, of every instance
-	// (dup, dup2, Fork): the descriptor is closed when the last one is
-	// cleared (setSlotLocked, clearSlotLocked). Guarded by mu.
+
 	refs int32
-	// ahead is input of the descriptor's a command was given and did not
-	// read (giveAhead). Reads of this descriptor drain ahead before they
-	// touch the stream. Guarded by mu.
+
 	ahead []byte
-	// reader is the reader of the stream behind the entry when poll(2)
-	// does not wait for it (inputReader), made on first use; nil for the
-	// instance's stdin, whose reader is its family's. Guarded by mu.
+
 	reader *streamReader
-	// turn is the turn at this descriptor's input and outTurn the turn at
-	// its output; see inputTurn. Made on first use; guarded by mu.
+
 	turn    chan struct{}
 	outTurn chan struct{}
-	// waiters are the wakes of the waits in poll(2) for the descriptor
-	// (addWaiter), which closeWasiOpen writes to. Guarded by mu.
+
 	waiters map[*wasiWake]bool
-	// inputWake ends the wait of the holder of the turn at the input in the
-	// poller of the Go runtime (watchAhead), which giveAhead calls; nil
-	// while there is none. Guarded by mu.
+
 	inputWake func()
-	// shared is set once the entry's open file description is given to a
-	// command (commandSetup.add, inheritedLocked) or the guest has set its
-	// mode (Fd_fdstat_set_flags): whoever holds it outside the runtime can
-	// change its mode, so its stream is no longer one the runtime waits for
-	// in the Go runtime's poller (netpolled).
+
 	shared atomic.Bool
-	// polled is whether the Go runtime polls the entry's host file, or the
-	// instance's standard stream it is (filePolled), asked once when the
-	// entry is made: asking sets a deadline, which a wait for the file can
-	// have set as well.
+
 	polled bool
-	// inputReads counts the reads of the entry's host descriptor that took
-	// something (readHostAttempt, readNow, readInterruptibly): a reader
-	// woken by input knows it is still there when no read has taken any
-	// since it began to wait.
+
 	inputReads atomic.Uint64
-	// statFile is the host file statOf last asked about, and statMode and
-	// namedFIFO what it learnt. Finding out takes a system call, and every
-	// read and write needs to know. Guarded by mu.
+
 	statFile  *os.File
 	statMode  os.FileMode
 	namedFIFO bool
-	// terminalFile is the host file terminalOf last asked about, and
-	// terminal what it learnt. Guarded by mu.
+
 	terminalFile *os.File
 	terminal     bool
-	// nowaitFile is the terminal file nowaitOf last asked about, and nowait
-	// the open file description of that terminal's own it opened
-	// (hostNowaitTerminal), nil for a terminal that is not opened so;
-	// nowaitEnded records that the entry is closed (closeWasiOpen), which
-	// closed nowait. Guarded by mu.
+
 	nowaitFile  *os.File
 	nowait      *os.File
 	nowaitEnded bool
-	// lowatFile is the socket file streamSendLowat last asked about, and
-	// lowat what it learnt. Guarded by mu.
+
 	lowatFile *os.File
 	lowat     int
-	// lockPending is closed once a lock call whose wait a signal ended
-	// has returned and what it took is removed again; nil when there is
-	// none (see takeLock). Guarded by mu.
+
 	lockPending chan struct{}
-	// lockWaits counts, by lock (takeLock's how), the waits for a lock of
-	// the descriptor in progress; lockHeld holds the locks a wait of it
-	// took and no later lock call of it has changed. Guarded by mu.
+
 	lockWaits map[int]int
 	lockHeld  map[int]bool
-	// fileKey is the device and inode of the file of the host Path_open
-	// opened, which hasFileKey says there is: the file of its record locks
-	// (fd_lock). Immutable.
+
 	fileKey    fileKey
 	hasFileKey bool
-	// lockedFile is the record lock table's entry of the file, from the
-	// descriptor's first fd_lock on (useLockedFile); closeWasiOpen lets it
-	// go. Guarded by mu.
+
 	lockedFile *lockedFile
 }
 
-// deadlineReader is a stream whose blocking read can be bounded: a pipe, a
-// socket, a terminal. Regular files are not (they never block), and say so
-// by refusing the deadline.
 type deadlineReader interface {
 	Read(p []byte) (int, error)
 	SetReadDeadline(t time.Time) error
 }
 
-// takeAhead serves a read from the input a command left (ahead). ok is
-// false when there is none and the read must go to the stream.
 func (w *WasiStubs) takeAhead(call string, op *wasiOpen, bufs [][]byte) (n uint64, errno int32, ok bool) {
 	op.mu.Lock()
 	defer op.mu.Unlock()
@@ -3302,8 +3214,6 @@ func (w *WasiStubs) takeAhead(call string, op *wasiOpen, bufs [][]byte) (n uint6
 	return op.copyAheadLocked(bufs, false), _wasiESUCCESS, true
 }
 
-// copyAheadLocked copies the input ahead into bufs in order, and takes out
-// what it copied unless peek. Caller holds op.mu.
 func (op *wasiOpen) copyAheadLocked(bufs [][]byte, peek bool) uint64 {
 	n := 0
 	for _, buf := range bufs {
@@ -3321,36 +3231,12 @@ func (op *wasiOpen) copyAheadLocked(bufs [][]byte, peek bool) uint64 {
 	return uint64(n)
 }
 
-// aheadReady reports whether a read would return without blocking because
-// of input a command left, and how many bytes are waiting.
 func (op *wasiOpen) aheadReady() (ready bool, pending int) {
 	op.mu.Lock()
 	defer op.mu.Unlock()
 	return len(op.ahead) > 0, len(op.ahead)
 }
 
-// inputTurn returns the channel that holds the turn at this descriptor's
-// input: whoever has put a value in it has the turn, and gives it back by
-// taking the value out (awaitInputTurn, passInputTurn).
-//
-// A descriptor can be shared — by the slots of one instance (dup) and by the
-// instances of a fork family, each on a goroutine of its own. Reading a
-// stream waits inside a call of the host's that admits one caller at a time
-// and queues the others where nothing can call them back: a deadline ends
-// the wait of the one caller inside, not of the queue, and the caller it
-// ends need not be the one it was meant for. A guest queued that way could
-// not be reached by a signal.
-//
-// So the waiting is done in turns. Whoever is about to read a descriptor
-// takes its turn first, in a select that a signal can end, and only the
-// holder of the turn enters the host's call and sets the deadline that
-// bounds it.
-//
-// A descriptor that poll(2) waits for is waited for without the turn
-// (readHostStream): only the read of one that can wait in the kernel takes
-// it, for the look and the read that follows (readHostAttempt). A stream
-// poll(2) does not wait for is read by its reader, which takes no turn
-// (streamReader).
 func (op *wasiOpen) inputTurn() chan struct{} {
 	op.mu.Lock()
 	defer op.mu.Unlock()
@@ -3360,13 +3246,6 @@ func (op *wasiOpen) inputTurn() chan struct{} {
 	return op.turn
 }
 
-// outputTurn returns the channel that holds the turn at this descriptor's
-// output. Writing to a stream that is full waits inside a call of the host's
-// as reading an empty one does: the writes that wait take turns, from
-// before they write anything until all is written, and a write that does
-// not wait does not wait for it (writeHostStream). The two directions have
-// a turn each: a process waiting for input on a socket does not keep
-// another from writing to it.
 func (op *wasiOpen) outputTurn() chan struct{} {
 	op.mu.Lock()
 	defer op.mu.Unlock()
@@ -3376,11 +3255,8 @@ func (op *wasiOpen) outputTurn() chan struct{} {
 	return op.outTurn
 }
 
-// passOutputTurn gives the turn at the descriptor's output back.
 func (op *wasiOpen) passOutputTurn() { <-op.outputTurn() }
 
-// takeTurn waits for a turn and reports whether it got it: not when stop
-// was closed first.
 func takeTurn(turn chan struct{}, stop <-chan struct{}) bool {
 	select {
 	case turn <- struct{}{}:
@@ -3395,57 +3271,29 @@ func takeTurn(turn chan struct{}, stop <-chan struct{}) bool {
 	return false
 }
 
-// passInputTurn gives the turn back.
 func (op *wasiOpen) passInputTurn() { <-op.inputTurn() }
 
-// streamReader is the reader of an input stream that poll(2) does not wait
-// for (inputPolled): a stream of the embedder's that is no descriptor of
-// the host's, a FIFO whose end poll(2) does not report while its open file
-// description is in blocking mode (directFile), any stream where the
-// host has no poll(2). One goroutine of its own calls the stream's
-// Read, once each time it is asked to (request), and keeps what it returns
-// until a read takes it (take). Nothing else of the runtime's calls Read
-// (package os/exec does, for the stdin of a command where the host has no
-// poll(2)), and the stream is read only when the guest asks for input: a
-// read, a poll, the stdin of a command it starts. The
-// waits for input are woken by the goroutine when it has some (addWaiter),
-// so that whether there is input is a look at what the reader keeps, and
-// no wait is bounded by a time (os/exec gives a Reader that is no file to
-// a command through a goroutine that copies it, childStdin; wasmtime's
-// stdin is read by a thread of its own when the guest asks).
-//
-// The reader is stopped once the stream's last descriptor is closed and by
-// CloseAll (stop): it is asked for nothing more. A Read in progress cannot
-// be ended; what it returns is kept, and nothing is told of a failure.
 type streamReader struct {
 	src io.Reader
-	// asked tells the goroutine to read once; it is closed by stop.
+
 	asked chan struct{}
 
 	mu sync.Mutex
-	// buf is what the reader read and no read has taken yet; end is what
-	// ended a Read (io.EOF or its failure), reported once buf is taken.
+
 	buf []byte
 	end error
-	// reading is set from a request to the end of the Read it asks for,
-	// started once the goroutine runs, stopped once stop is called.
+
 	reading, started, stopped bool
-	// waiters are the wakes of the waits for input, written to when the
-	// reader has some or is stopped.
+
 	waiters map[*wasiWake]bool
-	// report is told the failure of a wake no call is left to return
-	// (WASIConfig.Errors).
+
 	report func(error)
 }
 
-// newStreamReader returns the reader of src; report is told the failures of
-// its wakes.
 func newStreamReader(src io.Reader, report func(error)) *streamReader {
 	return &streamReader{src: src, asked: make(chan struct{}, 1), report: report}
 }
 
-// request asks for a Read of the stream, unless the reader has input or an
-// end to give, a Read is in progress, or the reader is stopped.
 func (r *streamReader) request() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -3460,7 +3308,6 @@ func (r *streamReader) request() {
 	r.asked <- struct{}{}
 }
 
-// run is the reader's goroutine: a Read for each request, until stop.
 func (r *streamReader) run() {
 	buf := make([]byte, 32<<10)
 	for range r.asked {
@@ -3482,11 +3329,6 @@ func (r *streamReader) run() {
 	}
 }
 
-// take serves a read from what the reader keeps, as a Read returns it: the
-// count, or the end (io.EOF, a failure, os.ErrClosed for a stopped reader);
-// ok is false when it keeps nothing. Once its input is taken, one read finds
-// the end the Read ran into. The reads after it ask the stream again, which
-// can have input by then (a terminal after its end-of-file character).
 func (r *streamReader) take(bufs [][]byte) (n int, err error, ok bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -3513,18 +3355,12 @@ func (r *streamReader) take(bufs [][]byte) (n int, err error, ok bool) {
 	return k, nil, true
 }
 
-// readerInput is a stream's reader read as an io.Reader, by the copy of a
-// command's stdin (inputCopy): a Read takes what the reader keeps, or asks
-// it for a Read and waits for that, until stop is called, which ends the
-// Read with os.ErrDeadlineExceeded, as a read deadline in the past ends a
-// read of a descriptor.
 type readerInput struct {
 	r       *streamReader
 	wake    *wasiWake
 	stopped chan struct{}
 }
 
-// newReaderInput returns the input of r, which waits for r until stop.
 func newReaderInput(r *streamReader) *readerInput {
 	in := &readerInput{r: r, wake: newChannelWake(), stopped: make(chan struct{})}
 	r.addWaiter(in.wake)
@@ -3545,14 +3381,11 @@ func (in *readerInput) Read(p []byte) (int, error) {
 	}
 }
 
-// stop ends the Read in progress and the waits for the reader.
 func (in *readerInput) stop() {
 	in.r.removeWaiter(in.wake)
 	close(in.stopped)
 }
 
-// unread gives b back, input a command was given of the stream and did not
-// read, ahead of what the reader read after it, and wakes the waits.
 func (r *streamReader) unread(b []byte) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -3560,70 +3393,43 @@ func (r *streamReader) unread(b []byte) error {
 	return r.wakeLocked()
 }
 
-// ready reports whether a read takes something without waiting.
 func (r *streamReader) ready() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return len(r.buf) > 0 || r.end != nil || r.stopped
 }
 
-// busy reports whether a read takes something without waiting (ready), or
-// a Read is in progress.
 func (r *streamReader) busy() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.reading || len(r.buf) > 0 || r.end != nil || r.stopped
 }
 
-// pending returns how many bytes the reader keeps.
 func (r *streamReader) pending() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return len(r.buf)
 }
 
-// streamTurn is the turn at a Writer of the embedder's that is no
-// descriptor of the host's: whoever has put a value in turn calls Write,
-// and nobody else does, so that the Writer is written one call at a time,
-// by the guests of a fork family and the copies of their commands' output,
-// as os/exec writes the Stdout and Stderr of a command that are one Writer.
-// A blocking write waits for it (awaitStreamTurn), which a signal ends, and
-// is handed it in the order of the waits when it is given back (give), as
-// a sync.Mutex in starvation mode hands itself on; a write that does not
-// wait does not, and a poll for writing waits until it is free.
 type streamTurn struct {
-	// held is set while somebody has the turn. A turn given back with waits
-	// queued is handed on; only within a give that let it go without the
-	// lock can a wait be queued while it is free, and the next give hands
-	// it to that wait.
 	held atomic.Bool
 
 	mu sync.Mutex
-	// queue are the waits to take the turn (turnWait), in order; waiters
-	// the wakes of the polls waiting for it to be free. Guarded by mu;
-	// waiting is how many there are of both, which give reads without it.
+
 	queue   []*turnWait
 	waiters map[*wasiWake]bool
 	waiting atomic.Int32
 }
 
-// turnWait is the wait of one call to take a turn: it keeps its place in
-// the turn's queue across the waits of the call (awaitStreamTurn), and the
-// turn is handed to it (given) when it is the first.
 type turnWait struct {
 	t *streamTurn
-	// wk is the wake of the wait in progress, nil between two; queued says
-	// the wait is in t's queue, given that the turn was handed to it.
-	// Guarded by t.mu.
+
 	wk            *wasiWake
 	queued, given bool
 }
 
-// tryTake takes the turn when nobody has it, and reports whether it did.
 func (t *streamTurn) tryTake() bool { return t.held.CompareAndSwap(false, true) }
 
-// take takes the turn, waiting for it on wk, a wake of no call of the
-// guest's (the copy of a command's output), which no signal ends.
 func (t *streamTurn) take(wk *wasiWake) {
 	if t.tryTake() {
 		return
@@ -3636,8 +3442,6 @@ func (t *streamTurn) take(wk *wasiWake) {
 	q.removeWaiter(wk)
 }
 
-// give gives the turn back: to the first of the waits queued, which is
-// woken, or else free, which wakes the polls waiting for it.
 func (t *streamTurn) give() error {
 	if t.waiting.Load() == 0 {
 		t.held.Store(false)
@@ -3657,8 +3461,6 @@ func (t *streamTurn) give() error {
 	return t.handLocked()
 }
 
-// handLocked hands the turn, which the caller has, to the first wait of the
-// queue, or makes it free when there is none. Caller holds t.mu.
 func (t *streamTurn) handLocked() error {
 	if len(t.queue) > 0 {
 		q := t.queue[0]
@@ -3678,14 +3480,8 @@ func (t *streamTurn) handLocked() error {
 	return err
 }
 
-// ready reports whether nobody has the turn.
 func (t *streamTurn) ready() bool { return !t.held.Load() }
 
-// awaitStreamTurn takes t for a blocking call of the guest's, as awaitTurn
-// takes a turn: false when the call is to report a signal posted
-// meanwhile, and the turn is not held. A free turn is taken without
-// waiting, whatever signal is posted; a held one is waited for in the
-// turn's queue.
 func (w *WasiStubs) awaitStreamTurn(m *Module, call string, t *streamTurn) (bool, error) {
 	if t.tryTake() {
 		return true, nil
@@ -3712,8 +3508,6 @@ func (w *WasiStubs) awaitStreamTurn(m *Module, call string, t *streamTurn) (bool
 	}
 }
 
-// addWaiter registers wk as the wake of a poll waiting for the turn to be
-// free.
 func (t *streamTurn) addWaiter(wk *wasiWake) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -3726,7 +3520,6 @@ func (t *streamTurn) addWaiter(wk *wasiWake) {
 	}
 }
 
-// removeWaiter undoes addWaiter.
 func (t *streamTurn) removeWaiter(wk *wasiWake) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -3736,15 +3529,12 @@ func (t *streamTurn) removeWaiter(wk *wasiWake) {
 	}
 }
 
-// ready reports whether the turn was handed to q.
 func (q *turnWait) ready() bool {
 	q.t.mu.Lock()
 	defer q.t.mu.Unlock()
 	return q.given
 }
 
-// addWaiter makes wk the wake of q's wait, and queues q for the turn the
-// first time. A free turn is q's at once.
 func (q *turnWait) addWaiter(wk *wasiWake) {
 	t := q.t
 	t.mu.Lock()
@@ -3764,8 +3554,6 @@ func (q *turnWait) addWaiter(wk *wasiWake) {
 	t.queue = append(t.queue, q)
 }
 
-// removeWaiter ends the wait of wk: q keeps its place in the queue, and is
-// not woken until its next wait.
 func (q *turnWait) removeWaiter(wk *wasiWake) {
 	q.t.mu.Lock()
 	defer q.t.mu.Unlock()
@@ -3774,8 +3562,6 @@ func (q *turnWait) removeWaiter(wk *wasiWake) {
 	}
 }
 
-// leave takes q out of the turn's queue, for a call that no longer waits;
-// a turn handed to it already is handed on.
 func (q *turnWait) leave() error {
 	t := q.t
 	t.mu.Lock()
@@ -3792,7 +3578,6 @@ func (q *turnWait) leave() error {
 	return nil
 }
 
-// addWaiter registers wk as the wake of a wait for input.
 func (r *streamReader) addWaiter(wk *wasiWake) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -3802,14 +3587,12 @@ func (r *streamReader) addWaiter(wk *wasiWake) {
 	r.waiters[wk] = true
 }
 
-// removeWaiter undoes addWaiter.
 func (r *streamReader) removeWaiter(wk *wasiWake) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.waiters, wk)
 }
 
-// wakeLocked wakes the waits for input. Caller holds r.mu.
 func (r *streamReader) wakeLocked() error {
 	var err error
 	for wk := range r.waiters {
@@ -3818,7 +3601,6 @@ func (r *streamReader) wakeLocked() error {
 	return err
 }
 
-// stop asks the reader for nothing more and wakes the waits.
 func (r *streamReader) stop() {
 	r.mu.Lock()
 	if r.stopped {
@@ -3834,9 +3616,6 @@ func (r *streamReader) stop() {
 	r.report(err)
 }
 
-// hostDescriptor runs use on the descriptor of the host behind stream — a
-// file, connection or listener of the host's — and reports whether it did:
-// not when stream is no such thing, or is closed.
 func hostDescriptor(stream any, use func(fd uintptr)) bool {
 	conn, ok := stream.(syscall.Conn)
 	if !ok {
@@ -3849,54 +3628,36 @@ func hostDescriptor(stream any, use func(fd uintptr)) bool {
 	return rc.Control(use) == nil
 }
 
-// What poll(2) is asked about a descriptor of the host's (hostWaitFD).
 const (
-	hostWantInput   = iota // input, the end of it, or a connection to accept
-	hostWantRoom           // room to write, or a write that fails at once
-	hostWantFailure        // what poll(2) reports unasked (POLLERR, POLLHUP)
+	hostWantInput = iota
+	hostWantRoom
+	hostWantFailure
 )
 
-// hostWaitFD is a stream of the host's that a wait in poll(2) asks about
-// (waitHostReady), what it is asked about (hostWant...), and whether it is
-// ready, and hung up on (POLLHUP) as poll(2) said when it was.
 type hostWaitFD struct {
 	stream any
 	want   int
 	ready  bool
 	hungUp bool
-	// op is the entry the stream is behind: the close of its last slot
-	// wakes the wait (closeWasiOpen).
+
 	op *wasiOpen
-	// source, in place of a stream, is what the wait is for that poll(2)
-	// is not asked about: the reader of a stream poll(2) does not wait for
-	// (streamReader), the turn at a Writer of the embedder's (streamTurn).
-	// One with a stream as well is ready when either is.
+
 	source waitSource
 }
 
-// waitSource is what a wait is for that poll(2) is not asked about
-// (hostWaitFD.source): whether it is ready, and the wakes it wakes when it
-// becomes ready.
 type waitSource interface {
 	ready() bool
 	addWaiter(wk *wasiWake)
 	removeWaiter(wk *wasiWake)
 }
 
-// wasiWake is a wake of an instance's (takeWake): a wait in poll(2)
-// watches the pipe r, a wait for no descriptor of the host's receives from
-// ch, and wake ends either. A wake where the host has no poll(2) has no
-// pipe (r and w are -1).
 type wasiWake struct {
 	r, w int
 	ch   chan struct{}
 }
 
-// newChannelWake returns a wake without a pipe.
 func newChannelWake() *wasiWake { return &wasiWake{r: -1, w: -1, ch: make(chan struct{}, 1)} }
 
-// wake ends the wait wk is the wake of: a byte in its channel, which holds
-// one, and in its pipe when it has one.
 func (wk *wasiWake) wake() error {
 	select {
 	case wk.ch <- struct{}{}:
@@ -3908,7 +3669,6 @@ func (wk *wasiWake) wake() error {
 	return hostWakeWrite(wk.w)
 }
 
-// drain empties the wake.
 func (wk *wasiWake) drain() error {
 	select {
 	case <-wk.ch:
@@ -3920,9 +3680,6 @@ func (wk *wasiWake) drain() error {
 	return hostWakeDrain(wk.r)
 }
 
-// wakeFor returns the wake of a call that waits for set: one of the pool
-// (takeWake), or one without a pipe for a wait for no descriptor of the
-// host's (only sources), which poll(2) is not asked about.
 func (w *WasiStubs) wakeFor(set []hostWaitFD) (*wasiWake, error) {
 	if !slices.ContainsFunc(set, func(e hostWaitFD) bool { return e.stream != nil }) {
 		return newChannelWake(), nil
@@ -3930,9 +3687,6 @@ func (w *WasiStubs) wakeFor(set []hostWaitFD) (*wasiWake, error) {
 	return w.takeWake()
 }
 
-// takeWake takes a wake pipe of the instance's pool for a call that waits,
-// making one when the pool is empty. The call has it to itself until it
-// gives it back (giveWake).
 func (w *WasiStubs) takeWake() (*wasiWake, error) {
 	w.mu.Lock()
 	if n := len(w.wakes); n > 0 {
@@ -3966,10 +3720,6 @@ func (w *WasiStubs) takeWake() (*wasiWake, error) {
 	return wk, nil
 }
 
-// giveWake gives back the wake pipe the call took for the waits of set,
-// once nothing writes to it any more: the waits are no longer registered on
-// the entries of set, and the signal state has no wake for the call. The
-// pipe is read empty first; after CloseAll it is closed instead.
 func (w *WasiStubs) giveWake(wk *wasiWake, set []hostWaitFD) error {
 	for _, e := range set {
 		if e.op != nil {
@@ -3994,7 +3744,6 @@ func (w *WasiStubs) giveWake(wk *wasiWake, set []hostWaitFD) error {
 	return errors.Join(err, wk.closePipe())
 }
 
-// closePipe closes the wake's pipe, when it has one.
 func (wk *wasiWake) closePipe() error {
 	if wk.r < 0 {
 		return nil
@@ -4002,8 +3751,6 @@ func (wk *wasiWake) closePipe() error {
 	return errors.Join(hostCloseFD(wk.r), hostCloseFD(wk.w))
 }
 
-// addWaiter registers wk as the wake of a wait for the entry's descriptor,
-// which the close of its last slot writes to (closeWasiOpen).
 func (op *wasiOpen) addWaiter(wk *wasiWake) {
 	op.mu.Lock()
 	defer op.mu.Unlock()
@@ -4013,17 +3760,12 @@ func (op *wasiOpen) addWaiter(wk *wasiWake) {
 	op.waiters[wk] = true
 }
 
-// removeWaiter undoes addWaiter: no close writes to wk after it.
 func (op *wasiOpen) removeWaiter(wk *wasiWake) {
 	op.mu.Lock()
 	defer op.mu.Unlock()
 	delete(op.waiters, wk)
 }
 
-// hostRaw reports whether stream is a descriptor of the host's that the
-// runtime reads, writes and polls by itself: an *os.File, or a connection or
-// listener of package net's own. Any other stream, a wrapper around one of
-// them included, is read and written through its own Read and Write.
 func hostRaw(stream any) bool {
 	switch stream.(type) {
 	case *os.File, *net.TCPConn, *net.UnixConn, *net.UDPConn, *net.IPConn, *net.TCPListener, *net.UnixListener:
@@ -4032,28 +3774,10 @@ func hostRaw(stream any) bool {
 	return false
 }
 
-// streamPolled reports whether the host can wait for stream in poll(2)
-// (waitHostReady): it is a descriptor of the host's (hostRaw), and the host
-// has poll(2). Nothing is taken off such a stream to learn whether it is
-// ready.
 func streamPolled(stream any) bool {
 	return hostPolls && hostRaw(stream) && hostDescriptor(stream, func(uintptr) {})
 }
 
-// waitHostReady asks poll(2) about the streams of set and records which are
-// ready: at once when until has passed, otherwise waiting until one is,
-// until passes (the zero time is no limit) or wake (nil for none) is woken.
-// What poll(2) is not asked about (source) is ready as it says, and poll(2)
-// is asked about the stream of one that is not and has one. poll(2) is
-// asked about the descriptor numbers, which nothing holds open meanwhile:
-// the guest's close of an entry's last slot wakes the wait (closeWasiOpen).
-// A stream of the
-// embedder's (an instance's standard stream), which it can close as the
-// guest waits for it, is waited for on a duplicate of its descriptor held
-// for the wait, so that the wait never asks about another file that gets
-// the number. A stream closed already is ready, and the call on it reports
-// the closing; so is one asked about input of an entry that has input
-// ahead (giveAhead, which wakes the wait).
 func waitHostReady(set []hostWaitFD, until time.Time, wake *wasiWake) error {
 	waits := until.IsZero() || time.Now().Before(until)
 	var fds []uintptr
@@ -4097,14 +3821,16 @@ func waitHostReady(set []hostWaitFD, until time.Time, wake *wasiWake) error {
 			set[i].ready, found = true, true
 			continue
 		}
-		fds, wants, at = append(fds, fd), append(wants, e.want), append(at, i)
+		if reader, isReader := e.source.(*streamReader); !isReader || !reader.busy() {
+			fds, wants, at = append(fds, fd), append(wants, e.want), append(at, i)
+		}
 	}
 	if found {
 		until = time.Now()
 	}
 	if len(fds) == 0 {
 		waitWake(until, wake)
-		return nil
+		return closeDups()
 	}
 	wakeFD := -1
 	if wake != nil {
@@ -4119,8 +3845,6 @@ func waitHostReady(set []hostWaitFD, until time.Time, wake *wasiWake) error {
 	return errors.Join(err, closeDups())
 }
 
-// waitWake waits until wake (nil for none) is woken or until passes (the
-// zero time is no limit): a wait for no descriptor of the host's.
 func waitWake(until time.Time, wake *wasiWake) {
 	var woken <-chan struct{}
 	if wake != nil {
@@ -4142,11 +3866,6 @@ func waitWake(until time.Time, wake *wasiWake) {
 	}
 }
 
-// waitHostInterruptibly is waitHostReady for a blocking call of the guest's:
-// the wait ends as well when a signal is posted to the guest, and
-// interrupted reports that the call is to report one, or when an entry of
-// set is closed (its last slot is cleared). The call takes a wake pipe of
-// the instance's for the wait.
 func (w *WasiStubs) waitHostInterruptibly(m *Module, call string, set []hostWaitFD, until time.Time) (interrupted bool, err error) {
 	wk, err := w.wakeFor(set)
 	if err != nil {
@@ -4169,51 +3888,36 @@ func (w *WasiStubs) waitHostInterruptibly(m *Module, call string, set []hostWait
 	return interrupted || refused, errors.Join(err, wakeErr, w.giveWake(wk, set))
 }
 
-// giveWakeOnUnwind gives wk back for call, the import that was unwound by
-// terminate before it gave it back itself (given is false). The guest is
-// ending: a failure goes to WASIConfig.Errors.
 func (w *WasiStubs) giveWakeOnUnwind(call string, given *bool, wk *wasiWake, set []hostWaitFD) {
 	if !*given {
 		w.reportError(call, w.giveWake(wk, set))
 	}
 }
 
-// reportError tells WASIConfig.Errors of err, a failure of the import op
-// that it has no call left to return to; nil is no failure.
 func (w *WasiStubs) reportError(op string, err error) {
 	if err != nil && w.cfg.Errors != nil {
 		w.cfg.Errors(op, err)
 	}
 }
 
-// reportLater tells WASIConfig.Errors of err, a failure of op found with
-// w.mu held, under which Errors is not told: once w.mu is let go. nil is no
-// failure. Caller holds w.mu.
 func (w *WasiStubs) reportLater(op string, err error) {
 	if err != nil {
 		w.mu.afterUnlock(func() { w.reportError(op, err) })
 	}
 }
 
-// instanceMutex is the lock of a WasiStubs (mu): a sync.Mutex whose Unlock
-// then runs what was left for it while the lock was held (afterUnlock) —
-// the reports and closes that may not be made under it.
 type instanceMutex struct {
 	sync.Mutex
-	// unlockQueued is set while unlockRuns holds something; unlockRuns is
-	// guarded by the mutex itself.
+
 	unlockQueued atomic.Bool
 	unlockRuns   []func()
 }
 
-// afterUnlock leaves run for Unlock to run once the lock is let go. Caller
-// holds the lock.
 func (l *instanceMutex) afterUnlock(run func()) {
 	l.unlockRuns = append(l.unlockRuns, run)
 	l.unlockQueued.Store(true)
 }
 
-// Unlock lets the lock go and runs what afterUnlock left, in order.
 func (l *instanceMutex) Unlock() {
 	if !l.unlockQueued.Load() {
 		l.Mutex.Unlock()
@@ -4228,9 +3932,6 @@ func (l *instanceMutex) Unlock() {
 	}
 }
 
-// errnoLater is guestErrno for a failure found with w.mu held: an error
-// without an errno is told Errors once w.mu is let go (reportLater).
-// Caller holds w.mu.
 func (w *WasiStubs) errnoLater(op string, err error) int32 {
 	errno, known := wasiErrnoOf(err)
 	if !known {
@@ -4239,13 +3940,6 @@ func (w *WasiStubs) errnoLater(op string, err error) int32 {
 	return errno
 }
 
-// blockingAttempt runs attempt as a blocking call of the guest's
-// (beginBlocking, endBlocking), whose stop is closed, and wake run, once a
-// signal is posted to the guest. refused reports that a signal was waiting
-// already: attempt did not run. Otherwise interrupted reports that the call
-// is to report a signal (endBlocking), and woken that wake ran, whichever
-// call reports the signal; the caller then undoes what wake did. A call that
-// terminate unwinds after wake ran has unwound (nil for none) undo it.
 func (w *WasiStubs) blockingAttempt(m *Module, wake func(), unwound func(), attempt func(stop <-chan struct{})) (interrupted, woken, refused bool) {
 	stop := make(chan struct{})
 	key, ok := w.beginBlocking(m, func() {
@@ -4277,7 +3971,6 @@ func (w *WasiStubs) blockingAttempt(m *Module, wake func(), unwound func(), atte
 	return interrupted, woken, false
 }
 
-// leadingBytes returns the first n bytes of bufs, in buffers.
 func leadingBytes(bufs [][]byte, n int) [][]byte {
 	var out [][]byte
 	for _, buf := range bufs {
@@ -4290,7 +3983,6 @@ func leadingBytes(bufs [][]byte, n int) [][]byte {
 	return out
 }
 
-// firstBuffer returns the first of bufs that has room, or nil.
 func firstBuffer(bufs [][]byte) []byte {
 	if i := slices.IndexFunc(bufs, func(buf []byte) bool { return len(buf) > 0 }); i >= 0 {
 		return bufs[i]
@@ -4298,10 +3990,6 @@ func firstBuffer(bufs [][]byte) []byte {
 	return nil
 }
 
-// readOnce reads src, a descriptor of the host's that the Go runtime polls
-// (readInterruptibly), once into bufs with readv(2), waiting for input, as
-// src's own Read does, in the poller of the Go runtime and no longer than
-// src's deadline.
 func readOnce(src io.Reader, bufs [][]byte) (int, error) {
 	rc, err := src.(syscall.Conn).SyscallConn()
 	if err != nil {
@@ -4322,11 +4010,6 @@ func readOnce(src io.Reader, bufs [][]byte) (int, error) {
 	return n, nil
 }
 
-// rawCallErr returns err, the failure of a Read or Write of rc, as
-// fs.ErrClosed when the file is being closed, as os.File's own Read and
-// Write report it; RawConn's report the poller's error of a closing file,
-// which fs.ErrClosed does not match. The file is being closed when
-// Control fails as well: Control fails for nothing else.
 func rawCallErr(rc syscall.RawConn, err error) error {
 	if rc.Control(func(uintptr) {}) != nil {
 		return fmt.Errorf("%w: %w", fs.ErrClosed, err)
@@ -4334,9 +4017,6 @@ func rawCallErr(rc syscall.RawConn, err error) error {
 	return err
 }
 
-// deadlineErr returns err, the failure of setting a deadline of stream, as
-// rawCallErr does: os.File's SetReadDeadline and SetWriteDeadline report a
-// file that is closed, or being closed, with the poller's error as well.
 func deadlineErr(stream any, err error) error {
 	conn, isConn := stream.(syscall.Conn)
 	if err == nil || !isConn {
@@ -4349,9 +4029,6 @@ func deadlineErr(stream any, err error) error {
 	return rawCallErr(rc, err)
 }
 
-// readResult is what the guest's read of a stream returns for a read that
-// got n bytes and err: the count, or the errno of a failure other than the
-// end of input that left nothing read.
 func (w *WasiStubs) readResult(call string, n int, err error) (uint64, int32) {
 	if err != nil && n == 0 && !errors.Is(err, io.EOF) {
 		return 0, w.guestErrno(call, err)
@@ -4359,12 +4036,6 @@ func (w *WasiStubs) readResult(call string, n int, err error) (uint64, int32) {
 	return uint64(n), _wasiESUCCESS
 }
 
-// tryStream makes one attempt at a call of the import call on stream, a
-// descriptor of the host's (streamPolled), in its Control: attempt is
-// called with the descriptor, and nothing waits in the poller of the Go
-// runtime. attempt's again says that the descriptor has nothing, or no
-// room, right now. A stream closed meanwhile is EBADF, as socketCall
-// reports it.
 func (w *WasiStubs) tryStream(call string, stream syscall.Conn, attempt func(fd uintptr) (n int, again bool, err error)) (n int, again bool, errno int32) {
 	rc, err := stream.SyscallConn()
 	if err != nil {
@@ -4377,11 +4048,6 @@ func (w *WasiStubs) tryStream(call string, stream syscall.Conn, attempt func(fd 
 	return n, again, w.guestErrno(call, callErr)
 }
 
-// readBlocks reports whether a read of src, the stream behind this entry,
-// can block waiting for input — a pipe, a socket, a terminal — in which
-// case it is a deadlineReader whose deadline bounds the wait. A regular
-// file is not such a stream although *os.File has the method: its reads
-// return at once, and must never be reported as interrupted.
 func (op *wasiOpen) readBlocks(src io.Reader) (deadlineReader, bool) {
 	stream, bounded := src.(deadlineReader)
 	if !bounded {
@@ -4394,11 +4060,6 @@ func (op *wasiOpen) readBlocks(src io.Reader) (deadlineReader, bool) {
 	return stream, op.fileIsStream(file)
 }
 
-// readsStream reports whether a read of src, the stream behind this entry,
-// can wait for input (readBlocks), or src is the instance's stdin of the
-// embedder's that is no file, whose Read may wait for all the runtime knows:
-// it is read through a reader (streamReader). A Reader of package bytes' or
-// strings' has its input in memory, and its Read does not wait.
 func (op *wasiOpen) readsStream(src io.Reader) bool {
 	if _, blocks := op.readBlocks(src); blocks {
 		return true
@@ -4410,20 +4071,12 @@ func (op *wasiOpen) readsStream(src io.Reader) bool {
 	return op.stdio == 1
 }
 
-// fileIsStream reports whether file, the host file behind this entry, is a
-// stream — a pipe, a socket, a terminal — whose reads and writes can block,
-// and not a regular file, whose never do.
 func (op *wasiOpen) fileIsStream(file *os.File) bool {
 	const streamModes = os.ModeNamedPipe | os.ModeSocket | os.ModeCharDevice
 	mode, _ := op.statOf(file)
 	return mode&streamModes != 0
 }
 
-// statOf returns what the host says of file, the host file behind this
-// entry: its type, and whether it is a FIFO with a name in the file system.
-// The host is asked once per file. A file it cannot stat (it has been
-// closed) is of no type, and is asked about again: its read or write fails
-// the same way, and reports the failure.
 func (op *wasiOpen) statOf(file *os.File) (mode os.FileMode, namedFIFO bool) {
 	op.mu.Lock()
 	defer op.mu.Unlock()
@@ -4440,11 +4093,6 @@ func (op *wasiOpen) statOf(file *os.File) (mode os.FileMode, namedFIFO bool) {
 	return op.statMode, op.namedFIFO
 }
 
-// terminalOf reports whether file, the host file behind this entry, is a
-// terminal of the host (hostFileTerminal). The host is asked once per file,
-// and not for an entry made as a regular file's or a directory's. A file
-// that has been closed is no terminal, and is asked about again, as in
-// statOf: its read or write fails the same way, and reports the failure.
 func (op *wasiOpen) terminalOf(file *os.File) (bool, error) {
 	if op.regular || op.isDir {
 		return false, nil
@@ -4464,13 +4112,6 @@ func (op *wasiOpen) terminalOf(file *os.File) (bool, error) {
 	return op.terminal, nil
 }
 
-// nowaitOf returns an open file description of its own of the terminal
-// file, the terminal behind this entry, whose descriptor is fd, for writes
-// that do not wait (hostNowaitTerminal): opened once per file, and closed
-// with the entry or once another file is asked about. It is nil for a
-// terminal that is not opened so, and once the entry is closed. It is
-// opened without mu, a leaf lock: the runtime makes its descriptors under
-// locks taken before it (makeRuntimeDescriptors).
 func (op *wasiOpen) nowaitOf(file *os.File, fd uintptr) (*os.File, error) {
 	op.mu.Lock()
 	nowait, known := op.nowait, op.nowaitFile == file || op.nowaitEnded
@@ -4497,8 +4138,6 @@ func (op *wasiOpen) nowaitOf(file *os.File, fd uintptr) (*os.File, error) {
 	return nowait, nil
 }
 
-// streamSendLowat is hostStreamSendLowat for file, the socket behind this
-// entry, whose descriptor is fd; the host is asked once per file.
 func (op *wasiOpen) streamSendLowat(file *os.File, fd uintptr) (int, error) {
 	op.mu.Lock()
 	defer op.mu.Unlock()
@@ -4512,9 +4151,6 @@ func (op *wasiOpen) streamSendLowat(file *os.File, fd uintptr) (int, error) {
 	return op.lowat, nil
 }
 
-// inputPolled reports whether the host can wait for input of src, the
-// stream behind this entry, in poll(2) (streamPolled): not for a FIFO with
-// a name on a host whose poll(2) does not report the end of its input.
 func (op *wasiOpen) inputPolled(src any) bool {
 	if file, isFile := src.(*os.File); isFile && !hostPollReportsFIFOEnd {
 		if _, fifo := op.statOf(file); fifo {
@@ -4524,21 +4160,6 @@ func (op *wasiOpen) inputPolled(src any) bool {
 	return streamPolled(src)
 }
 
-// netpolled reports whether the runtime waits for stream, the stream behind
-// the entry op, in the poller of the Go runtime, on a host with poll(2):
-// one the Go runtime polls (wasiOpen.polled, stdioPolled; a connection of
-// package net's always is) that is either
-//
-//   - the entry's own descriptor, whose open file description nothing
-//     outside the runtime holds (shared). Its mode is the one it was opened
-//     with, which is non-blocking: nothing in the runtime changes it after
-//     the open, so a call on it is not asked whether it can wait in the
-//     kernel (hostMayBlock); or
-//   - a standard stream of the embedder's. The wait for it is bounded by a
-//     deadline on the embedder's own file: the file is the only handle of
-//     the stream the runtime has, and waiting on a duplicate of its own
-//     instead would keep the description open after the embedder closes
-//     the file, which a writer of the stream would see (no EPIPE).
 func (w *WasiStubs) netpolled(op *wasiOpen, stream any) bool {
 	if !hostPolls || op.stdio == 0 && op.shared.Load() {
 		return false
@@ -4555,11 +4176,6 @@ func (w *WasiStubs) netpolled(op *wasiOpen, stream any) bool {
 	return false
 }
 
-// stdioPolled reports whether the Go runtime polls the instance's standard
-// stream stdio (1 for stdin, 2 for stdout, 3 for stderr, as wasiOpen.stdio),
-// which the family asks of its streams once (familyStreams.polled). A
-// stream that cannot be asked (a file closed already) is not polled, and
-// WASIConfig.Errors is told why.
 func (w *WasiStubs) stdioPolled(stdio int8) bool {
 	w.mu.Lock()
 	share := w.streamsLocked()
@@ -4577,10 +4193,6 @@ func (w *WasiStubs) stdioPolled(stdio int8) bool {
 	return share.polled[stdio-1]
 }
 
-// filePolled reports whether the Go runtime polls stream, which it decides
-// when the file is made: whether stream is a file that takes a deadline (a
-// FIFO on darwin does not). Anything else is not polled. Asking clears the
-// file's read deadline: it is asked when an entry is made (wasiOpen.polled).
 func filePolled(stream any) (bool, error) {
 	file, isFile := stream.(*os.File)
 	if !isFile {
@@ -4595,10 +4207,6 @@ func filePolled(stream any) (bool, error) {
 	return true, nil
 }
 
-// watchAhead makes wake, when it is not nil, what giveAhead calls once it
-// has put input ahead, and reports instead that there is input ahead
-// already, in which case nothing is registered; nil unregisters what was.
-// Only the holder of the turn at the input watches (readInterruptibly).
 func (op *wasiOpen) watchAhead(wake func()) (ahead bool) {
 	op.mu.Lock()
 	defer op.mu.Unlock()
@@ -4609,19 +4217,11 @@ func (op *wasiOpen) watchAhead(wake func()) (ahead bool) {
 	return false
 }
 
-// streamWriter is a stream the host can write to without waiting in the
-// write itself, and whose wait for room it can bound: a pipe or a socket
-// the runtime polls.
 type streamWriter interface {
 	SetWriteDeadline(t time.Time) error
 	SyscallConn() (syscall.RawConn, error)
 }
 
-// writeBlocks is readBlocks for writing: it reports whether a write to dst,
-// the stream behind this entry, can block waiting for room, in which case
-// dst is a streamWriter. A regular file is not such a stream, and neither is
-// a stream that is not a descriptor of the host's (hostRaw) or anything on a
-// host where the runtime cannot write without waiting.
 func (op *wasiOpen) writeBlocks(dst io.Writer) (streamWriter, bool) {
 	if !hostStreamWrites || !hostRaw(dst) {
 		return nil, false
@@ -4637,9 +4237,6 @@ func (op *wasiOpen) writeBlocks(dst io.Writer) (streamWriter, bool) {
 	return stream, op.fileIsStream(file)
 }
 
-// access reports whether the descriptor is open for reading and for
-// writing: what open(2) was asked for, the direction of a pipe end, of a
-// standard stream.
 func (op *wasiOpen) access() (read, write bool) {
 	switch op.stdio {
 	case 1:
@@ -4650,10 +4247,6 @@ func (op *wasiOpen) access() (read, write bool) {
 	return !op.noRead, !op.noWrite
 }
 
-// plainFile reports whether the entry is a file or directory of the
-// filesystem, as opposed to a stream (a pipe, a terminal, a socket): reads
-// and writes of it never wait, and poll reports it ready whatever it is
-// open for.
 func (op *wasiOpen) plainFile() bool {
 	if op.f == nil || op.stdio != 0 {
 		return false
@@ -4662,15 +4255,12 @@ func (op *wasiOpen) plainFile() bool {
 	return !isHostFile || !op.fileIsStream(file)
 }
 
-// netConn returns the connection attached to a socket entry, or nil.
 func (op *wasiOpen) netConn() net.Conn {
 	op.mu.Lock()
 	defer op.mu.Unlock()
 	return op.conn
 }
 
-// socket reports whether the entry is a socket: one that has neither a
-// file nor a standard stream. A nil entry is none.
 func (op *wasiOpen) socket() bool {
 	return op != nil && op.f == nil && op.stdio == 0
 }
@@ -5040,263 +4630,128 @@ func HostWASIConfig() WASIConfig {
 // WasiStubs is the default Go-native implementation of wasi_snapshot_preview1.
 // State is owned per-Module via NewWithWASI / NewWASI.
 type WasiStubs struct {
-	// mu guards the fields documented so. The locks of an instance are
-	// taken in this order: the wasiPIDs' starts before umaskCalls;
-	// dispositionsMu, umaskCalls and starts before mu; mu
-	// before a wasiOpen's mu, the wasiPIDs' mu and the signal state's locks;
-	// sig.flagMu before sig.mu and before the module's memory lock
-	// (accessMemory). sig.mu and the wasiPIDs' mu are leaves: nothing is
-	// locked under them.
 	mu instanceMutex
 
-	// cfg is the configuration the instance was built from (NewWASI). It
-	// never changes, and is read without a lock, as monoStart is. Its
-	// filesystem and standard streams are read through fs, stdin, stdout
-	// and stderr, which give a nil one what it stands for.
 	cfg WASIConfig
-	// wakes is the pool of wake pipes (takeWake), closed by CloseAll
-	// (wakesClosed); a pipe in use then is closed when it is given back.
-	// Guarded by mu.
+
 	wakes       []*wasiWake
 	wakesClosed bool
-	// fdTable maps every open guest fd, 0/1/2 included, to its entry. Use
-	// it through fdsLocked: nil means the table has not been set up yet,
-	// which is how a WasiStubs built as a bare struct literal starts.
+
 	fdTable   map[int32]*wasiOpen
 	monoStart time.Time
-	// hosts is the names the family's lookups gave each address for, which
-	// the Dial policy is asked with (familyHosts). Like pids, it is created
-	// on first use (hostsLocked) and shared through Fork.
+
 	hosts *familyHosts
-	// procs tracks the processes this instance may wait for — host
-	// processes spawned via Proc_spawn and embedder-run processes
-	// registered via NewProc — keyed by the pid handed back to the guest.
+
 	procs map[int32]*wasiProc
-	// pids allocates the pid tokens (kept distinct from real OS pids — the
-	// guest only ever sees these tokens). It is created on first use and
-	// shared with every instance derived through Fork, so a token is unique
-	// across a whole fork family.
+
 	pids *wasiPIDs
-	// streams is what the family shares of the instance's standard streams
-	// for the commands it starts (familyStreams). Like pids, it is created
-	// on first use (streamsLocked) and shared through Fork. streamsLeft is
-	// set once CloseAll has counted the instance out of it (live).
+
 	streams     *familyStreams
 	streamsLeft bool
-	// procFinished is closed, and dropped so the next waiter makes a fresh
-	// one, whenever a process in procs finishes. Proc_wait_any blocks on it
-	// instead of polling. Guarded by mu.
+
 	procFinished chan struct{}
-	// umask is the guest's file mode creation mask once it has set one
-	// (Proc_umask); nil means the Umask of the Process applies. It is
-	// per instance because every instance is a process of its own to the
-	// guest. Use it through guestUmask. Guarded by mu.
+
 	umask *os.FileMode
-	// umaskCalls makes the guest's umask() calls one at a time
-	// (Proc_umask), so that the mask its creation thread and its
-	// ProcessChanges were given last is the instance's.
+
 	umaskCalls sync.Mutex
-	// creations is the thread the instance makes the files of the host's
-	// filesystem on, with its umask (creationThread), once it has needed
-	// one; creationsFailed records that none could be made, and
-	// creationsClosed that CloseAll closed it (the runtime then takes the
-	// mask out itself). Guarded by mu; made and set under umaskCalls.
+
 	creations       *creationThread
 	creationsFailed bool
 	creationsClosed bool
-	// changed holds the ids, groups and nice value the guest of a forked
-	// instance changed its own to (procChanges); nil before the first
-	// change. Guarded by mu.
+
 	changed *processChanged
-	// zoneTZ is the last TZ value the guest named and zone its zone,
-	// resolved (nil before the first); see zoneMoment. Guarded by mu.
+
 	zoneTZ string
 	zone   *wasiZone
-	// userWalk and groupWalk are the entries of the Users the guest goes
-	// through with getpwent and getgrent (procUserAt, procGroupAt), nil
-	// before its first walk. They are not changed once made, so a forked
-	// instance shares them. Guarded by mu.
+
 	userWalk  *[]User
 	groupWalk *[]Group
-	// syslog is what the fork family shares of its Syslogger (familySyslog).
-	// Like streams, it is created on first use (syslogFamilyLocked) and
-	// shared through Fork. Guarded by mu.
+
 	syslog *familySyslog
-	// syslogInUse records that the guest uses the Syslogger (familySyslog).
-	// Guarded by syslog.mu.
+
 	syslogInUse bool
-	// forked marks host state made by Fork: the instance it backs is a
-	// process of its own. Immutable.
+
 	forked bool
-	// cloexec holds the descriptor numbers the guest has marked
-	// close-on-exec (Fd_cloexec). A number that is given to a new
-	// descriptor starts unmarked. Guarded by mu.
+
 	cloexec map[int32]bool
-	// preopenReplaced is set once a descriptor has been put at
-	// wasiPreopenFD, which then no longer names the root (preopened).
+
 	preopenReplaced atomic.Bool
-	// recordLockUses counts the files this instance holds record locks of
-	// (fd_lock) and its fd_lock calls in progress: while it is 0, a close
-	// has no lock of the instance to remove (releaseRecordLocksLocked).
+
 	recordLockUses atomic.Int32
-	// lockResyncs are the files whose host locks a close of this instance
-	// has left to be brought down to the record lock table, once mu is let
-	// go (resyncReleased). Guarded by mu.
+
 	lockResyncs []lockResync
-	// sig is the signal state; see wasiSignals, which has its own locks.
+
 	sig wasiSignals
-	// rootEntry enters the root instance in its family's table, once
-	// (enterRoot).
+
 	rootEntry sync.Once
-	// dispositionsMu serializes the reports to cfg.Signals.Dispositions,
-	// which are made without mu held, so that they are made in the order of
-	// the changes they report.
+
 	dispositionsMu sync.Mutex
 
-	// shm holds the System V shared memory segments the guest has attached
-	// (Ipc_shmat), by the guest's address of the memory each is attached
-	// over; shmClosed is set by CloseAll, which detached them, and no
-	// segment is attached after it. shmMu guards both and makes the
-	// attachments and detachments one at a time; it is never held with mu.
 	shmMu     sync.Mutex
 	shm       map[uint64]shmAttachment
 	shmClosed bool
 
-	// ownStandard records the standard numbers (0, 1, 2) of an instance
-	// whose descriptors are the host's where its standard stream is not the
-	// process's descriptor (takeStandardLocked): what the guest puts there
-	// is its own, and the process's descriptor is left alone. Set with the
-	// table; guarded by mu.
 	ownStandard [3]bool
 
-	// adopted holds, by slot, what the host's descriptor of a slot taken in
-	// from outside the guest was open on (adoptHostLocked, currentLocked).
-	// Guarded by mu.
 	adopted map[int32]hostIdentity
 }
 
-// wasiProc is a process the guest can wait for: a host process spawned by
-// Proc_spawn (host != nil), or a process the embedder runs itself (NewProc)
-// (host == nil). Whoever runs the process publishes the encoded POSIX status
-// and closes done, so Proc_wait can support both the blocking (options 0)
-// and non-blocking (WNOHANG) forms without holding the WasiStubs lock across
-// the child's lifetime.
 type wasiProc struct {
 	host   *commandProcess
 	done   chan struct{}
-	status int32 // POSIX wait status, valid once done is closed
-	// kill delivers a signal to an embedder-run process (Proc_kill). nil
-	// when the embedder gave none. It is set before the process is entered
-	// in the family's table (wasiPIDs.enter) and not changed afterwards.
+	status int32
+
 	kill func(sig int32) error
-	// instance is the instance the process is the guest of: the family's
-	// root instance (wasiPIDs.enterRoot), which nobody waits for, or a copy
-	// made by ForkProc. A signal for it is posted to that instance.
+
 	instance *WasiStubs
-	// pgid and sid are the process group and the session the process is
-	// in. They are set before the process is entered in the family's
-	// table and guarded by wasiPIDs.mu from then on.
+
 	pgid, sid int32
-	// inHostGroup records that the command of the process (host, or the
-	// one its guest has become) is in the host's process group of its group
-	// (jobGroup.host), which a signal for the group reaches as a whole, and
-	// leads that it is the command that made that group; execed that the
-	// guest has become a command or is becoming one (Proc_exec). Guarded by
-	// wasiPIDs.mu; set before the wait for the command begins.
+
 	inHostGroup, leads, execed bool
-	// byHostPID records that the guest knows the process by the host's pid
-	// of it: a command Children.CommandPID named so, or a child Children
-	// adopted. Set before the process is entered in the family's table.
+
 	byHostPID bool
-	// release lets go of the host's process once the family has forgotten
-	// it (wasiPIDs.removeLocked): the process of a command known by its
-	// host pid is reaped, an adopted child is the embedder's to reap. nil
-	// for any other process. Set before the family can forget it.
+
 	release func() error
 }
 
-// jobGroup is what the family knows of one of its process groups besides
-// its members, the processes of the family whose pgid it is: the process
-// group of the host its commands are put in. The group the host process is
-// in (wasiPIDs.hostGroup) has none: its commands are in the host process's.
-// Guarded by wasiPIDs.mu.
 type jobGroup struct {
-	// host is the host's process group: the host pid of leader, the first
-	// command started in the group, which made it.
 	host   int
 	leader *wasiProc
-	// starting counts the commands being started in the host's group
-	// (commandJob), which are in it before the family knows them.
+
 	starting int
-	// held is closed once the group has no member left but its leader,
-	// whose command has ended and is kept unreaped meanwhile, so that the
-	// host's group keeps its number (leaderEnded). nil while the leader
-	// runs.
+
 	held chan struct{}
 }
 
-// wasiPIDs hands out pid tokens and knows the processes of a fork family by
-// them. One is shared by every WasiStubs of the family, each of which has
-// its own lock, hence the separate mutex.
 type wasiPIDs struct {
 	mu sync.Mutex
-	// next is the token handed out next.
+
 	next int32
-	// skipped holds the numbers that are never tokens: the ones alloc passed
-	// over (the ids of a Process), and the pid and ppid of the root instance
-	// once it is entered.
+
 	skipped map[int32]bool
-	// rooted records that the root instance of the family — the one not
-	// made by Fork — has been entered in procs under rootPID, the pid of its
-	// Process. Both stay once the root is gone (leaveRoot).
+
 	rooted  bool
 	rootPID int32
-	// procs holds every process of the family that exists: from the moment
-	// it can be signalled until it has been waited for, or has finished
-	// with nobody left to wait for it. An instance waits only for the
-	// processes in its own table (WasiStubs.procs), but it may signal any
-	// process whose pid it knows — a sibling, a grandchild — and only its
-	// own children are in its own table.
+
 	procs map[int32]*wasiProc
-	// The process groups and sessions of the family (job control) are kept
-	// here, decided and changed under mu, as gVisor's TaskSet.mu keeps them
-	// (pkg/sentry/kernel/sessions.go): every process of procs is in the
-	// group and the session its pgid and sid name. groups holds the groups
-	// whose commands are in a process group of the host's own;
-	// hostGroup and hostSession are the group and the session the host
-	// process is in (the root's while its ProcessChanges makes its changes
-	// the host's), session 0 the one the family starts in. starts makes the
-	// starts of the family's commands one at a time (procSpawn). It is
-	// taken before mu.
+
 	groups                 map[int32]*jobGroup
 	hostGroup, hostSession int32
 	starts                 sync.Mutex
-	// foreground is the group the guest made the foreground one of the
-	// host process's controlling terminal (TIOCSPGRP) while it has no
-	// host's group to be that, and terminal a descriptor of the host's of
-	// the terminal meanwhile: the group's first command is started in the
-	// foreground (hostJob). 0 when there is none.
+
 	foreground int32
 	terminal   int
-	// terminals holds the controlling terminal each session of the family
-	// that is not the host process's took (TIOCSCTTY), by the session's
-	// id, while the session has a process.
+
 	terminals map[int32]sessionTerminal
-	// releases are the releases of the processes the family has forgotten
-	// (removeLocked), to be made once no lock is held (releaseForgotten).
+
 	releases []func() error
 }
 
-// sessionTerminal is the controlling terminal of a session of the family
-// (wasiPIDs.terminals): its name on the host, which /dev/tty of the
-// session's processes opens, and the device it is (st_rdev), which the
-// command the session's leader becomes takes for its own (hostJob).
 type sessionTerminal struct {
 	path   string
 	device uint64
 }
 
-// enter makes proc reachable by pid for every instance of the family.
 func (p *wasiPIDs) enter(pid int32, proc *wasiProc) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -5306,9 +4761,6 @@ func (p *wasiPIDs) enter(pid int32, proc *wasiProc) {
 	p.procs[pid] = proc
 }
 
-// jobOf returns the process group and the session of the family's process
-// pid, those of the host process when the family has no such process (any
-// more).
 func (p *wasiPIDs) jobOf(pid int32) (pgid, sid int32) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -5318,8 +4770,6 @@ func (p *wasiPIDs) jobOf(pid int32) (pgid, sid int32) {
 	return p.hostGroup, p.hostSession
 }
 
-// hasGroupLocked reports whether the family has a process group pgid in
-// session sid: a process in it. Caller holds p.mu.
 func (p *wasiPIDs) hasGroupLocked(pgid, sid int32) bool {
 	for _, proc := range p.procs {
 		if proc.pgid == pgid && proc.sid == sid {
@@ -5329,8 +4779,6 @@ func (p *wasiPIDs) hasGroupLocked(pgid, sid int32) bool {
 	return false
 }
 
-// removeLocked forgets the process known by pid, whose release is then to
-// be made (releaseForgotten). Caller holds p.mu.
 func (p *wasiPIDs) removeLocked(pid int32) {
 	if proc := p.procs[pid]; proc != nil {
 		delete(p.procs, pid)
@@ -5342,9 +4790,6 @@ func (p *wasiPIDs) removeLocked(pid int32) {
 	}
 }
 
-// leftSessionLocked is told that a process has left the session sid: the
-// session's controlling terminal is let go once it has no process left.
-// Caller holds p.mu.
 func (p *wasiPIDs) leftSessionLocked(sid int32) {
 	if _, ok := p.terminals[sid]; !ok {
 		return
@@ -5357,11 +4802,6 @@ func (p *wasiPIDs) leftSessionLocked(sid int32) {
 	delete(p.terminals, sid)
 }
 
-// leftGroupLocked is told that a process has left the group pgid. Once
-// only the leader of the group's host group is left, which has ended and
-// waits to be reaped (leaderEnded), it is let go: the family drops the
-// host's group before the host may give its number to another process.
-// Caller holds p.mu.
 func (p *wasiPIDs) leftGroupLocked(pgid int32) {
 	g := p.groups[pgid]
 	if g == nil || g.held == nil || g.starting > 0 {
@@ -5376,14 +4816,6 @@ func (p *wasiPIDs) leftGroupLocked(pgid int32) {
 	delete(p.groups, pgid)
 }
 
-// leaderEnded is told that the command of leader, which leads the host's
-// process group of its group, has ended and is not reaped yet. While the
-// group has other members, the command is to be kept unreaped until held
-// is closed: a process of the group may yet start a command in the host's
-// group, whose number is the leader's pid. Otherwise, or when the command
-// cannot be kept (keep false), the family drops the host's group and held
-// is nil: the command may be reaped. Two-stage, as os's blockUntilWaitable
-// waits with WNOWAIT before the reap.
 func (p *wasiPIDs) leaderEnded(leader *wasiProc, keep bool) (held <-chan struct{}) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -5403,11 +4835,6 @@ func (p *wasiPIDs) leaderEnded(leader *wasiProc, keep bool) (held <-chan struct{
 	return g.held
 }
 
-// commandJob is where a command is started (commandJob): in the process
-// group pgid and the session sid of the family, the ones of the process
-// that starts it, and in the host's process group and session host says.
-// group is the record the command is counted in as starting (started),
-// and self the process that becomes the command (Proc_exec).
 type commandJob struct {
 	pgid, sid          int32
 	host               hostJob
@@ -5416,40 +4843,12 @@ type commandJob struct {
 	self               *wasiProc
 }
 
-// hostJob is the host's process group and session a command is started
-// in: a session and a group of its own (setsid), a group of its own
-// (setpgid with pgid 0), the host's group pgid (setpgid), or, with
-// neither, the host process's. With foreground its group of its own is
-// made the foreground one of the terminal ctty, a descriptor of the host
-// process's, before the command runs. A command in a session of its own
-// takes for its controlling terminal the one of its descriptors open on
-// the terminal device terminal (st_rdev), when it is not 0 and the command
-// has one.
 type hostJob struct {
 	setsid, setpgid, foreground bool
 	pgid, ctty                  int
 	terminal                    uint64
 }
 
-// commandJob decides where a command the family's process pid starts is
-// started: in pid's process group and session, and on the host
-//
-//   - in a session of its own when pid's session is not the host process's
-//     (hostSession): no process outside a session can join it;
-//   - in the host process's group when pid's group is that one;
-//   - in the host's group of pid's group (jobGroup.host) when it has one;
-//   - in a group of its own otherwise, which it leads, and which becomes
-//     the host's group of pid's group (started).
-//
-// A command whose session is not the host process's leads the host's
-// group of its group when the group has none yet, and is in no host's
-// group of the family's otherwise. Without job control on the host
-// (hostJobControl) every command is in the host process's group and
-// session. With execs the command is pid's process (Proc_exec), which is
-// becoming it from here on (wasiProc.execed): its group cannot be changed
-// any more; when pid leads its session, the command takes the session's
-// controlling terminal (wasiPIDs.terminals). Caller holds p.starts, until
-// started.
 func (p *wasiPIDs) commandJob(pid int32, execs bool) commandJob {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -5489,12 +4888,6 @@ func (p *wasiPIDs) commandJob(pid int32, execs bool) commandJob {
 	return job
 }
 
-// started is told that the command of job has started as the command of
-// proc, the host's process hostPID, or has not (proc nil): the host's
-// group a command leads becomes its group's, and the foreground one of the
-// terminal once the command has been started in the foreground, when the
-// descriptor of it kept meanwhile is closed (its error returned). Caller
-// holds p.starts.
 func (p *wasiPIDs) started(job commandJob, proc *wasiProc, hostPID int) error {
 	p.mu.Lock()
 	if job.group != nil {
@@ -5524,12 +4917,6 @@ func (p *wasiPIDs) started(job commandJob, proc *wasiProc, hostPID int) error {
 	return hostCloseFD(job.host.ctty)
 }
 
-// enterRoot makes the root instance root reachable by ids.PID, the pid of
-// its Process, for the instances forked from it, and keeps that pid and
-// ids.PPID from being a token from then on; a number already handed out
-// stays the token it is. The root is in the process group pgid and in the
-// session the family starts in, which are the host process's. It does
-// nothing once the root is entered.
 func (p *wasiPIDs) enterRoot(ids ProcessIDs, root *WasiStubs, pgid int32) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -5552,11 +4939,6 @@ func (p *wasiPIDs) enterRoot(ids ProcessIDs, root *WasiStubs, pgid int32) {
 	p.hostGroup = pgid
 }
 
-// leaveRoot forgets the root instance: it is gone, and with it the
-// descriptor of the host process's terminal kept for a group to become its
-// foreground one (TIOCSPGRP), which is closed (its error returned), under
-// p.starts: no start in the foreground has its number then. Caller holds no
-// lock of an instance.
 func (p *wasiPIDs) leaveRoot() error {
 	p.starts.Lock()
 	defer p.starts.Unlock()
@@ -5573,30 +4955,23 @@ func (p *wasiPIDs) leaveRoot() error {
 	return nil
 }
 
-// leave forgets the process known by pid.
 func (p *wasiPIDs) leave(pid int32) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.removeLocked(pid)
 }
 
-// find returns the process of the family known by pid, or nil, and whether
-// pid is the family's, the process gone or not: a token alloc has handed
-// out, or the root instance's pid.
 func (p *wasiPIDs) find(pid int32) (proc *wasiProc, ours bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.findLocked(pid)
 }
 
-// findLocked is find for a caller that holds p.mu.
 func (p *wasiPIDs) findLocked(pid int32) (proc *wasiProc, ours bool) {
 	token := pid >= wasiFirstPID && pid < p.next && !p.skipped[pid]
 	return p.procs[pid], token || p.rooted && pid == p.rootPID
 }
 
-// alloc returns the next unused pid token that is none of reserved, nor a
-// number that is never a token (skipped).
 func (p *wasiPIDs) alloc(reserved ...int32) int32 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -5612,11 +4987,6 @@ func (p *wasiPIDs) alloc(reserved ...int32) int32 {
 	return pid
 }
 
-// wasiFirstPID is the first pid token a fresh instance hands out:
-// PID_MAX_LIMIT of 64-bit Linux, above every pid Linux hands out (below
-// pid_max, at most PID_MAX_LIMIT: kernel/pid.c, include/linux/threads.h)
-// and darwin's (below PID_MAX, 99999: bsd/kern/kern_fork.c), so that a
-// token names no process of the host.
 const wasiFirstPID int32 = 1 << 22
 
 // NewWASI returns a WasiStubs whose guest has what cfg gives it (see
@@ -5636,17 +5006,10 @@ func NewWASI(cfg WASIConfig) *WasiStubs {
 	return w
 }
 
-// takeFileLocked enters f, a file of the configuration's Files, at fd
-// (fileEntry; placeFileLocked where the descriptors are the host's): what
-// fd held before, a standard stream, is closed. A failure is told Errors
-// later (reportLater), f is closed, and the guest finds fd closed. Caller
-// holds w.mu.
 func (w *WasiStubs) takeFileLocked(fd int32, f *os.File) {
 	w.reportLater("files", w.enterFileLocked(fd, f))
 }
 
-// enterFileLocked is takeFileLocked but for the report of the failure.
-// Caller holds w.mu.
 func (w *WasiStubs) enterFileLocked(fd int32, f *os.File) error {
 	switch {
 	case f == nil:
@@ -5664,11 +5027,6 @@ func (w *WasiStubs) enterFileLocked(fd int32, f *os.File) error {
 	return nil
 }
 
-// replaceSlotLocked puts op at fd in place of what fd held (takeSlotLocked),
-// for the instance's own use (Files, the drop of a stale slot): what is
-// left of the old entry, and the host's locks of its file (resyncReleased),
-// is closed once w.mu is let go, its failure told Errors under op. Caller
-// holds w.mu.
 func (w *WasiStubs) replaceSlotLocked(call string, fd int32, op *wasiOpen) {
 	old := w.takeSlotLocked(fd)
 	w.mu.afterUnlock(func() {
@@ -5683,17 +5041,10 @@ func (w *WasiStubs) replaceSlotLocked(call string, fd int32, op *wasiOpen) {
 	}
 }
 
-// hostFamily reports whether the instance is of a fork family whose first
-// instance has the host process's descriptor numbers
-// (WASIConfig.HostDescriptors). For every instance of it, fd 3 is a number
-// like any other, as it is for the host (preopened).
 func (w *WasiStubs) hostFamily() bool {
 	return hostDescriptorsSupported && w.cfg.HostDescriptors
 }
 
-// hostNumbered reports whether the instance's descriptor numbers are the
-// host process's (WASIConfig.HostDescriptors): the instance NewWASI made,
-// not a copy made by Fork.
 func (w *WasiStubs) hostNumbered() bool {
 	return w.hostFamily() && !w.forked
 }
@@ -5718,10 +5069,6 @@ func (w *WasiStubs) HostDescriptor(fd int32) (host uintptr, ok bool) {
 	return host, hostDescriptor(conn, func(d uintptr) { host = d })
 }
 
-// entryHostConnLocked returns the file or socket of the host behind the
-// entry op, nil for none. A standard stream is one only where it is not a
-// descriptor of the host's under its own number in an instance whose
-// descriptors are the host's (see takeStandardLocked). Caller holds w.mu.
 func (w *WasiStubs) entryHostConnLocked(op *wasiOpen) syscall.Conn {
 	if op == nil {
 		return nil
@@ -5742,8 +5089,6 @@ func (w *WasiStubs) entryHostConnLocked(op *wasiOpen) syscall.Conn {
 	return conn
 }
 
-// fs returns the filesystem of the instance: noFS when the configuration
-// names none.
 func (w *WasiStubs) fs() FS {
 	if w.cfg.FS == nil {
 		return noFS{}
@@ -5751,8 +5096,6 @@ func (w *WasiStubs) fs() FS {
 	return w.cfg.FS
 }
 
-// stdin returns the standard input of the instance: an empty one when the
-// configuration names none.
 func (w *WasiStubs) stdin() io.Reader {
 	if w.cfg.Stdin == nil {
 		return strings.NewReader("")
@@ -5760,31 +5103,15 @@ func (w *WasiStubs) stdin() io.Reader {
 	return w.cfg.Stdin
 }
 
-// familyStreams is what the instances of a fork family share of their
-// standard streams (WASIConfig.Stdin, Stdout, Stderr) for the commands they
-// start, whose streams the runtime copies when they are not files of the
-// host. stdout and stderr are the turns at the instance's stdout and stderr
-// that are no files of the host's, one turn when they are one Writer
-// (interfaceEqual, as os/exec decides that Stdout is Stderr): the guests'
-// writes and those of the runtime's copies of command output take them.
-// stdin is the reader of the instance's stdin, which reads it when poll(2)
-// does not wait for it (inputReader). polled is whether the
-// Go runtime polls each stream (filePolled), asked once (asked) before any
-// call of the family on a standard stream could wait for it, since asking
-// clears a read deadline such a wait can have. The streams are the
-// configuration's, which every instance of the family shares.
 type familyStreams struct {
 	stdout, stderr *streamTurn
 	stdin          *streamReader
 	asked          sync.Once
 	polled         [3]bool
-	// live counts the instances of the family that share these and have
-	// not been closed (CloseAll): the last one's CloseAll stops stdin.
+
 	live atomic.Int32
 }
 
-// turn returns the family's turn at its standard stream stdio (2 the
-// stdout, 3 the stderr, as wasiOpen.stdio).
 func (s *familyStreams) turn(stdio int8) *streamTurn {
 	if stdio == 3 {
 		return s.stderr
@@ -5792,9 +5119,6 @@ func (s *familyStreams) turn(stdio int8) *streamTurn {
 	return s.stdout
 }
 
-// interfaceEqual is a == b, and false where a and b hold values of one
-// type that is not comparable, whose comparison panics: as os/exec's
-// interfaceEqual, which decides that Stdout is Stderr so.
 func interfaceEqual(a, b any) (equal bool) {
 	defer func() {
 
@@ -5805,8 +5129,6 @@ func interfaceEqual(a, b any) (equal bool) {
 	return a == b
 }
 
-// streamsLocked returns the family's familyStreams, made on first use.
-// Caller holds w.mu.
 func (w *WasiStubs) streamsLocked() *familyStreams {
 	if w.streams == nil {
 		w.streams = &familyStreams{stdout: new(streamTurn), stdin: newStreamReader(w.stdin(), func(err error) { w.reportError("fd_read", err) })}
@@ -5819,11 +5141,6 @@ func (w *WasiStubs) streamsLocked() *familyStreams {
 	return w.streams
 }
 
-// outputTurnLocked returns the turn a write of the guest's to dst, the
-// destination of the entry op, is made with: the family's turn at the
-// instance's stdout or stderr that is not a file of the host, which the
-// runtime's copies of command output take as well (familyStreams); nil for
-// any other. Caller holds w.mu.
 func (w *WasiStubs) outputTurnLocked(op *wasiOpen, dst io.Writer) *streamTurn {
 	if op == nil || op.stdio < 2 {
 		return nil
@@ -5834,8 +5151,6 @@ func (w *WasiStubs) outputTurnLocked(op *wasiOpen, dst io.Writer) *streamTurn {
 	return w.streamsLocked().turn(op.stdio)
 }
 
-// stdout returns the standard output of the instance: io.Discard when the
-// configuration names none.
 func (w *WasiStubs) stdout() io.Writer {
 	if w.cfg.Stdout == nil {
 		return io.Discard
@@ -5843,8 +5158,6 @@ func (w *WasiStubs) stdout() io.Writer {
 	return w.cfg.Stdout
 }
 
-// stderr returns the standard error of the instance: io.Discard when the
-// configuration names none.
 func (w *WasiStubs) stderr() io.Writer {
 	if w.cfg.Stderr == nil {
 		return io.Discard
@@ -5852,8 +5165,6 @@ func (w *WasiStubs) stderr() io.Writer {
 	return w.cfg.Stderr
 }
 
-// guestProcess returns the Process of the instance: the isolated one when
-// the configuration names none. Its methods are called without w.mu held.
 func (w *WasiStubs) guestProcess() Process {
 	if w.cfg.Process == nil {
 		return isolatedProcess{}
@@ -5861,7 +5172,6 @@ func (w *WasiStubs) guestProcess() Process {
 	return w.cfg.Process
 }
 
-// guestPID returns the pid of the Process of the instance.
 func (w *WasiStubs) guestPID() int32 { return w.guestProcess().IDs().PID }
 
 // Fork returns the host state for a forked copy of the guest, with fork(2)
@@ -5910,8 +5220,6 @@ func (w *WasiStubs) Fork() *WasiStubs {
 	return w.fork(nil)
 }
 
-// fork is Fork for the thread of the guest whose module from is, the one
-// that forks (nil: the first one that registered for signals).
 func (w *WasiStubs) fork(from *Module) *WasiStubs {
 	child := w.forkHost()
 	w.sig.forkInto(&child.sig, from)
@@ -5919,7 +5227,6 @@ func (w *WasiStubs) fork(from *Module) *WasiStubs {
 	return child
 }
 
-// forkHost is Fork but for the signal state.
 func (w *WasiStubs) forkHost() *WasiStubs {
 	ids := w.guestProcess().IDs()
 	start := w.forkedChanges(ids)
@@ -6000,9 +5307,6 @@ func (w *WasiStubs) CloseAll() error {
 	return errors.Join(err, w.releaseForgotten(), w.resyncReleased(), closeWasiOpens(closing), w.detachAllShm(), w.stopSyslog())
 }
 
-// takeAll is CloseAll up to the closing of the descriptors, which it takes
-// out of the table and returns, to be closed once w.mu is let go
-// (closeWasiOpen).
 func (w *WasiStubs) takeAll() ([]*wasiOpen, error) {
 	w.mu.Lock()
 	creations := w.creations
@@ -6049,8 +5353,6 @@ func (w *WasiStubs) Fd_closefrom(m *Module, lowFd int32) int32 {
 	return _wasiESUCCESS
 }
 
-// closeFrom closes every fd numbered lowFd or higher, each as fd_close
-// would, and joins the close errors.
 func (w *WasiStubs) closeFrom(lowFd int32) error {
 	w.mu.Lock()
 	closing, err := w.clearSlotsFromLocked(lowFd)
@@ -6058,12 +5360,6 @@ func (w *WasiStubs) closeFrom(lowFd int32) error {
 	return errors.Join(err, w.resyncReleased(), closeWasiOpens(closing))
 }
 
-// endSlotsLocked clears every slot for an end of the instance (CloseAll,
-// CloseDescriptors) and returns the entries to close. The standard
-// descriptors of the host process stay open where the guest has them: the
-// embedder writes to them after the instance. A table not set up yet is set
-// up first, which takes the configuration's Files over to be closed.
-// Caller holds w.mu.
 func (w *WasiStubs) endSlotsLocked() ([]*wasiOpen, error) {
 	w.fdsLocked()
 	w.leaveStandardNumbersLocked()
@@ -6142,31 +5438,15 @@ func (w *WasiStubs) Fd_closefrom64(m *Module, lowFd int32) int32 {
 	return w.Fd_closefrom(m, lowFd)
 }
 
-// wasiPreopenFD is the fd of the preopened root directory. It is not a
-// table entry and is never handed out for a new descriptor, unless there
-// is no root directory (see preopened).
 const wasiPreopenFD int32 = 3
 
-// wasiRootFD is a second number of the preopened root directory: the path
-// calls take it for the root, and fd_fdstat_get and fd_filestat_get
-// describe the root under it. No descriptor ever has it: the numbers of
-// descriptors are below it.
 const wasiRootFD int32 = 0x7ffffff0
 
-// preopened reports whether fd names the preopened root directory, which
-// an instance whose configuration names no filesystem does not have. Once
-// fd_dup2 or fd_renumber has put a descriptor at wasiPreopenFD, that
-// number no longer names it; wasiRootFD still does.
 func (w *WasiStubs) preopened(fd int32) bool {
 	_, none := w.fs().(noFS)
 	return !none && (fd == wasiRootFD || fd == wasiPreopenFD && (w.hostFamily() || !w.preopenReplaced.Load()))
 }
 
-// fdsLocked returns the fd table. On first use it sets the table up with
-// fds 0, 1 and 2 referring to the instance's stdin, stdout and stderr (see
-// takeStandardLocked), and the Files of the configuration under their
-// numbers; from then on those are ordinary slots that the guest can close,
-// dup and reuse. Caller holds w.mu.
 func (w *WasiStubs) fdsLocked() map[int32]*wasiOpen {
 	if w.fdTable == nil {
 		w.fdTable = map[int32]*wasiOpen{}
@@ -6186,9 +5466,6 @@ func (w *WasiStubs) fdsLocked() map[int32]*wasiOpen {
 	return w.fdTable
 }
 
-// setSlotLocked puts op at fd, which holds nothing: op has one more slot
-// (refs), fd is not close-on-exec, and fd wasiPreopenFD names the
-// preopened root no longer (preopened). Caller holds w.mu.
 func (w *WasiStubs) setSlotLocked(fd int32, op *wasiOpen) {
 	op.mu.Lock()
 	op.refs++
@@ -6201,13 +5478,6 @@ func (w *WasiStubs) setSlotLocked(fd int32, op *wasiOpen) {
 	}
 }
 
-// clearSlotLocked takes fd out of the table, close-on-exec mark and all,
-// with the instance's record locks of its file (releaseRecordLocksLocked),
-// and in an instance whose descriptors are the host's closes the host's
-// descriptor fd (releaseHostSlotLocked), whose error it returns. It
-// returns the entry fd held when that was its last slot, of any instance,
-// for the caller to close once w.mu is let go (closeWasiOpen); nil
-// otherwise, and for an fd that holds nothing. Caller holds w.mu.
 func (w *WasiStubs) clearSlotLocked(fd int32) (closing *wasiOpen, err error) {
 	if w.fdsLocked()[fd] == nil {
 		return nil, nil
@@ -6218,9 +5488,6 @@ func (w *WasiStubs) clearSlotLocked(fd int32) (closing *wasiOpen, err error) {
 	return w.takeSlotLocked(fd), err
 }
 
-// takeSlotLocked is clearSlotLocked but for the host's descriptor fd, which
-// it leaves as it is: one that a placement (placeHostSlotLocked) has just
-// made another file's. Caller holds w.mu.
 func (w *WasiStubs) takeSlotLocked(fd int32) (closing *wasiOpen) {
 	op := w.fdsLocked()[fd]
 	if op == nil {
@@ -6240,9 +5507,6 @@ func (w *WasiStubs) takeSlotLocked(fd int32) (closing *wasiOpen) {
 	return op
 }
 
-// clearSlotsFromLocked clears every fd numbered lowFd or higher
-// (clearSlotLocked) and returns the entries to close, with the errors of
-// the clearing joined. Caller holds w.mu.
 func (w *WasiStubs) clearSlotsFromLocked(lowFd int32) ([]*wasiOpen, error) {
 	var closing []*wasiOpen
 	var err error
@@ -6259,10 +5523,6 @@ func (w *WasiStubs) clearSlotsFromLocked(lowFd int32) ([]*wasiOpen, error) {
 	return closing, err
 }
 
-// openLocked returns the entry the guest knows as descriptor fd, or nil
-// when it has none. In an instance whose descriptors are the host's, a
-// descriptor of the process that is nobody's becomes the guest's here
-// (adoptHostLocked). Caller holds w.mu.
 func (w *WasiStubs) openLocked(fd int32) *wasiOpen {
 	op := w.fdsLocked()[fd]
 	if w.hostNumbered() && (op == nil || !w.currentLocked(fd)) {
@@ -6271,20 +5531,10 @@ func (w *WasiStubs) openLocked(fd int32) *wasiOpen {
 	return op
 }
 
-// addFDLocked stores op under the lowest fd number not in use, as POSIX
-// requires of open, pipe, dup, socket and accept, and returns that number
-// and an errno: EMFILE where the host has no number for it (see
-// addFDFromLocked). Caller holds w.mu.
 func (w *WasiStubs) addFDLocked(op *wasiOpen) (int32, int32) {
 	return w.addFDFromLocked(op, 0)
 }
 
-// addFDFromLocked enters op under the lowest free number that is at least
-// min (fcntl's F_DUPFD) and below wasiRootFD, and returns it and an errno:
-// EMFILE when there is none. Where the descriptors are the host's, the
-// host gives the number (hostSlotLocked). A new entry (one no slot holds
-// yet) that is not entered is closed once w.mu is let go. Caller holds
-// w.mu.
 func (w *WasiStubs) addFDFromLocked(op *wasiOpen, min int32) (int32, int32) {
 	op.mu.Lock()
 	fresh := op.refs == 0
@@ -6313,13 +5563,6 @@ func (w *WasiStubs) addFDFromLocked(op *wasiOpen, min int32) (int32, int32) {
 	return fail(syscall.EMFILE)
 }
 
-// enterRoot enters the root instance in the table of its family
-// (wasiPIDs.enterRoot), in the process group its ProcessChanges tells
-// (Pgid), or the one of its own pid without one or when it cannot tell
-// (its error told WASIConfig.Errors, op "getpgid", unless it is
-// errors.ErrUnsupported). The processes the guest makes are in the group
-// and the session the guest is in. It does nothing for a forked instance
-// and once the root is entered. Caller does not hold w.mu.
 func (w *WasiStubs) enterRoot() {
 	if w.forked {
 		return
@@ -6342,8 +5585,6 @@ func (w *WasiStubs) enterRoot() {
 	})
 }
 
-// pidsLocked returns the pid allocator, creating it on first use. Caller
-// holds w.mu.
 func (w *WasiStubs) pidsLocked() *wasiPIDs {
 	if w.pids == nil {
 		w.pids = &wasiPIDs{next: wasiFirstPID}
@@ -6351,18 +5592,12 @@ func (w *WasiStubs) pidsLocked() *wasiPIDs {
 	return w.pids
 }
 
-// addProcLocked registers proc under a fresh pid token, as a process this
-// instance waits for. The token is neither the pid nor the ppid of ids, the
-// ids of the Process. The family does not know it yet: see
-// enterProcLocked. Caller holds w.mu.
 func (w *WasiStubs) addProcLocked(proc *wasiProc, ids ProcessIDs) int32 {
 	pid := w.pidsLocked().alloc(ids.PID, ids.PPID)
 	w.putProcLocked(pid, proc)
 	return pid
 }
 
-// putProcLocked registers proc under pid, a token alloc handed out, as a
-// process this instance waits for. Caller holds w.mu.
 func (w *WasiStubs) putProcLocked(pid int32, proc *wasiProc) {
 	if w.procs == nil {
 		w.procs = map[int32]*wasiProc{}
@@ -6370,22 +5605,15 @@ func (w *WasiStubs) putProcLocked(pid int32, proc *wasiProc) {
 	w.procs[pid] = proc
 }
 
-// enterProcLocked makes the process registered under pid known to the whole
-// fork family, once everything Proc_kill needs of it is in place. Caller
-// holds w.mu.
 func (w *WasiStubs) enterProcLocked(pid int32) {
 	w.pidsLocked().enter(pid, w.procs[pid])
 }
 
-// dropProcLocked removes a process from this instance's table and from the
-// family's: it has been waited for. Caller holds w.mu.
 func (w *WasiStubs) dropProcLocked(pid int32) {
 	delete(w.procs, pid)
 	w.pidsLocked().leave(pid)
 }
 
-// finishProc publishes the wait status of proc and wakes every waiter.
-// It must be called exactly once per process.
 func (w *WasiStubs) finishProc(proc *wasiProc, status int32) {
 	proc.status = status
 	close(proc.done)
@@ -6427,9 +5655,6 @@ func (w *WasiStubs) finishProc(proc *wasiProc, status int32) {
 	}
 }
 
-// releaseForgotten makes the releases of the processes the family has
-// forgotten (wasiProc.release, wasiPIDs.removeLocked) and returns their
-// errors. Caller holds no lock of the instance.
 func (w *WasiStubs) releaseForgotten() error {
 	w.mu.Lock()
 	pids := w.pids
@@ -6448,9 +5673,6 @@ func (w *WasiStubs) releaseForgotten() error {
 	return err
 }
 
-// reapFinishedLocked forgets every process of this instance that has ended:
-// what happens to the children of a process that ignores SIGCHLD. Caller
-// holds w.mu.
 func (w *WasiStubs) reapFinishedLocked() {
 	for pid, proc := range w.procs {
 		select {
@@ -6497,9 +5719,6 @@ func (w *WasiStubs) ForkProc() (child *WasiStubs, pid int32, exited func(status 
 	return child, pid, w.procExitFunc(proc)
 }
 
-// forkProc is ForkProc up to the copy's becoming w's child (enterChild):
-// it returns the copy, its pid token and its process, which nobody can wait
-// for or signal yet. from is the module of the thread that forks (see fork).
 func (w *WasiStubs) forkProc(from *Module) (*WasiStubs, int32, *wasiProc) {
 	parent := w.guestProcess()
 	ids := parent.IDs()
@@ -6517,8 +5736,6 @@ func (w *WasiStubs) forkProc(from *Module) (*WasiStubs, int32, *wasiProc) {
 	return child, pid, &wasiProc{done: make(chan struct{}), instance: child, pgid: pgid, sid: sid}
 }
 
-// enterChild makes proc, the process of a copy forkProc made under pid, a
-// child of w that w waits for and the fork family can signal.
 func (w *WasiStubs) enterChild(pid int32, proc *wasiProc) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -6526,11 +5743,6 @@ func (w *WasiStubs) enterChild(pid int32, proc *wasiProc) {
 	w.enterProcLocked(pid)
 }
 
-// forkedProcess is the Process of a copy made by ForkProc: its pid is its
-// token and its ppid its parent's pid, 1 once the parent has ended
-// (parentDone, its wasiProc's done, which the root's never is; nil when
-// the parent's pid was no longer in the family's table); the rest is its
-// parent's Process.
 type forkedProcess struct {
 	Process
 	pid, ppid  int32
@@ -6548,7 +5760,6 @@ func (p forkedProcess) IDs() ProcessIDs {
 	return ids
 }
 
-// newProc registers proc as NewProc does.
 func (w *WasiStubs) newProc(proc *wasiProc) (pid int32, exited func(status int32)) {
 	w.enterRoot()
 	ids := w.guestProcess().IDs()
@@ -6560,8 +5771,6 @@ func (w *WasiStubs) newProc(proc *wasiProc) (pid int32, exited func(status int32
 	return pid, w.procExitFunc(proc)
 }
 
-// procExitFunc returns the function that reports the end of an embedder-run
-// process.
 func (w *WasiStubs) procExitFunc(proc *wasiProc) func(status int32) {
 	var once sync.Once
 	return func(status int32) {
@@ -6633,7 +5842,6 @@ type Forker interface {
 
 var CopyForker Forker = copyForker{}
 
-// copyForker is CopyForker.
 type copyForker struct{}
 
 func (copyForker) Fork(m *Module, child *WasiStubs, pid int32) (*Module, func(status int32), error) {
@@ -6695,7 +5903,6 @@ func (w *WasiStubs) Proc_fork64(m *Module, pidOutPtr int64) int32 {
 	return w.procFork(m, uint64(pidOutPtr))
 }
 
-// procFork is the body of Proc_fork and Proc_fork64.
 func (w *WasiStubs) procFork(m *Module, pidOutPtr uint64) int32 {
 	w.endUnregistered()
 	if w.cfg.Fork == nil || m.ForkChild == nil {
@@ -6730,10 +5937,6 @@ func (w *WasiStubs) procFork(m *Module, pidOutPtr uint64) int32 {
 	return _wasiESUCCESS
 }
 
-// runForkChild runs the child of a fork in m, the instance whose host state
-// w is, through the module's fork child export, then done (when non-nil),
-// and returns the wait status the child ended with (see Proc_fork). A panic
-// of done is told WASIConfig.Errors.
 func (w *WasiStubs) runForkChild(m *Module, done func(status int32)) (status int32) {
 	status = w.forkChildStatus(m)
 	if done != nil {
@@ -6747,8 +5950,6 @@ func (w *WasiStubs) runForkChild(m *Module, done func(status int32)) (status int
 	return status
 }
 
-// forkChildStatus runs the fork child export in m and returns the wait
-// status the child ended with.
 func (w *WasiStubs) forkChildStatus(m *Module) (status int32) {
 	defer func() {
 		switch r := recover().(type) {
@@ -6765,8 +5966,6 @@ func (w *WasiStubs) forkChildStatus(m *Module) (status int32) {
 	return (m.ForkChild(m) & 0xff) << 8
 }
 
-// panicError is the error of a panic of what with the value r: r itself,
-// wrapped, when it is an error.
 func panicError(what string, r any) error {
 	if err, ok := r.(error); ok {
 		return fmt.Errorf("%s panicked: %w", what, err)
@@ -6774,9 +5973,6 @@ func panicError(what string, r any) error {
 	return fmt.Errorf("%s panicked: %v", what, r)
 }
 
-// readCStr reads a NUL-terminated C string at ptr from linear memory. A nil
-// ptr (0) yields "". ok is false on an out-of-bounds or unterminated read:
-// a string whose NUL is not within the guest's memory (guestMemory).
 func (w *WasiStubs) readCStr(m *Module, ptr uint64) (s string, ok bool) {
 	if ptr == 0 {
 		return "", true
@@ -6794,9 +5990,6 @@ func (w *WasiStubs) readCStr(m *Module, ptr uint64) (s string, ok bool) {
 	return "", false
 }
 
-// readCStrArray reads a NULL-terminated array of C-string pointers (a char**)
-// at ptr, whose entries are the guest's pointers (abi). A nil ptr (0) yields
-// a nil slice. ok is false on a bad read.
 func (w *WasiStubs) readCStrArray(m *Module, abi wasiABI, ptr uint64) (out []string, ok bool) {
 	if ptr == 0 {
 		return nil, true
@@ -6838,7 +6031,6 @@ func (w *WasiStubs) Proc_spawn64(m *Module, pathPtr, argvPtr, envpPtr int64, std
 	return w.procSpawn(m, wasiABI64, uint64(pathPtr), uint64(argvPtr), uint64(envpPtr), stdinFd, stdoutFd, stderrFd, uint64(cwdPtr), uint64(pidOutPtr))
 }
 
-// procSpawn is the body of Proc_spawn and Proc_spawn64.
 func (w *WasiStubs) procSpawn(m *Module, abi wasiABI, pathPtr, argvPtr, envpPtr uint64, stdinFd, stdoutFd, stderrFd int32, cwdPtr, pidOutPtr uint64) int32 {
 	w.endUnregistered()
 	out := w.memBytes(m, pidOutPtr, 4)
@@ -6878,14 +6070,6 @@ func (w *WasiStubs) procSpawn(m *Module, abi wasiABI, pathPtr, argvPtr, envpPtr 
 	})
 }
 
-// startGuestCommand starts the command the guest asks Proc_spawn or
-// Proc_exec for: path, argv, envp and cwdPtr are as Proc_spawn takes them,
-// fds the guest's descriptors of its standard streams, -1 for the
-// instance's. The command is started where commandJob puts it, as the
-// process of the guest when execs is set, and started is then called with
-// what it runs and it, while the family's command starts are held
-// (wasiPIDs.starts).
-// Returns 0, or a negative errno: the command has not started.
 func (w *WasiStubs) startGuestCommand(m *Module, abi wasiABI, pathPtr, argvPtr, envpPtr, cwdPtr uint64, fds [3]int32, execs bool, started func(req ExecRequest, cmd *hostCommand, job commandJob, pids *wasiPIDs, ids ProcessIDs)) int32 {
 	op := "proc_spawn"
 	if execs {
@@ -6967,19 +6151,8 @@ func (w *WasiStubs) startGuestCommand(m *Module, abi wasiABI, pathPtr, argvPtr, 
 	return _wasiESUCCESS
 }
 
-// defaultCommandPath is the PATH a command name is looked up in when the
-// environment the guest gives the command has none: musl's (execvp.c).
 const defaultCommandPath = "/usr/local/bin:/bin:/usr/bin"
 
-// commandRequest returns what the command the guest asks op to start runs,
-// once the Exec policy allows it: file is the executable the guest names
-// (looked up by lookCommand when it has no "/"), argv and env the
-// command's, and cwd the guest's working directory, which a relative name
-// is taken from. The executable and the directory are the host's absolute
-// paths of their names in the FS (HostRootFS), the directory then as
-// CommandDir gives it. It returns a wasi errno: EACCES without a policy or
-// when it refuses, ENOSYS when the FS is no HostRootFS, guestName's, the
-// lookup's and CommandDir's.
 func (w *WasiStubs) commandRequest(op, file string, argv, env []string, cwd string) (ExecRequest, int32) {
 	w.mu.Lock()
 	hook, commandDir := w.cfg.Exec, w.cfg.CommandDir
@@ -7028,8 +6201,6 @@ func (w *WasiStubs) commandRequest(op, file string, argv, env []string, cwd stri
 	return req, _wasiESUCCESS
 }
 
-// guestPathFrom returns the guest path name, taken from the directory cwd
-// when relative.
 func guestPathFrom(cwd, name string) string {
 	if path.IsAbs(name) {
 		return name
@@ -7037,15 +6208,6 @@ func guestPathFrom(cwd, name string) string {
 	return cwd + "/" + name
 }
 
-// lookCommand returns the name in the FS of the executable the name file
-// (one without a "/") names, as musl's __execvpe looks it up: in each
-// directory of the PATH of env in turn (defaultCommandPath without one; an
-// empty directory is the working directory cwd), the first that is a
-// command the guest may run (commandRunnable). One it may not run (EACCES)
-// is remembered and the lookup goes on, as it does past one that does not
-// exist (ENOENT, ENOTDIR); any other errno ends it. It reports EACCES when
-// the lookup found only ones the guest may not run, ENOENT when it found
-// none.
 func (w *WasiStubs) lookCommand(op, file string, env []string, cwd string) (string, int32) {
 	dirs := defaultCommandPath
 	for _, kv := range env {
@@ -7078,10 +6240,6 @@ func (w *WasiStubs) lookCommand(op, file string, env []string, cwd string) (stri
 	return "", _wasiENOENT
 }
 
-// commandRunnable returns the name in the FS of the guest path raw and
-// whether it is a command the guest may run, as execve(2) decides: 0 for a
-// regular file it may execute (Path_access with X_OK, for its effective
-// ids), EACCES for any other file, or the errno of finding it.
 func (w *WasiStubs) commandRunnable(op, raw string) (string, int32) {
 	name, errno := w.guestName(raw)
 	if errno != _wasiESUCCESS {
@@ -7100,15 +6258,6 @@ func (w *WasiStubs) commandRunnable(op, raw string) (string, int32) {
 	return name, w.accessName(op, name, nil, wasiAccessExec, true)
 }
 
-// awaitLeader waits for the end of cmd, the command of proc, which leads
-// the host's process group of its group, without reaping it
-// (hostWaitExited), and tells the family (leaderEnded): the command's pid
-// is the number of the host's group until the reap. When the group has
-// other members, it delivers what the runtime copies from the command
-// (hostCommand.finish) and returns the command's wait status and reap,
-// which keeps the command unreaped until they are gone and then reaps it.
-// Otherwise the family has dropped the host's group and reap is nil: the
-// caller waits for the command as for any other.
 func (w *WasiStubs) awaitLeader(pids *wasiPIDs, proc *wasiProc, cmd *hostCommand) (status int32, reap func()) {
 	status, err := hostWaitExited(cmd.process.Pid)
 	if err != nil {
@@ -7127,14 +6276,6 @@ func (w *WasiStubs) awaitLeader(pids *wasiPIDs, proc *wasiProc, cmd *hostCommand
 	}
 }
 
-// awaitByHostPID waits for the end of cmd, the command of proc that the
-// guest knows by its host pid, without reaping it (hostWaitExited),
-// delivers what the runtime copies from it (hostCommand.finish) and
-// publishes its wait status. The command is reaped once the family has
-// forgotten it (wasiProc.release) and, when it leads the host's process
-// group of its group, the group has let it go (leaderEnded), whichever
-// comes last. One that cannot be waited for unreaped is waited for as any
-// other.
 func (w *WasiStubs) awaitByHostPID(pids *wasiPIDs, proc *wasiProc, cmd *hostCommand) {
 	status, err := hostWaitExited(cmd.process.Pid)
 	if err != nil {
@@ -7197,15 +6338,11 @@ func (w *WasiStubs) Proc_exec64(m *Module, pathPtr, argvPtr, envpPtr, cwdPtr int
 	return w.procExec(m, wasiABI64, uint64(pathPtr), uint64(argvPtr), uint64(envpPtr), uint64(cwdPtr))
 }
 
-// execedCommand is the command a guest has become (Proc_exec): process is
-// its process, and done is closed once the exec has waited for it and for
-// what the runtime copies from it (KillCommands).
 type execedCommand struct {
 	process *commandProcess
 	done    chan struct{}
 }
 
-// procExec is the body of Proc_exec and Proc_exec64.
 func (w *WasiStubs) procExec(m *Module, abi wasiABI, pathPtr, argvPtr, envpPtr, cwdPtr uint64) int32 {
 	w.endUnregistered()
 	var (
@@ -7233,14 +6370,6 @@ func (w *WasiStubs) procExec(m *Module, abi wasiABI, pathPtr, argvPtr, envpPtr, 
 	return _wasiESUCCESS
 }
 
-// becomeCommand makes the process of the instance the command process,
-// which the guest's thread whose module m is has become (Proc_exec):
-// signals for the process are the command's from now on (signalProcess),
-// and so are the signals pending for the process or for that thread that
-// the thread does not block, and SIGKILL when the end of the instance has
-// been asked for (requestStopLocked) while the command started. The command
-// is given no mask: the pending signals the thread blocks are dropped. A
-// failure to send one is told WASIConfig.Errors.
 func (w *WasiStubs) becomeCommand(m *Module, process *commandProcess) *execedCommand {
 	execed := &execedCommand{process: process, done: make(chan struct{})}
 	s := &w.sig
@@ -7259,13 +6388,6 @@ func (w *WasiStubs) becomeCommand(m *Module, process *commandProcess) *execedCom
 	return execed
 }
 
-// reportExecDispositions tells WASIConfig.Signals the dispositions of the
-// process once the guest has become a command (Proc_exec), as the guest
-// tells its own (Proc_signal_dispositions): a signal that reaches the
-// process now goes to the command (signalProcess), so every signal is
-// handled, for one who relays the host process's signals to send it on,
-// but those whose default action is to do nothing and those the guest
-// ignores, which stay ignored across execve(2). No signal is blocked.
 func (w *WasiStubs) reportExecDispositions() {
 	if w.cfg.Signals == nil {
 		return
@@ -7280,9 +6402,6 @@ func (w *WasiStubs) reportExecDispositions() {
 	w.cfg.Signals.Dispositions(w, handled, ignored, 0)
 }
 
-// endAs ends the guest, which has become the command execed (Proc_exec),
-// the way a process of the wait status status ended: killed by its signal
-// (terminate), or exiting with its code (Proc_exit). It does not return.
 func (w *WasiStubs) endAs(m *Module, execed *execedCommand, status int32) {
 	w.sig.mu.Lock()
 	w.sig.execed = nil
@@ -7294,11 +6413,6 @@ func (w *WasiStubs) endAs(m *Module, execed *execedCommand, status int32) {
 	w.Proc_exit(m, status>>8&0xff)
 }
 
-// signalProcess delivers sig to the process of the instance, as kill(2)
-// does: to the guest (postSignalLocked), or, once the guest has become a
-// command (Proc_exec), to the command (signalHostProc), whose error it
-// returns. It reports whether the process still takes signals: false once
-// delivery to the guest has ended.
 func (w *WasiStubs) signalProcess(sig int32) (takes bool, err error) {
 	w.sig.mu.Lock()
 	if execed := w.sig.execed; execed != nil {
@@ -7324,7 +6438,6 @@ func (w *WasiStubs) Fd_cloexec64(m *Module, fd, set, value int32, oldPtr int64) 
 	return w.fdCloexec(m, fd, set, value, uint64(oldPtr))
 }
 
-// fdCloexec is the body of Fd_cloexec and Fd_cloexec64.
 func (w *WasiStubs) fdCloexec(m *Module, fd, set, value int32, oldPtr uint64) int32 {
 	out := w.memBytes(m, oldPtr, 4)
 	if out == nil {
@@ -7363,53 +6476,29 @@ func (w *WasiStubs) fdCloexec(m *Module, fd, set, value int32, oldPtr uint64) in
 	return _wasiESUCCESS
 }
 
-// commandStream is a standard stream of a command Proc_spawn starts, as the
-// guest's descriptor for it resolves (commandStreamLocked): a descriptor
-// of the host (host), which the command is given its own open file
-// description of or shares (startCommand); a stream the runtime copies to
-// or from (reader for the stdin, writer for the stdout and stderr); a
-// closed number (closed); or none of them, the null device.
 type commandStream struct {
 	host   syscall.Conn
 	reader io.Reader
 	writer io.Writer
-	// input is the reader (streamReader) the copy of reader takes the
-	// command's stdin from, when the guest's reads of it go through one.
+
 	input *streamReader
-	// socket marks a host descriptor that is a socket, which the runtime
-	// copies to or from: its open file description stays in the
-	// non-blocking mode the runtime uses it in.
+
 	socket bool
-	// nonblock is the guest's O_NONBLOCK of the descriptor, which an open
-	// file description of the command's own gets.
+
 	nonblock bool
-	// op is the guest's entry of the stream, nil for the instance's stream
-	// the guest names with -1.
+
 	op *wasiOpen
-	// stdio is the instance's standard stream (1/2/3, as wasiOpen.stdio)
-	// the stream is, 0 for none.
+
 	stdio int8
-	// closed marks a descriptor the guest has closed where its descriptors
-	// are the host's (hostFamily): the command has the number closed, as
-	// exec(2) leaves it.
+
 	closed bool
 }
 
-// commandDescriptor is a descriptor of the guest's above its standard
-// streams that a command inherits, under the number at: the host's
-// descriptor behind conn, or, for conn nil, the host's descriptor at that
-// number itself (inheritedOutside).
 type commandDescriptor struct {
 	at   int32
 	conn syscall.Conn
 }
 
-// inheritedLocked returns the descriptors above 2 a command of the guest
-// inherits where the instance is of a family whose descriptors are the
-// host's (hostFamily), as exec(2) passes them: the slots that are not
-// close-on-exec, the guest's mark for one the runtime made or was given,
-// the host's own for one taken in from outside the guest (adoptHostLocked).
-// Elsewhere a command gets its standard streams only. Caller holds w.mu.
 func (w *WasiStubs) inheritedLocked() []commandDescriptor {
 	if !w.hostFamily() {
 		return nil
@@ -7434,17 +6523,6 @@ func (w *WasiStubs) inheritedLocked() []commandDescriptor {
 	return out
 }
 
-// commandStreamLocked resolves the descriptor fd the guest gives a command
-// as its standard stream slot (1 for the stdin, 2 for the stdout, 3 for
-// the stderr). A negative fd asks for the instance's stream. Any other fd
-// is resolved through the fd table like a read (slot 1) or a write of it:
-// the standard stream, file, pipe end or socket it refers to, and none —
-// the null device — when the fd is closed or not open that way (a closed
-// one is closed in the command where the instance's descriptors are the
-// host's, hostFamily). A socket
-// is the host's socket (wasiSocket), or the connection of package net's
-// that has a descriptor of the host; any other socket stands for the
-// instance's stream. Caller holds w.mu.
 func (w *WasiStubs) commandStreamLocked(fd int32, slot int8) commandStream {
 	var stream any
 	var op *wasiOpen
@@ -7498,7 +6576,6 @@ func (w *WasiStubs) Pipe64(m *Module, fdsOutPtr int64) int32 {
 	return w.pipe(m, uint64(fdsOutPtr))
 }
 
-// pipe is the body of Pipe and Pipe64.
 func (w *WasiStubs) pipe(m *Module, fdsOutPtr uint64) int32 {
 	out := w.memBytes(m, fdsOutPtr, 8)
 	if out == nil {
@@ -7564,7 +6641,6 @@ func (w *WasiStubs) Proc_wait64(m *Module, pid, options int32, statusOutPtr int6
 	return w.procWait(m, pid, options, uint64(statusOutPtr))
 }
 
-// procWait is the body of Proc_wait and Proc_wait64.
 func (w *WasiStubs) procWait(m *Module, pid, options int32, statusOutPtr uint64) int32 {
 	w.endUnregistered()
 	out := w.memBytes(m, statusOutPtr, 4)
@@ -7612,10 +6688,6 @@ func (w *WasiStubs) procWait(m *Module, pid, options int32, statusOutPtr uint64)
 	return _wasiESUCCESS
 }
 
-// adoptChild asks Children.Adopt about pid, a pid that names no process of
-// the instance, for its guest's wait: it returns the process pid became,
-// or nil and the wait's errno. A pid of the fork family is no child to
-// adopt (ECHILD).
 func (w *WasiStubs) adoptChild(pid int32) (*wasiProc, int32) {
 	w.enterRoot()
 	ids := w.guestProcess().IDs()
@@ -7688,7 +6760,6 @@ func (w *WasiStubs) Proc_wait_group64(m *Module, pgid, options int32, pidOutPtr,
 	return w.procWaitGroup(m, pgid, options, uint64(pidOutPtr), uint64(statusOutPtr))
 }
 
-// procWaitGroup is the body of Proc_wait_group and Proc_wait_group64.
 func (w *WasiStubs) procWaitGroup(m *Module, pgid, options int32, pidOutPtr, statusOutPtr uint64) int32 {
 	if pgid <= 0 {
 		w.endUnregistered()
@@ -7697,9 +6768,6 @@ func (w *WasiStubs) procWaitGroup(m *Module, pgid, options int32, pidOutPtr, sta
 	return w.procWaitAny(m, pgid, options, pidOutPtr, statusOutPtr)
 }
 
-// procWaitAny is the body of Proc_wait_any and Proc_wait_any64, which pass
-// pgid 0 to wait for any process of the instance, and of procWaitGroup,
-// which passes the process group whose processes it waits for.
 func (w *WasiStubs) procWaitAny(m *Module, pgid, options int32, pidOutPtr, statusOutPtr uint64) int32 {
 	w.endUnregistered()
 	pidOut := w.memBytes(m, pidOutPtr, 4)
@@ -7769,11 +6837,6 @@ func (w *WasiStubs) procWaitAny(m *Module, pgid, options int32, pidOutPtr, statu
 	}
 }
 
-// awaitInterruptibly blocks the guest until done is closed. It reports false
-// when a signal posted to the guest ended the wait first; the caller then
-// returns EINTR. An event that has already happened is never reported as
-// interrupted. A wait that a signal ended for another blocking call of the
-// guest (endBlocking) goes on.
 func (w *WasiStubs) awaitInterruptibly(m *Module, done <-chan struct{}) bool {
 	for {
 		select {
@@ -7900,12 +6963,6 @@ func (w *WasiStubs) Proc_kill(m *Module, pid, sig int32) int32 {
 	return -w.guestErrno("proc_kill", w.cfg.Signals.Kill(pid, sig))
 }
 
-// killGroup signals the processes of the family's process group pgid, or,
-// for pgid 0, every process of the fork family, but the guest itself, and
-// with self the guest too, last, from its thread whose module m is
-// (groupMembers). It returns 0 when one was signalled, and otherwise the
-// error of the last one, ESRCH when there is none, and whether the group has
-// a process.
 func (w *WasiStubs) killGroup(m *Module, sig, pgid int32, self bool) (int32, bool) {
 	w.mu.Lock()
 	pids := w.pidsLocked()
@@ -7930,13 +6987,6 @@ func (w *WasiStubs) killGroup(m *Module, sig, pgid int32, self bool) (int32, boo
 	return rc, found
 }
 
-// groupMembers returns the processes of the family's process group pgid,
-// every process of the family for pgid 0, and whether there is one. The
-// commands of a group in the host's process group of it (inHostGroup) are
-// left out: sig is sent to that group of the host's here (killHostGroup),
-// under p.mu, so that its number is never another's (leaderEnded); sent
-// reports that it was, and err is the error of the sending, which the
-// caller turns into an errno once p.mu is let go.
 func (p *wasiPIDs) groupMembers(pgid, sig int32) (members []*wasiProc, found, sent bool, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -7957,8 +7007,6 @@ func (p *wasiPIDs) groupMembers(pgid, sig int32) (members []*wasiProc, found, se
 	return members, found, sent, err
 }
 
-// killFamilyProc delivers sig to a process of the fork family; see
-// Proc_kill.
 func (w *WasiStubs) killFamilyProc(proc *wasiProc, sig int32) int32 {
 	select {
 	case <-proc.done:
@@ -7983,15 +7031,10 @@ func (w *WasiStubs) killFamilyProc(proc *wasiProc, sig int32) int32 {
 	return -w.guestErrno("proc_kill", proc.kill(sig))
 }
 
-// killHostProc delivers sig to a host process started by Proc_spawn.
-// SIGKILL is the process's Kill, which every platform has; another signal
-// is the host's signal for it (hostSignalOf).
 func (w *WasiStubs) killHostProc(p *commandProcess, sig int32) int32 {
 	return -w.guestErrno("proc_kill", signalHostProc(p, sig))
 }
 
-// signalHostProc is killHostProc returning the error: EINVAL for a signal
-// the host has none for.
 func signalHostProc(p *commandProcess, sig int32) error {
 	var err error
 	if sig == wasiSIGKILL {
@@ -8015,24 +7058,12 @@ func (w *WasiStubs) Proc_kill64(m *Module, pid, sig int32) int32 {
 	return w.Proc_kill(m, pid, sig)
 }
 
-// hostCommand is a command startCommand started on the host: process is
-// its process, and wait waits for it to end and for what the runtime copies
-// from it to be delivered, and returns its wait status as the guest gets it.
-// finish delivers what the runtime copies from it once it has ended, the
-// part of wait after the reap, for a command known to have ended before it
-// is reaped (awaitHeldLeader); it is nil where no command is (no job
-// control on the host, hostJobControl).
 type hostCommand struct {
 	process *commandProcess
 	wait    func() int32
 	finish  func()
 }
 
-// waitStatusOf returns the wait status of a command whose wait returned st
-// and err: that of st (encodeWaitStatus), or a 127 exit when the wait
-// itself failed, whose error is told WASIConfig.Errors (op "proc_spawn"). A
-// command that exits with a status other than 0, or is killed, is no
-// failure of the wait (exec.ExitError).
 func (w *WasiStubs) waitStatusOf(st *os.ProcessState, err error) int32 {
 	if exitErr := (*exec.ExitError)(nil); err != nil && !errors.As(err, &exitErr) {
 		w.reportError("proc_spawn", err)
@@ -8057,7 +7088,6 @@ func (w *WasiStubs) Proc_getpgid64(m *Module, pid int32, outPtr int64) int32 {
 	return w.procGetpgid(m, pid, uint64(outPtr))
 }
 
-// procGetpgid is the body of Proc_getpgid and Proc_getpgid64.
 func (w *WasiStubs) procGetpgid(m *Module, pid int32, outPtr uint64) int32 {
 	w.endUnregistered()
 	out := w.memBytes(m, outPtr, 4)
@@ -8086,8 +7116,6 @@ func (w *WasiStubs) procGetpgid(m *Module, pid int32, outPtr uint64) int32 {
 	return _wasiESUCCESS
 }
 
-// groupOf returns the process group of the family's process pid and
-// whether there is one, and whether pid is the family's (find).
 func (p *wasiPIDs) groupOf(pid int32) (pgid int32, found, ours bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -8144,8 +7172,6 @@ func (w *WasiStubs) Proc_setpgid64(m *Module, pid, pgid int32) int32 {
 	return w.Proc_setpgid(m, pid, pgid)
 }
 
-// setpgid moves the family's process pid into the group pgid for its
-// caller (Proc_setpgid) and returns 0 or the errno.
 func (p *wasiPIDs) setpgid(caller, pid, pgid int32) int32 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -8166,9 +7192,6 @@ func (p *wasiPIDs) setpgid(caller, pid, pgid int32) int32 {
 	return _wasiESUCCESS
 }
 
-// setHostPgid moves the root instance's guest, whose pid is pid, into the
-// process group pgid by its ProcessChanges (Proc_setpgid), and returns 0
-// or a negative errno.
 func (w *WasiStubs) setHostPgid(pids *wasiPIDs, pid, pgid int32) int32 {
 	to, ok := pids.hostGroupOf(pgid, pid)
 	if !ok {
@@ -8181,12 +7204,6 @@ func (w *WasiStubs) setHostPgid(pids *wasiPIDs, pid, pgid int32) int32 {
 	return _wasiESUCCESS
 }
 
-// hostGroupOf returns the host's process group the host process, whose
-// guest's pid is pid, is moved into for the group pgid (setpgid(2)'s
-// argument): 0, a new one, for pid's own, the group the host process is in
-// for that one, the host's group of a family's group that has one
-// (commandJob), and the group itself for one that is not the family's; ok
-// is false for a group of the family the host process cannot be in.
 func (p *wasiPIDs) hostGroupOf(pgid, pid int32) (hostPgid int32, ok bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -8206,9 +7223,6 @@ func (p *wasiPIDs) hostGroupOf(pgid, pid int32) (hostPgid int32, ok bool) {
 	return pgid, true
 }
 
-// hostMoved is told that the host process, whose guest's pid is pid, has
-// moved into the group pgid and, unless sid is -1, the session sid: they
-// are the guest's and the host process's from now on.
 func (p *wasiPIDs) hostMoved(pid, pgid, sid int32) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -8242,7 +7256,6 @@ func (w *WasiStubs) Proc_setsid64(m *Module, outPtr int64) int32 {
 	return w.procSetsid(m, uint64(outPtr))
 }
 
-// procSetsid is the body of Proc_setsid and Proc_setsid64.
 func (w *WasiStubs) procSetsid(m *Module, outPtr uint64) int32 {
 	w.endUnregistered()
 	out := w.memBytes(m, outPtr, 4)
@@ -8268,8 +7281,6 @@ func (w *WasiStubs) procSetsid(m *Module, outPtr uint64) int32 {
 	return _wasiESUCCESS
 }
 
-// setsid makes the family's process pid lead a new session and process
-// group of its pid (Proc_setsid) and returns 0 or the errno.
 func (p *wasiPIDs) setsid(pid int32) int32 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -8289,10 +7300,6 @@ func (p *wasiPIDs) setsid(pid int32) int32 {
 	return _wasiESUCCESS
 }
 
-// encodeWaitStatus turns a Go ProcessState into a POSIX wait status int (the
-// raw value os.waitstatus_to_exitcode decodes): a normal exit N becomes
-// (N&0xff)<<8 (WIFEXITED); a signal becomes the low-7-bits signal number
-// (WIFSIGNALED), in the guest's numbering.
 func encodeWaitStatus(st *os.ProcessState) int32 {
 	if st == nil {
 		return 0
@@ -8307,11 +7314,6 @@ func encodeWaitStatus(st *os.ProcessState) int32 {
 	return int32(code&0xff) << 8
 }
 
-// encodeHostWaitStatus is encodeWaitStatus for the host's wait status of a
-// process. A signal the guest has no number for (guestSignalOf) keeps the
-// host's number. On Linux that is the guest's number for it too; on another
-// system it is only the host's, and it may be the guest's number of another
-// signal (a limitation: the guest has no number for such a signal).
 func encodeHostWaitStatus(ws syscall.WaitStatus) int32 {
 	if ws.Signaled() {
 		if sig := guestSignalOf(ws.Signal()); sig != 0 {
@@ -8342,7 +7344,6 @@ func (w *WasiStubs) Sock_getaddrinfo64(m *Module, nodePtr int64, nodeLen int32, 
 	return w.sockGetaddrinfo(m, uint64(nodePtr), nodeLen, uint64(outPtr))
 }
 
-// sockGetaddrinfo is the body of Sock_getaddrinfo and Sock_getaddrinfo64.
 func (w *WasiStubs) sockGetaddrinfo(m *Module, nodePtr uint64, nodeLen int32, outPtr uint64) int32 {
 	w.endUnregistered()
 	host := ""
@@ -8379,17 +7380,11 @@ func (w *WasiStubs) sockGetaddrinfo(m *Module, nodePtr uint64, nodeLen int32, ou
 	return _wasiESUCCESS
 }
 
-// familyHosts is what the lookups of the instances of a fork family gave:
-// for each address in text (wasiSockAddr.ipText), the set of names it was
-// given for. A connect to an address asks the Dial policy with those names
-// (dialAllowed).
 type familyHosts struct {
 	mu    sync.Mutex
 	names map[string]map[string]bool
 }
 
-// hostsLocked returns the family's familyHosts, made on first use. Caller
-// holds w.mu.
 func (w *WasiStubs) hostsLocked() *familyHosts {
 	if w.hosts == nil {
 		w.hosts = &familyHosts{}
@@ -8397,8 +7392,6 @@ func (w *WasiStubs) hostsLocked() *familyHosts {
 	return w.hosts
 }
 
-// recordResolvedHost remembers that a lookup of host gave ip, an address
-// in text (wasiSockAddr.ipText), for the family's connects to it.
 func (w *WasiStubs) recordResolvedHost(ip, host string) {
 	w.mu.Lock()
 	hosts := w.hostsLocked()
@@ -8414,10 +7407,6 @@ func (w *WasiStubs) recordResolvedHost(ip, host string) {
 	hosts.names[ip][host] = true
 }
 
-// dialAllowed asks the Dial policy about a connect on network to the
-// address ip (in text) and port: once with each name the family's lookups
-// gave ip for, in sorted order, until one allows, or once with the host ""
-// when they gave it for none. nil denies.
 func (w *WasiStubs) dialAllowed(network, ip string, port int) bool {
 	w.mu.Lock()
 	hook := w.cfg.Dial
@@ -8440,29 +7429,10 @@ func (w *WasiStubs) dialAllowed(network, ip string, port int) bool {
 	return false
 }
 
-// guestLookup is the operation, of every path import, of looking up the
-// names guestName resolves a ".." by, for WASIConfig.Errors.
 const guestLookup = "path lookup"
 
-// guestMaxSymlinks is how many symbolic links guestName follows in one
-// name: Linux's MAXSYMLINKS (include/linux/namei.h), as the guest's errno
-// numbers are Linux's.
 const guestMaxSymlinks = 40
 
-// guestName returns the name the FS is given for the guest path raw, which
-// is relative to the root: the one name of FS's doc, which fs.ValidPath
-// accepts once a trailing "/" is taken off. Empty and "." elements go; a
-// trailing "/", "/." or "/.." becomes one trailing "/", which asks for a
-// directory (a call that changes the name looks at its last element first:
-// guestLast).
-// ".." is resolved as os.Root's doInRoot and the system's namei resolve
-// it: ".." of the root is the root, and any other takes back the element
-// before it, once that is known to be a directory and not a symbolic link,
-// whose target is put in its place (from the root for an absolute one).
-// Only those elements are looked up (guestLstat), so a name without ".."
-// is not. It returns a wasi errno: that of the lookup (ENOENT, EACCES,
-// ...), ENOTDIR for an element before ".." that is no
-// directory, ELOOP past guestMaxSymlinks links. Callers must NOT hold w.mu.
 func (w *WasiStubs) guestName(raw string) (string, int32) {
 	elems := func(name string) []string {
 		return slices.DeleteFunc(strings.Split(name, "/"), func(e string) bool { return e == "" || e == "." })
@@ -8509,10 +7479,6 @@ func (w *WasiStubs) guestName(raw string) (string, int32) {
 	return strings.Join(parts, "/"), _wasiESUCCESS
 }
 
-// atDir returns the entry of dirFd, the directory descriptor of a path call,
-// whose names are relative to it: nil for the preopened root, whose names
-// are the FS's own. errno: EBADF for a dirFd that is not open, ENOTDIR for
-// one that is no directory, as openat(2) has them.
 func (w *WasiStubs) atDir(dirFd int32) (*wasiOpen, int32) {
 	if w.preopened(dirFd) {
 		return nil, _wasiESUCCESS
@@ -8529,14 +7495,6 @@ func (w *WasiStubs) atDir(dirFd int32) (*wasiOpen, int32) {
 	return op, _wasiESUCCESS
 }
 
-// atPath returns the guest path that raw, a path relative to from (atDir),
-// names: raw itself for the preopened root and for an absolute raw, which
-// openat(2) takes from the root, and for another directory the path it was
-// opened under followed by raw, as wazero's atPath has it (not path.Join,
-// which would fold a ".." that guestName resolves after links). An empty
-// raw relative to another directory names nothing (ENOENT), as for
-// openat(2); the preopened root's is raw itself, which guestName makes
-// the root.
 func atPath(from *wasiOpen, raw string) (string, int32) {
 	switch {
 	case from == nil || path.IsAbs(raw):
@@ -8547,12 +7505,6 @@ func atPath(from *wasiOpen, raw string) (string, int32) {
 	return guestPath(from.path) + "/" + raw, _wasiESUCCESS
 }
 
-// atName returns from's directory as an FS (wasiOpen.root) and the name in
-// it that raw, relative to from (atDir), is: for a directory that has one,
-// and a relative raw that names something in it without a ".." element,
-// whose resolution starts above it. ok is false otherwise, and the name is
-// found by atPath's path. The caller has found raw is no name of the
-// guest's own descriptors.
 func atName(from *wasiOpen, raw string) (root FS, name string, ok bool) {
 	if from == nil || from.root == nil || path.IsAbs(raw) {
 		return nil, "", false
@@ -8572,10 +7524,6 @@ func atName(from *wasiOpen, raw string) (root FS, name string, ok bool) {
 	return from.root, name, true
 }
 
-// atFS returns the FS a path call gives its name to, and that name, for
-// raw, relative to from (atDir), whose name in the instance's FS is name:
-// from's directory and the name in it where atName finds one, the
-// instance's FS and name otherwise. Callers must NOT hold w.mu.
 func (w *WasiStubs) atFS(from *wasiOpen, raw, name string) (FS, string) {
 	if root, rel, ok := atName(from, raw); ok {
 		return root, rel
@@ -8585,9 +7533,6 @@ func (w *WasiStubs) atFS(from *wasiOpen, raw, name string) (FS, string) {
 	return w.fs(), name
 }
 
-// atFS2 is atFS for the two names of a rename or a link: one directory's
-// when both are relative to it and found in it, the instance's FS's
-// otherwise.
 func (w *WasiStubs) atFS2(oldFrom *wasiOpen, oldRaw, oldName string, newFrom *wasiOpen, newRaw, newName string) (FS, string, string) {
 	if oldFrom == newFrom {
 		root, a, ok := atName(oldFrom, oldRaw)
@@ -8600,18 +7545,12 @@ func (w *WasiStubs) atFS2(oldFrom *wasiOpen, oldRaw, oldName string, newFrom *wa
 	return w.fs(), oldName, newName
 }
 
-// The kinds of the last element of a guest path, Linux's last_type (LAST_NORM,
-// LAST_DOT, LAST_DOTDOT), which a call that makes, removes or renames the
-// name refuses but the first of.
 const (
 	lastName = iota
 	lastDot
 	lastDotDot
 )
 
-// guestLast returns the kind of the last element of the guest path raw. A
-// path of "." elements alone is the root, which the guest's C library
-// names so: an ordinary name.
 func guestLast(raw string) int {
 	parts := slices.DeleteFunc(strings.Split(raw, "/"), func(e string) bool { return e == "" })
 	switch {
@@ -8625,8 +7564,6 @@ func guestLast(raw string) int {
 	return lastName
 }
 
-// guestDirectory returns 0 when name, a name guestName gave, leads to a
-// directory, and the errno of looking it up, or ENOTDIR, otherwise.
 func (w *WasiStubs) guestDirectory(name string) int32 {
 	dir, _, _, errno := w.guestLstat(name)
 	switch {
@@ -8638,13 +7575,6 @@ func (w *WasiStubs) guestDirectory(name string) int32 {
 	return _wasiESUCCESS
 }
 
-// guestLstat tells what name, a name of guestName's form that a ".."
-// follows, is without following it: a directory, or a symbolic link and
-// its target. A directory that lists the guest's own descriptors is a
-// directory; a descriptor's name is, as on Linux, a link that leads to the
-// descriptor itself and not to its target: ENOTDIR for one that is no
-// directory's, ENOTSUP for a directory's, from which no name is resolved
-// (ownDescriptorLocked). errno is a wasi errno.
 func (w *WasiStubs) guestLstat(name string) (dir bool, target string, link bool, errno int32) {
 	switch n, rest, named, listing := ownDescriptorPath(name, w.guestPID); {
 	case listing != "":
@@ -8677,37 +7607,15 @@ func (w *WasiStubs) guestLstat(name string) (dir bool, target string, link bool,
 	return false, target, true, _wasiESUCCESS
 }
 
-// checkNet consults the network policy hook; without one every operation
-// is denied. Returns true when the operation is permitted. Callers must
-// NOT hold w.mu.
 func (w *WasiStubs) checkNet(op string) bool {
 	hook := w.cfg.NetAccess
 	return hook != nil && hook(op)
 }
 
-// guestMemory returns the guest's linear memory as the guest sees it: the
-// first memory.size bytes (memSize) of the module's memory slice. Every
-// bound the stubs put on a guest address comes from here, so that an
-// address at or past memory.size is refused as wasm refuses it. For a
-// shared memory the slice spans the memory's whole ceiling from the start
-// and only memSize says how much of it the guest may touch; another agent
-// may grow the memory at any moment, which raises memSize and leaves the
-// slice and its backing array as they are, so a view taken here stays
-// valid. A memory the caller handed to the constructor (NewWithMemory,
-// NewFromSnapshot) may be longer than memSize in the same way, until
-// memory.grow reslices it. Any other memory's slice is memory.size long.
 func (w *WasiStubs) guestMemory(m *Module) []byte {
 	return m.Memory[:m.MemSize.Load()]
 }
 
-// memBytes returns the n bytes of guest memory at off, m.memory[off :
-// off+n], or nil when any of them lies outside the guest's memory
-// (guestMemory; the wasi function should then return EFAULT / EINVAL).
-// off and n are the guest's address and size at full width: a wasm32
-// guest's zero-extended (zext), a memory64 guest's as they are. No sum of
-// them wraps around, so a guest address with bits above the memory's size
-// set never aliases memory below it. Callers must hold any locks they need
-// on the wasm side; WasiStubs.mu is independent.
 func (w *WasiStubs) memBytes(m *Module, off, n uint64) []byte {
 	mem := w.guestMemory(m)
 	size := uint64(len(mem))
@@ -8717,30 +7625,12 @@ func (w *WasiStubs) memBytes(m *Module, off, n uint64) []byte {
 	return mem[off : off+n]
 }
 
-// memSlice is memBytes for the i32 address and size of a binding that
-// only a wasm32 guest has.
 func (w *WasiStubs) memSlice(m *Module, off, n int32) []byte {
 	return w.memBytes(m, zext(off), zext(n))
 }
 
-// zext widens a wasm32 guest's i32 that stands for an address or a size,
-// both unsigned there, to the full width the bindings shared with a
-// memory64 guest take.
 func zext(v int32) uint64 { return uint64(uint32(v)) }
 
-// wasiABI is the width in bytes of a pointer and of __wasi_size_t in the
-// guest's C library: 4 for a wasm32 module, 8 for a memory64 one (LP64).
-// The records whose layout depends on it — iovecs, the argv and environ
-// tables, prestat, the size a call writes back — are read and written
-// through it. A binding knows it by which of its two methods was called:
-// the wasm32 one passes wasiABI32, its *64 twin wasiABI64.
-//
-// A memory64 guest passes every argument of the standard imports as a
-// pointer-width i64. Codegen binds such a module's imports to the methods
-// named <Name>64 (importMethodName); a wasm32 module binds the ones without
-// the suffix. The two methods of an import are thin wrappers over one body,
-// which takes the guest's addresses as uint64 — a wasm32 guest's
-// zero-extended (zext), a memory64 guest's as they are, never truncated.
 type wasiABI uint64
 
 const (
@@ -8748,10 +7638,8 @@ const (
 	wasiABI64 wasiABI = 8
 )
 
-// wordSize is the size of a pointer or __wasi_size_t.
 func (a wasiABI) wordSize() uint64 { return uint64(a) }
 
-// word reads the pointer or __wasi_size_t at the start of b.
 func (a wasiABI) word(b []byte) uint64 {
 	if a == wasiABI32 {
 		return uint64(binary.LittleEndian.Uint32(b))
@@ -8759,7 +7647,6 @@ func (a wasiABI) word(b []byte) uint64 {
 	return binary.LittleEndian.Uint64(b)
 }
 
-// putWord writes v as a pointer or __wasi_size_t at the start of b.
 func (a wasiABI) putWord(b []byte, v uint64) {
 	if a == wasiABI32 {
 		binary.LittleEndian.PutUint32(b, uint32(v))
@@ -8768,7 +7655,6 @@ func (a wasiABI) putWord(b []byte, v uint64) {
 	binary.LittleEndian.PutUint64(b, v)
 }
 
-// errno values used below (subset; see wasi-libc errno.h).
 const (
 	_wasiESUCCESS     int32 = 0
 	_wasiE2BIG        int32 = 1
@@ -8815,10 +7701,6 @@ const (
 	_wasiEXDEV        int32 = 75
 )
 
-// guestErrno returns the wasi errno of err, the failure of the operation op
-// (the import's name, or the name of the operation that imports share):
-// wasiErrnoOf's. An error it has no errno for is EIO, and told
-// WASIConfig.Errors.
 func (w *WasiStubs) guestErrno(op string, err error) int32 {
 	errno, known := wasiErrnoOf(err)
 	if !known {
@@ -8827,18 +7709,11 @@ func (w *WasiStubs) guestErrno(op string, err error) int32 {
 	return errno
 }
 
-// wasiErrnoOf returns the wasi errno of err, and whether there is one: that
-// of the syscall.Errno it carries (wrapped or not) when wasi has the error,
-// otherwise that of the kind of error the standard library tells it is
-// (fs.ErrNotExist, errors.ErrUnsupported, a net.Error's Timeout,
-// exec.ErrNotFound and the like). EIO for any other error.
 func wasiErrnoOf(err error) (int32, bool) {
 	if err == nil {
 		return _wasiESUCCESS, true
 	}
-	// The error number of the system call that failed says exactly which
-	// error it is; what follows tells only the kinds package os knows
-	// apart.
+
 	var number syscall.Errno
 	if errors.As(err, &number) {
 		if wasi, ok := wasiErrno(number); ok {
@@ -8896,11 +7771,6 @@ func wasiErrnoOf(err error) (int32, bool) {
 	return _wasiEIO, false
 }
 
-// totalBytes sums len(s)+1 over s in a uint64 and reports whether the
-// total fits in an int32 (i.e. is representable as a wasm-side i32
-// length). Callers route the result through memBytes and an OOB on a
-// pathologically long arg list surfaces as EFAULT to the guest rather
-// than a host-side panic via a wrapped-int32 length.
 func totalBytesPlusNul(ss []string) (int32, bool) {
 	var total uint64
 	for _, s := range ss {
@@ -8921,7 +7791,6 @@ func (w *WasiStubs) Args_get64(m *Module, argv, argvBuf int64) int32 {
 	return w.argsGet(m, wasiABI64, uint64(argv), uint64(argvBuf))
 }
 
-// argsGet is the body of Args_get and Args_get64.
 func (w *WasiStubs) argsGet(m *Module, abi wasiABI, argv, argvBuf uint64) int32 {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -8937,7 +7806,6 @@ func (w *WasiStubs) Args_sizes_get64(m *Module, argcPtr, argvBufLenPtr int64) in
 	return w.argsSizesGet(m, wasiABI64, uint64(argcPtr), uint64(argvBufLenPtr))
 }
 
-// argsSizesGet is the body of Args_sizes_get and Args_sizes_get64.
 func (w *WasiStubs) argsSizesGet(m *Module, abi wasiABI, argcPtr, argvBufLenPtr uint64) int32 {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -8953,7 +7821,6 @@ func (w *WasiStubs) Environ_get64(m *Module, envv, envBuf int64) int32 {
 	return w.environGet(m, wasiABI64, uint64(envv), uint64(envBuf))
 }
 
-// environGet is the body of Environ_get and Environ_get64.
 func (w *WasiStubs) environGet(m *Module, abi wasiABI, envv, envBuf uint64) int32 {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -8969,17 +7836,12 @@ func (w *WasiStubs) Environ_sizes_get64(m *Module, envcPtr, envBufLenPtr int64) 
 	return w.environSizesGet(m, wasiABI64, uint64(envcPtr), uint64(envBufLenPtr))
 }
 
-// environSizesGet is the body of Environ_sizes_get and Environ_sizes_get64.
 func (w *WasiStubs) environSizesGet(m *Module, abi wasiABI, envcPtr, envBufLenPtr uint64) int32 {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.putStrVecSizes(m, abi, envcPtr, envBufLenPtr, w.cfg.Env)
 }
 
-// putStrVec writes ss the way args_get and environ_get hand a list of
-// strings to the guest: a char* table of len(ss) guest pointers at vec,
-// and the NUL-terminated strings they point to packed at buf. Every
-// window is validated before anything is written.
 func (w *WasiStubs) putStrVec(m *Module, abi wasiABI, vec, buf uint64, ss []string) int32 {
 
 	vecBytes := uint64(len(ss)) * abi.wordSize()
@@ -9012,9 +7874,6 @@ func (w *WasiStubs) putStrVec(m *Module, abi wasiABI, vec, buf uint64, ss []stri
 	return _wasiESUCCESS
 }
 
-// putStrVecSizes writes what args_sizes_get and environ_sizes_get report
-// about ss: its length at countPtr and the bytes its strings take with
-// their NULs at bufLenPtr, both __wasi_size_t.
 func (w *WasiStubs) putStrVecSizes(m *Module, abi wasiABI, countPtr, bufLenPtr uint64, ss []string) int32 {
 	countSlice := w.memBytes(m, countPtr, abi.wordSize())
 	bufLenSlice := w.memBytes(m, bufLenPtr, abi.wordSize())
@@ -9039,7 +7898,6 @@ func (w *WasiStubs) Clock_res_get64(m *Module, clockID, resPtr int64) int32 {
 	return w.clockResGet(m, int32(clockID), uint64(resPtr))
 }
 
-// clockResGet is the body of Clock_res_get and Clock_res_get64.
 func (w *WasiStubs) clockResGet(m *Module, clockID int32, resPtr uint64) int32 {
 
 	out := w.memBytes(m, resPtr, 8)
@@ -9059,7 +7917,6 @@ func (w *WasiStubs) Clock_time_get64(m *Module, clockID, precision, timePtr int6
 	return w.clockTimeGet(m, int32(clockID), precision, uint64(timePtr))
 }
 
-// clockTimeGet is the body of Clock_time_get and Clock_time_get64.
 func (w *WasiStubs) clockTimeGet(m *Module, clockID int32, precision int64, timePtr uint64) int32 {
 	out := w.memBytes(m, timePtr, 8)
 	if out == nil {
@@ -9073,8 +7930,6 @@ func (w *WasiStubs) clockTimeGet(m *Module, clockID int32, precision int64, time
 	return _wasiESUCCESS
 }
 
-// clockNanos is the layout-independent body of clock_time_get, shared
-// by the wasm32 and wasm64 bindings.
 func (w *WasiStubs) clockNanos(clockID int32) (uint64, int32) {
 	switch clockID {
 	case 0:
@@ -9086,8 +7941,6 @@ func (w *WasiStubs) clockNanos(clockID int32) (uint64, int32) {
 	}
 }
 
-// monotonicNanos reads the guest's monotonic clock
-// (WASIConfig.MonotonicClock).
 func (w *WasiStubs) monotonicNanos() uint64 {
 	if w.cfg.MonotonicClock != nil {
 		return w.cfg.MonotonicClock()
@@ -9095,8 +7948,6 @@ func (w *WasiStubs) monotonicNanos() uint64 {
 	return uint64(time.Since(w.monoStart).Nanoseconds())
 }
 
-// monotonicAfter returns the reading of the monotonic clock d after
-// reading, the largest reading for one beyond it.
 func monotonicAfter(reading uint64, d time.Duration) uint64 {
 	at, carry := bits.Add64(reading, uint64(d), 0)
 	if carry != 0 {
@@ -9105,8 +7956,6 @@ func monotonicAfter(reading uint64, d time.Duration) uint64 {
 	return at
 }
 
-// readingsApart returns the time from reading until a clock reads at: 0
-// once it has, and at most the longest time.Duration.
 func readingsApart(reading, at uint64) time.Duration {
 	if at <= reading {
 		return 0
@@ -9114,8 +7963,6 @@ func readingsApart(reading, at uint64) time.Duration {
 	return time.Duration(min(at-reading, math.MaxInt64))
 }
 
-// closeWasiOpens closes the descriptors of ops (closeWasiOpen), which have
-// left the table, and joins the errors.
 func closeWasiOpens(ops []*wasiOpen) error {
 	var err error
 	for _, op := range ops {
@@ -9124,11 +7971,6 @@ func closeWasiOpens(ops []*wasiOpen) error {
 	return err
 }
 
-// closeWasiOpen releases every underlying handle held by op and
-// joins any Close errors so callers can map them to a wasi errno
-// instead of silently dropping the failure. The caller has cleared op's
-// last slot (clearSlotLocked), and does not hold w.mu: a close of a
-// descriptor of the host's waits for the calls that use it meanwhile.
 func closeWasiOpen(op *wasiOpen) error {
 	op.mu.Lock()
 	f, conn, listener, root := op.f, op.conn, op.listener, op.root
@@ -9174,8 +8016,6 @@ func closeWasiOpen(op *wasiOpen) error {
 	return err
 }
 
-// wakeWaitersLocked ends the waits in poll(2) for the entry's descriptor
-// (addWaiter). Caller holds op.mu.
 func (op *wasiOpen) wakeWaitersLocked() error {
 	var err error
 	for wk := range op.waiters {
@@ -9216,7 +8056,6 @@ func (w *WasiStubs) Fd_fdstat_get64(m *Module, fd, ptr int64) int32 {
 	return w.fdFdstatGet(m, int32(fd), uint64(ptr))
 }
 
-// fdFdstatGet is the body of Fd_fdstat_get and Fd_fdstat_get64.
 func (w *WasiStubs) fdFdstatGet(m *Module, fd int32, ptr uint64) int32 {
 
 	out := w.memBytes(m, ptr, 24)
@@ -9226,13 +8065,10 @@ func (w *WasiStubs) fdFdstatGet(m *Module, fd int32, ptr uint64) int32 {
 	return w.fdstatFill(fd, out)
 }
 
-// fdstatFill writes the 24-byte fdstat for fd into out — the shared
-// body of the 32- and 64-bit Fd_fdstat_get bindings (the struct holds
-// no pointers, so the layout is width-independent).
 func (w *WasiStubs) fdstatFill(fd int32, out []byte) int32 {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	var ftype byte = 4 // regular file
+	var ftype byte = 4
 	var fdflags uint16
 
 	rights := ^uint64(0)
@@ -9279,7 +8115,6 @@ func (w *WasiStubs) fdstatFill(fd int32, out []byte) int32 {
 	return _wasiESUCCESS
 }
 
-// The rights of fd_fdstat_get that tell what a descriptor is open for.
 const (
 	wasiRightFdRead    uint64 = 1 << 1
 	wasiRightFdSeek    uint64 = 1 << 2
@@ -9288,12 +8123,6 @@ const (
 	wasiRightFdReaddir uint64 = 1 << 14
 )
 
-// wasiRootRights are the rights of the preopened root, which has no open
-// file: the path calls (path_create_directory 9, path_create_file 10,
-// path_link_source 11, path_link_target 12, path_open 13, path_readlink
-// 15, path_rename_source 16, path_rename_target 17, path_filestat_get 18,
-// path_filestat_set_size 19, path_filestat_set_times 20, path_symlink 24,
-// path_remove_directory 25, path_unlink_file 26) and fd_filestat_get 21.
 const wasiRootRights uint64 = 1<<9 | 1<<10 | 1<<11 | 1<<12 | 1<<13 | 1<<15 |
 	1<<16 | 1<<17 | 1<<18 | 1<<19 | 1<<20 | 1<<21 | 1<<24 | 1<<25 | 1<<26
 
@@ -9363,7 +8192,6 @@ func (w *WasiStubs) Fd_filestat_get64(m *Module, fd, ptr int64) int32 {
 	return w.fdFilestatGet(m, int32(fd), uint64(ptr))
 }
 
-// fdFilestatGet is the body of Fd_filestat_get and Fd_filestat_get64.
 func (w *WasiStubs) fdFilestatGet(m *Module, fd int32, ptr uint64) int32 {
 
 	out := w.memBytes(m, ptr, 64)
@@ -9373,8 +8201,6 @@ func (w *WasiStubs) fdFilestatGet(m *Module, fd int32, ptr uint64) int32 {
 	return w.filestatOf(fd, out)
 }
 
-// filestatOf writes the filestat of Fd_filestat_get for fd to out and
-// returns a wasi errno.
 func (w *WasiStubs) filestatOf(fd int32, out []byte) int32 {
 	w.mu.Lock()
 	op := w.openLocked(fd)
@@ -9485,25 +8311,14 @@ func (w *WasiStubs) Fd_filestat_set_times64(m *Module, fd, atim, mtim, fstFlags 
 	return w.Fd_filestat_set_times(m, int32(fd), atim, mtim, int32(fstFlags))
 }
 
-// combine64 reconstructs an unsigned 64-bit time value from a pair of
-// 32-bit args. WASI signature uses two i32s for the nanosecond timestamp
-// in fd_filestat_set_times.
 func combine64(hi, lo int32) uint64 {
 	return (uint64(uint32(hi)) << 32) | uint64(uint32(lo))
 }
 
-// filetimesNeedCurrent reports whether a fstFlags bitmask leaves the access
-// or the modification time as it is (neither its explicit nor its "now" bit
-// is set), so that the file's current times have to be read first.
 func filetimesNeedCurrent(fstFlags int32) bool {
 	return fstFlags&(0x1|0x2) == 0 || fstFlags&(0x4|0x8) == 0
 }
 
-// resolveFiletimes decides the (atime, mtime) pair to apply given a
-// fstFlags bitmask. Bits 0x2 (ATIME_NOW) and 0x8 (MTIME_NOW) override the
-// explicit values with time.Now(). A time whose bits are both unset keeps
-// its value from current, the file's stat, which the caller supplies
-// whenever filetimesNeedCurrent says one is needed.
 func resolveFiletimes(atimNs, mtimNs uint64, fstFlags int32, current os.FileInfo) (time.Time, time.Time) {
 	now := time.Now()
 	var atime, mtime time.Time
@@ -9535,7 +8350,6 @@ func (w *WasiStubs) Fd_prestat_get64(m *Module, fd, ptr int64) int32 {
 	return w.fdPrestatGet(m, wasiABI64, int32(fd), uint64(ptr))
 }
 
-// fdPrestatGet is the body of Fd_prestat_get and Fd_prestat_get64.
 func (w *WasiStubs) fdPrestatGet(m *Module, abi wasiABI, fd int32, ptr uint64) int32 {
 
 	if fd != wasiPreopenFD || !w.preopened(fd) {
@@ -9560,8 +8374,6 @@ func (w *WasiStubs) Fd_prestat_dir_name64(m *Module, fd, buf, buflen int64) int3
 	return w.fdPrestatDirName(m, int32(fd), uint64(buf), buflen)
 }
 
-// fdPrestatDirName is the body of Fd_prestat_dir_name and
-// Fd_prestat_dir_name64.
 func (w *WasiStubs) fdPrestatDirName(m *Module, fd int32, buf uint64, buflen int64) int32 {
 	if fd != wasiPreopenFD || !w.preopened(fd) {
 		return _wasiEBADF
@@ -9586,7 +8398,6 @@ func (w *WasiStubs) Fd_read64(m *Module, fd, iovs, iovsLen, nreadPtr int64) int3
 	return w.fdRead(m, wasiABI64, int32(fd), uint64(iovs), uint64(iovsLen), uint64(nreadPtr))
 }
 
-// fdRead is the body of Fd_read and Fd_read64.
 func (w *WasiStubs) fdRead(m *Module, abi wasiABI, fd int32, iovs, iovsLen, nreadPtr uint64) int32 {
 	w.endUnregistered()
 	w.mu.Lock()
@@ -9623,15 +8434,8 @@ func (w *WasiStubs) fdRead(m *Module, abi wasiABI, fd int32, iovs, iovsLen, nrea
 	return op.afterShutdown(errno, false)
 }
 
-// wasiMaxIovecs is the most entries a ciovec/iovec array may have.
 const wasiMaxIovecs = 1 << 20
 
-// iovecSlices resolves a ciovec/iovec array (iovsLen entries at iovs of a
-// guest pointer and a __wasi_size_t each: {u32 ptr, u32 len} for a wasm32
-// guest, {u64 ptr, u64 len} for a memory64 one) into the backing memory
-// windows. Every entry is validated before any I/O happens, so a bad iovec
-// faults the whole call instead of after a partial transfer. An array of
-// more than wasiMaxIovecs entries is refused.
 func (w *WasiStubs) iovecSlices(m *Module, abi wasiABI, iovs, iovsLen uint64) ([][]byte, bool) {
 
 	stride := 2 * abi.wordSize()
@@ -9654,12 +8458,6 @@ func (w *WasiStubs) iovecSlices(m *Module, abi wasiABI, iovs, iovsLen uint64) ([
 	return bufs, true
 }
 
-// readVec fills bufs from src in order, stopping at the first error
-// (EOF included) or short read; returns the bytes read, or the errno of
-// an error other than EOF that left nothing read. Shared by fd_read,
-// fd_pread and sock_recv. Unless whole is set (src is a regular file), it
-// also stops after the first read that returned data: reading on from a
-// pipe, a terminal or a socket would wait for data that has not come.
 func (w *WasiStubs) readVec(call string, src io.Reader, bufs [][]byte, whole bool) (uint64, int32) {
 	var total uint64
 	for _, buf := range bufs {
@@ -9675,9 +8473,6 @@ func (w *WasiStubs) readVec(call string, src io.Reader, bufs [][]byte, whole boo
 	return total, _wasiESUCCESS
 }
 
-// writeVec drains bufs into dst in order, stopping at the first failed
-// write; returns the bytes written, or the errno of an error that left
-// nothing written. Shared by fd_write and fd_pwrite.
 func (w *WasiStubs) writeVec(call string, dst io.Writer, bufs [][]byte) (uint64, int32) {
 	var total uint64
 	for _, buf := range bufs {
@@ -9693,12 +8488,6 @@ func (w *WasiStubs) writeVec(call string, dst io.Writer, bufs [][]byte) (uint64,
 	return total, _wasiESUCCESS
 }
 
-// writeFd writes bufs to dst, the destination of the entry op, the way
-// write(2) does: a stream takes what it has room for (see
-// writePolledStream, writeHostStream), anything else takes all of it. A
-// write that transferred nothing reports why; one that transferred
-// something reports the count, and the failure meets the guest's next
-// write. flags are those of the write to a stream (wasiMsg...).
 func (w *WasiStubs) writeFd(m *Module, call string, op *wasiOpen, dst io.Writer, bufs [][]byte, flags int32) (uint64, int32) {
 	if stream, blocks := op.writeBlocks(dst); blocks {
 		if w.netpolled(op, stream) {
@@ -9709,20 +8498,11 @@ func (w *WasiStubs) writeFd(m *Module, call string, op *wasiOpen, dst io.Writer,
 	return w.writeVec(call, dst, bufs)
 }
 
-// The flags of one write to a stream: what the MSG_ flags of send(2) ask
-// for, in the host's own numbering (libc's numbers differ from libc to
-// libc).
 const (
-	wasiMsgDontWait int32 = 4 // this call does not wait, whatever O_NONBLOCK says
-	wasiMsgNoSignal int32 = 8 // a broken pipe or connection is EPIPE without SIGPIPE
+	wasiMsgDontWait int32 = 4
+	wasiMsgNoSignal int32 = 8
 )
 
-// signalBrokenPipe returns errno, the outcome of a write or send with flags
-// (wasiMsg...) by the thread whose module m is. A write to a pipe or socket
-// nobody reads from any more is EPIPE, and the kernel sends the writing
-// thread SIGPIPE as well unless the send asked for none (wasiMsgNoSignal):
-// the guest's own call raises it for the thread, as raise(3) does (Linux's
-// send_sig(SIGPIPE, current)).
 func (w *WasiStubs) signalBrokenPipe(m *Module, errno, flags int32) int32 {
 	if errno == _wasiEPIPE && flags&wasiMsgNoSignal == 0 && !w.takeSignal(wasiSIGPIPE) {
 		w.raiseOwn(m, wasiSIGPIPE, true)
@@ -9730,16 +8510,6 @@ func (w *WasiStubs) signalBrokenPipe(m *Module, errno, flags int32) int32 {
 	return errno
 }
 
-// writePolledStream writes bufs to dst, a stream of the entry op that the
-// Go runtime polls (netpolled), as the guest asked for it. flags are those
-// of the write (wasiMsg...). A write that does not wait — O_NONBLOCK, or
-// wasiMsgDontWait whatever O_NONBLOCK says — is one writev(2) (writeNow),
-// which takes what there is room for and reports EAGAIN when that is
-// nothing; to a standard stream of the embedder's, which can change the
-// mode of its description, it is writeHostStream's, which asks the mode
-// first. A write that waits is writeInterruptibly's; what there is room
-// for when a signal ends its wait is written all the same, as write(2)
-// takes it from a process with a signal pending.
 func (w *WasiStubs) writePolledStream(m *Module, call string, op *wasiOpen, dst streamWriter, bufs [][]byte, flags int32) (uint64, int32) {
 	now := func() (uint64, int32) {
 		if op.stdio != 0 {
@@ -9760,10 +8530,6 @@ func (w *WasiStubs) writePolledStream(m *Module, call string, op *wasiOpen, dst 
 	return n, errno
 }
 
-// writeNow writes bufs to dst with one writev(2) in its Control
-// (tryStream), which does not wait in a descriptor in non-blocking mode:
-// EAGAIN when nothing fits. One writev(2) takes the buffers as one write: a
-// datagram is one message.
 func (w *WasiStubs) writeNow(call string, dst syscall.Conn, bufs [][]byte) (uint64, int32) {
 	n, again, errno := w.tryStream(call, dst, func(fd uintptr) (int, bool, error) { return writevRaw(fd, bufs) })
 	if errno == _wasiESUCCESS && again {
@@ -9772,14 +8538,6 @@ func (w *WasiStubs) writeNow(call string, dst syscall.Conn, bufs [][]byte) (uint
 	return uint64(n), errno
 }
 
-// writeInterruptibly writes all of bufs to dst, a stream of the entry op
-// that the Go runtime polls, waiting for room in its poller. It takes the
-// turn at the stream's output before it writes anything and holds it until
-// all is written, so that two writes that wait do not mix, as Go's
-// internal/poll FD.Write holds its write lock; only the holder of the turn
-// sets the deadline that bounds the wait. A signal posted to the guest
-// meanwhile ends the wait, with EINTR when nothing was written yet and the
-// count otherwise (the next call that waits then reports the signal).
 func (w *WasiStubs) writeInterruptibly(m *Module, call string, op *wasiOpen, dst streamWriter, bufs [][]byte) (uint64, int32) {
 	rc, err := dst.SyscallConn()
 	if err != nil {
@@ -9802,9 +8560,7 @@ func (w *WasiStubs) writeInterruptibly(m *Module, call string, op *wasiOpen, dst
 		var n int
 		var again bool
 		var writeErr, waitErr error
-		// wake sets a deadline, which must not outlive the attempt. A
-		// stream closed meanwhile refuses it, as it may have refused
-		// wake's: the closing is what the write failed of.
+
 		var wakeErr error
 		clearDeadline := func() error { return errors.Join(wakeErr, dst.SetWriteDeadline(time.Time{})) }
 		interrupted, woken, refused := w.blockingAttempt(m,
@@ -9877,27 +8633,6 @@ func (w *WasiStubs) writeInterruptibly(m *Module, call string, op *wasiOpen, dst
 	return 0, _wasiESUCCESS
 }
 
-// writeHostStream writes bufs to dst, a descriptor of the host's whose
-// write can block (writeBlocks) and the destination of the entry op, that
-// the Go runtime does not poll for the entry (netpolled), as the guest
-// asked for it, one writev(2) at a time in the descriptor's Control
-// (tryStream): one writev(2) takes the buffers as one write, and a datagram
-// is one message. flags are those of the write (wasiMsg...).
-//
-// A write that does not wait — O_NONBLOCK, or wasiMsgDontWait whatever
-// O_NONBLOCK says — takes what there is room for right now and reports
-// EAGAIN when that is nothing, without the turn at the stream's output.
-//
-// A write that waits takes that turn before it writes anything and holds it
-// until all is written, as writeInterruptibly does. Where it is made in
-// steps (writesInSteps), it writes in steps that do not wait in the kernel
-// whatever the mode of the open file description (writeWithoutWaiting), and
-// waits for room in poll(2) between them: a signal posted to the guest
-// meanwhile ends the wait, with EINTR when nothing was written and the count
-// otherwise; what there is room for then is written all the same, as
-// write(2) takes it from a process with a signal pending. Elsewhere each
-// writev(2) is one, which to a descriptor in blocking mode waits in the
-// kernel until all is written, and a signal does not end it.
 func (w *WasiStubs) writeHostStream(m *Module, call string, op *wasiOpen, dst syscall.Conn, bufs [][]byte, flags int32) (uint64, int32) {
 	nonblocking := op.nonblocking() || flags&wasiMsgDontWait != 0
 	if !nonblocking {
@@ -9976,12 +8711,6 @@ func (w *WasiStubs) writeHostStream(m *Module, call string, op *wasiOpen, dst sy
 	return total, _wasiESUCCESS
 }
 
-// writesInSteps reports whether a write that waits to file, the stream of
-// the entry op, is made in steps that do not wait in the kernel
-// (writeWithoutWaiting): where the host has such a write
-// (hostWritesWithoutWaiting), and, wherever poll(2) waits for room, to a
-// pipe, not a FIFO with a name, which the host tells (hostPipeWriteNow),
-// and to a terminal (terminalOf).
 func (op *wasiOpen) writesInSteps(file *os.File) (bool, error) {
 	if hostWritesWithoutWaiting {
 		return true, nil
@@ -9996,11 +8725,6 @@ func (op *wasiOpen) writesInSteps(file *os.File) (bool, error) {
 	return mode&os.ModeNamedPipe != 0 && !namedFIFO, nil
 }
 
-// writeHostOnce is a write that does not wait to dst, a descriptor that can
-// wait in the kernel (hostMayBlock), the destination of the entry op: one
-// call that does not wait in the kernel (writeWithoutWaiting), made by the
-// holder of the turn at the stream's output, which it does not wait for
-// (EAGAIN while a write that waits holds it).
 func (w *WasiStubs) writeHostOnce(call string, op *wasiOpen, dst syscall.Conn, bufs [][]byte) (uint64, int32) {
 	select {
 	case op.outputTurn() <- struct{}{}:
@@ -10018,9 +8742,6 @@ func (w *WasiStubs) writeHostOnce(call string, op *wasiOpen, dst syscall.Conn, b
 	return uint64(n), errno
 }
 
-// streamFile returns the host file dst is, or, for a standard descriptor at
-// its number (writeStandardNumber), the entry's file, which tells what it is
-// open on; nil for any other stream.
 func (op *wasiOpen) streamFile(dst syscall.Conn) *os.File {
 	if file, isFile := dst.(*os.File); isFile {
 		return file
@@ -10029,21 +8750,6 @@ func (op *wasiOpen) streamFile(dst syscall.Conn) *os.File {
 	return file
 }
 
-// writeWithoutWaiting writes bufs once to fd, the descriptor of file, the
-// stream of the entry op, without waiting in the kernel whatever the mode of
-// its open file description, which whoever shares it can change: again
-// reports that it takes nothing right now. The caller holds the turn at the
-// stream's output, so that no other write of the runtime's takes the room
-// it finds. To a socket it is a send that does not wait (MSG_DONTWAIT) where
-// the host honours it; to a pipe what the host tells it takes without
-// waiting, where it tells (hostPipeWriteNow); to a terminal a write of an
-// open file description of its own in non-blocking mode, where it has one
-// (nowaitOf); to anything else, once poll(2) has found room, a write of
-// what it takes without waiting: a pipe no more than PIPE_BUF, a stream
-// socket no more than its low-water mark, a datagram socket the datagram
-// whole, a terminal one byte (it takes what it has room for and waits in
-// the kernel for room for the rest, and tells nobody how much room it
-// has), another character device no more than PIPE_BUF.
 func (op *wasiOpen) writeWithoutWaiting(file *os.File, fd uintptr, bufs [][]byte) (int, bool, error) {
 	mode, _ := op.statOf(file)
 	if mode&os.ModeSocket != 0 && hostSendsWithoutWaiting {
@@ -10104,23 +8810,12 @@ func (op *wasiOpen) writeWithoutWaiting(file *os.File, fd uintptr, bufs [][]byte
 	return writevRaw(fd, bufs)
 }
 
-// The ways poll_oneoff learns whether a descriptor can be written.
 const (
-	pollWriteReady = iota // a write returns at once, with data taken or an error
-	pollWriteNever        // nothing will ever make it writable
-	pollWriteProbe        // the host has to be asked, and waited on
+	pollWriteReady = iota
+	pollWriteNever
+	pollWriteProbe
 )
 
-// writeReadiness decides how poll_oneoff treats a subscription for writing
-// to the entry op, whose destination is dst (see fdDstLocked); stdin is the
-// instance's standard input. When the host has to be asked, stream is what
-// to ask about.
-//
-// The instance's standard input is writable when it is a host stream open
-// both ways, as a terminal is; a descriptor with nothing to write to is
-// never writable, except an unconnected socket, where a write fails at
-// once. Regular files and destinations the host cannot ask about count as
-// writable.
 func (op *wasiOpen) writeReadiness(dst io.Writer, stdin io.Reader) (stream streamWriter, how int) {
 	if op.stdio == 1 {
 		dst, _ = stdin.(io.Writer)
@@ -10144,8 +8839,6 @@ func (op *wasiOpen) writeReadiness(dst io.Writer, stdin io.Reader) (stream strea
 	return stream, pollWriteProbe
 }
 
-// fdSrcLocked returns the io.Reader for fd and (when applicable) the
-// wasiOpen it came from, or nil if fd is invalid. Caller must hold w.mu.
 func (w *WasiStubs) fdSrcLocked(fd int32) (io.Reader, *wasiOpen) {
 
 	op := w.openLocked(fd)
@@ -10168,8 +8861,6 @@ func (w *WasiStubs) fdSrcLocked(fd int32) (io.Reader, *wasiOpen) {
 	return nil, op
 }
 
-// fdDstLocked returns the io.Writer for fd or nil if fd is invalid.
-// Caller must hold w.mu.
 func (w *WasiStubs) fdDstLocked(fd int32) (io.Writer, *wasiOpen) {
 	op := w.openLocked(fd)
 	if op == nil {
@@ -10203,9 +8894,6 @@ func (w *WasiStubs) Fd_pread64(m *Module, fd, iovs, iovsLen, offset, nreadPtr in
 	return w.fdPread(m, wasiABI64, int32(fd), uint64(iovs), uint64(iovsLen), offset, uint64(nreadPtr))
 }
 
-// fdPread is the body of Fd_pread and Fd_pread64: it reads into the
-// buffers of the iovecs from offset in the file, and stops at the end of
-// the file, at an error or at a short read.
 func (w *WasiStubs) fdPread(m *Module, abi wasiABI, fd int32, iovs, iovsLen uint64, offset int64, nreadPtr uint64) int32 {
 	if offset < 0 {
 		return _wasiEINVAL
@@ -10239,8 +8927,6 @@ func (w *WasiStubs) Fd_pwrite64(m *Module, fd, iovs, iovsLen, offset, nwrittenPt
 	return w.fdPwrite(m, wasiABI64, int32(fd), uint64(iovs), uint64(iovsLen), offset, uint64(nwrittenPtr))
 }
 
-// fdPwrite is the body of Fd_pwrite and Fd_pwrite64: it writes the
-// buffers of the iovecs from offset in the file, and stops at an error.
 func (w *WasiStubs) fdPwrite(m *Module, abi wasiABI, fd int32, iovs, iovsLen uint64, offset int64, nwrittenPtr uint64) int32 {
 	if offset < 0 {
 		return _wasiEINVAL
@@ -10274,7 +8960,6 @@ func (w *WasiStubs) Fd_seek64(m *Module, fd, offset, whence, newOffPtr int64) in
 	return w.fdSeek(m, int32(fd), offset, whence, uint64(newOffPtr))
 }
 
-// fdSeek is the body of Fd_seek and Fd_seek64.
 func (w *WasiStubs) fdSeek(m *Module, fd int32, offset, whence int64, newOffPtr uint64) int32 {
 	out := w.memBytes(m, newOffPtr, 8)
 	if out == nil {
@@ -10309,7 +8994,6 @@ func (w *WasiStubs) Fd_tell64(m *Module, fd, offsetPtr int64) int32 {
 	return w.fdTell(m, int32(fd), uint64(offsetPtr))
 }
 
-// fdTell is the body of Fd_tell and Fd_tell64.
 func (w *WasiStubs) fdTell(m *Module, fd int32, offsetPtr uint64) int32 {
 	out := w.memBytes(m, offsetPtr, 8)
 	if out == nil {
@@ -10341,7 +9025,6 @@ func (w *WasiStubs) Fd_write64(m *Module, fd, iovs, iovsLen, nwrittenPtr int64) 
 	return w.fdWrite(m, wasiABI64, int32(fd), uint64(iovs), uint64(iovsLen), uint64(nwrittenPtr))
 }
 
-// fdWrite is the body of Fd_write and Fd_write64.
 func (w *WasiStubs) fdWrite(m *Module, abi wasiABI, fd int32, iovs, iovsLen, nwrittenPtr uint64) int32 {
 	w.endUnregistered()
 	w.mu.Lock()
@@ -10356,8 +9039,7 @@ func (w *WasiStubs) fdWrite(m *Module, abi wasiABI, fd int32, iovs, iovsLen, nwr
 		return _wasiEFAULT
 	}
 	if host := op.hostSocket(); host != nil {
-		// A socket of the host's, written as send(2) writes it: a write
-		// of nothing sends nothing.
+
 		var n uint64
 		errno := _wasiESUCCESS
 		if firstBuffer(bufs) != nil {
@@ -10404,11 +9086,6 @@ func (w *WasiStubs) fdWrite(m *Module, abi wasiABI, fd int32, iovs, iovsLen, nwr
 	return w.signalBrokenPipe(m, op.afterShutdown(errno, true), 0)
 }
 
-// writeStandardNumber is writeFd for a slot that shares the process's
-// standard descriptor (standardNumberLocked): the write is made on number,
-// the descriptor at its number, so that it follows a renumbering done
-// outside the runtime; what dst, the entry op's file, is open on decides
-// how it is made.
 func (w *WasiStubs) writeStandardNumber(m *Module, op *wasiOpen, dst io.Writer, number syscall.Conn, bufs [][]byte) (uint64, int32) {
 	if _, blocks := op.writeBlocks(dst); blocks {
 		return w.writeHostStream(m, "fd_write", op, number, bufs, 0)
@@ -10420,11 +9097,6 @@ func (w *WasiStubs) writeStandardNumber(m *Module, op *wasiOpen, dst io.Writer, 
 	return uint64(n), errno
 }
 
-// socketConn returns the entry of the socket fd and its connection, or
-// the errno of an fd without one: EBADF for an fd that is not open,
-// ENOTSOCK for one that is not a socket (the preopened directories
-// included), ENOTCONN for a socket without a connection, whose entry it
-// returns as well.
 func (w *WasiStubs) socketConn(fd int32) (*wasiOpen, net.Conn, int32) {
 	w.mu.Lock()
 	op := w.openLocked(fd)
@@ -10441,10 +9113,6 @@ func (w *WasiStubs) socketConn(fd int32) (*wasiOpen, net.Conn, int32) {
 	return op, nil, _wasiENOTCONN
 }
 
-// afterShutdown returns the errno of a transfer on op that ended with
-// errno: once Sock_shutdown has closed the connection, which has no half
-// close, a read that fails gets the end of the stream and a write that
-// fails EPIPE, whichever halves the shutdown asked for.
 func (op *wasiOpen) afterShutdown(errno int32, write bool) int32 {
 	switch {
 	case errno == _wasiESUCCESS || !op.shutClosed.Load():
@@ -10558,7 +9226,6 @@ func (w *WasiStubs) Path_chmod64(m *Module, pathPtr int64, pathLen, mode int32) 
 	return w.pathChmod(m, uint64(pathPtr), pathLen, mode)
 }
 
-// pathChmod is the body of Path_chmod and Path_chmod64.
 func (w *WasiStubs) pathChmod(m *Module, pathPtr uint64, pathLen, mode int32) int32 {
 	pathSlice := w.memBytes(m, pathPtr, zext(pathLen))
 	if pathSlice == nil {
@@ -10656,14 +9323,10 @@ func (w *WasiStubs) Proc_umask64(m *Module, mask int32) int32 {
 	return w.Proc_umask(m, mask)
 }
 
-// createMode returns the mode the instance's filesystem is asked for when
-// the guest creates a file or directory with the requested mode, where the
-// runtime takes the mask out (create): the instance's umask taken out of it.
 func (w *WasiStubs) createMode(requested os.FileMode) os.FileMode {
 	return requested &^ w.guestUmask()
 }
 
-// guestUmask returns the file mode creation mask of the instance.
 func (w *WasiStubs) guestUmask() os.FileMode {
 	w.mu.Lock()
 	umask := w.umask
@@ -10674,9 +9337,6 @@ func (w *WasiStubs) guestUmask() os.FileMode {
 	return w.guestProcess().Umask().Perm()
 }
 
-// hostFiles reports whether fsys is one of HostFS's, or an FS of one of
-// their directories (OpenRootFS): its calls are the host's own, made in the
-// host process (the kernel's umask, the FIFO opens the host tells of).
 func hostFiles(fsys FS) bool {
 	switch fsys.(type) {
 	case osFS, rootFS, osDir, hostDir:
@@ -10685,24 +9345,11 @@ func hostFiles(fsys FS) bool {
 	return false
 }
 
-// create runs make, which creates a file, directory or FIFO in fsys with the
-// mode it is given, so that the instance's umask is taken out of the
-// requested mode: for a filesystem of the host's, where the instance's
-// mask is the host process's umask, on the calling goroutine, given the
-// requested mode; otherwise on Linux on the instance's creation thread,
-// given the requested mode, the kernel taking the mask out
-// (creationThread); on another system with a umask (hostHasUmask), given
-// the mode less the mask and exact, which has make give what it creates
-// that mode, the host process's umask the system takes out as well put
-// back (openExactly, makeExactly); for another filesystem, elsewhere and
-// without a creation thread, given the mode less the mask (createMode).
 func (w *WasiStubs) create(fsys FS, requested os.FileMode, make func(perm os.FileMode, exact bool) error) error {
 	if !hostFiles(fsys) {
 		return make(w.createMode(requested), false)
 	}
-	// Where the instance's mask is the host process's, the kernel takes it
-	// out on any thread, or lets a default ACL decide: the creation is
-	// made here, given the requested mode.
+
 	var err error
 	if withHostUmask(w.guestUmask(), func() { err = make(requested, false) }) {
 		return err
@@ -10720,14 +9367,6 @@ func (w *WasiStubs) create(fsys FS, requested os.FileMode, make func(perm os.Fil
 	return make(w.createMode(requested), false)
 }
 
-// openExactly opens name with open, flag having O_CREATE, so that a file
-// the open creates has exactly perm's permission bits, which the system's
-// umask may have taken some of: the file is created exclusively, which
-// tells it from one that is there, and its mode is set through the
-// descriptor (setCreatedPerm). A name that is there is opened with flag; a
-// file that open creates after all — the name is a symbolic link to no
-// file, or was removed between the two opens — keeps the mode the system
-// gave it.
 func openExactly(open func(name string, flag int, perm os.FileMode) (File, error), name string, flag int, perm os.FileMode) (File, error) {
 	f, err := open(name, flag|os.O_EXCL, perm)
 	if errors.Is(err, fs.ErrExist) && flag&os.O_EXCL == 0 {
@@ -10742,16 +9381,6 @@ func openExactly(open func(name string, flag int, perm os.FileMode) (File, error
 	return f, nil
 }
 
-// makeExactly creates name, a directory or FIFO (kind), in fsys with make,
-// so that it has exactly perm's permission bits, which the system's umask
-// may have taken some of: it is made readable by its owner, and is then
-// opened without following a symbolic link at its end (FS.OpenFile with
-// O_NOFOLLOW), to set its mode through the descriptor (setCreatedPerm), as
-// no call here sets the mode of a name without following one. A name that
-// is gone, or is a symbolic link, by then, or a file of another kind, is
-// no longer what the call created, and is left as it is. The open of a
-// FIFO is one for reading that does not wait, which a writer that opens
-// the FIFO at that moment takes for a reader.
 func makeExactly(fsys FS, name string, kind, perm os.FileMode, make func(name string, perm os.FileMode) error) error {
 	if err := make(name, perm|0o400); err != nil {
 		return err
@@ -10769,12 +9398,6 @@ func makeExactly(fsys FS, name string, kind, perm os.FileMode, make func(name st
 	})
 }
 
-// setCreatedPerm gives the file open as f, which the call created, of kind
-// (os.FileMode.Type), the permission bits of perm, keeping its setuid,
-// setgid and sticky bits. A file of another kind is not what the call
-// created, and is left as it is. A mode the system refuses this user or
-// this file (chmodRefused) is left as the system made it, as open(2)
-// leaves out a bit it refuses.
 func setCreatedPerm(f File, kind, perm os.FileMode) error {
 	fi, err := f.Stat()
 	if err != nil {
@@ -10789,12 +9412,6 @@ func setCreatedPerm(f File, kind, perm os.FileMode) error {
 	return nil
 }
 
-// creationThread returns the instance's creation thread, made with the
-// instance's umask under umaskCalls, as Proc_umask sets it: nil on a system
-// without one (hostThreadUmask), where the host process may make none
-// (creationThreadsRefused, told WASIConfig.Errors once a process, op
-// "creation_thread"), after CloseAll, and when the instance's could not be
-// made (told once an instance).
 func (w *WasiStubs) creationThread() *creationThread {
 	if !hostThreadUmask {
 		return nil
@@ -10841,9 +9458,6 @@ var hostUmaskState struct {
 	mask  os.FileMode
 }
 
-// withHostUmask runs f and reports true when mask is the host process's
-// umask, which the kernel then takes out on any thread; it runs nothing
-// and reports false when it is not, or is not known.
 func withHostUmask(mask os.FileMode, f func()) bool {
 	s := &hostUmaskState
 	s.read.Do(func() {
@@ -10872,31 +9486,14 @@ var creationThreadsRefused = sync.OnceValue(func() error {
 
 var reportCreationThreadsRefused sync.Once
 
-// creationThread is an OS thread whose file system attributes — umask,
-// working directory and root — are its own (unshare(CLONE_FS), Linux):
-// its umask is an instance's, and the instance makes the files of the
-// host's filesystem there (create), so that the kernel takes the mask out
-// exactly, or lets a default ACL decide, as for a process of its own. The
-// working directory stays what it was at the unshare; the host's
-// filesystems name what they make absolutely (osFS) or relative to a
-// directory descriptor (os.Root), which it does not affect, and a command
-// started there is given the host process's working directory
-// (Proc_spawn).
-//
-// The thread is one of unsharedThreads, which the instance has from
-// newCreationThread to close; only its umask is the instance's, as the
-// runtime changes no other attribute of it.
 type creationThread struct {
-	// thread runs the calls given to it, one at a time.
 	thread chan<- func()
-	// quit is closed by close: a call not yet given to the thread is not.
+
 	quit chan struct{}
 
 	mu     sync.Mutex
 	closed bool
-	// running counts the runs that have not returned. The thread goes
-	// back to unsharedThreads once the instance has closed it and none is
-	// left.
+
 	running int
 }
 
@@ -10905,8 +9502,6 @@ var unsharedThreads struct {
 	idle []chan<- func()
 }
 
-// newCreationThread returns a creation thread with umask mask: an idle one
-// of unsharedThreads, or a new one.
 func newCreationThread(mask os.FileMode) (*creationThread, error) {
 	unsharedThreads.mu.Lock()
 	var thread chan<- func()
@@ -10930,10 +9525,6 @@ func newCreationThread(mask os.FileMode) (*creationThread, error) {
 	return &creationThread{thread: thread, quit: make(chan struct{})}, nil
 }
 
-// startUnsharedThread starts a thread for unsharedThreads. A goroutine
-// that locks the main thread (hostOnMainThread) starts another and lets
-// the main thread go once that one has locked a thread of its own, which
-// is then not the main thread, which the first holds.
 func startUnsharedThread() (chan<- func(), error) {
 	thread := make(chan func())
 	started := make(chan error, 1)
@@ -10957,10 +9548,6 @@ func startUnsharedThread() (chan<- func(), error) {
 	return thread, nil
 }
 
-// serveUnshared gives the locked thread it runs on file system attributes
-// of its own, tells started whether it did, and runs the calls given for
-// good. locked, when it is not nil, is closed once the thread is known not
-// to be the main thread. A thread it could not change is let go.
 func serveUnshared(calls <-chan func(), started chan<- error, locked chan<- struct{}) {
 	onMain := hostOnMainThread()
 	if locked != nil {
@@ -10983,8 +9570,6 @@ func serveUnshared(calls <-chan func(), started chan<- error, locked chan<- stru
 	}
 }
 
-// run runs call on the thread and returns once it has returned; after close
-// it runs nothing and returns fs.ErrClosed.
 func (t *creationThread) run(call func()) error {
 	t.mu.Lock()
 	if t.closed {
@@ -11007,7 +9592,6 @@ func (t *creationThread) run(call func()) error {
 	}
 }
 
-// returned is told that a run has returned.
 func (t *creationThread) returned() {
 	t.mu.Lock()
 	t.running--
@@ -11018,9 +9602,6 @@ func (t *creationThread) returned() {
 	}
 }
 
-// close lets the thread go without waiting for it: a call it runs returns
-// first, no call is run after, and the thread then goes back to
-// unsharedThreads.
 func (t *creationThread) close() {
 	t.mu.Lock()
 	if t.closed {
@@ -11036,8 +9617,6 @@ func (t *creationThread) close() {
 	}
 }
 
-// release puts the thread back to unsharedThreads, once the instance has
-// closed it and no run of it is left.
 func (t *creationThread) release() {
 	unsharedThreads.mu.Lock()
 	unsharedThreads.idle = append(unsharedThreads.idle, t.thread)
@@ -11059,7 +9638,6 @@ func (w *WasiStubs) Path_open_mode64(m *Module, dirflags int32, pathPtr int64, p
 	return w.openGuestPathMode(m, dirflags, uint64(pathPtr), pathLen, oflags, fsRightsBase, fdflags, mode, uint64(openedFdPtr))
 }
 
-// openGuestPathMode is the body of Path_open_mode and Path_open_mode64.
 func (w *WasiStubs) openGuestPathMode(m *Module, dirflags int32, pathPtr uint64, pathLen, oflags int32, fsRightsBase int64, fdflags, mode int32, openedFdPtr uint64) int32 {
 	pathSlice := w.memBytes(m, pathPtr, zext(pathLen))
 	outSlice := w.memBytes(m, openedFdPtr, 4)
@@ -11087,8 +9665,6 @@ func (w *WasiStubs) Path_create_directory_mode64(m *Module, pathPtr int64, pathL
 	return w.pathCreateDirectoryMode(m, uint64(pathPtr), pathLen, mode)
 }
 
-// pathCreateDirectoryMode is the body of Path_create_directory_mode and
-// Path_create_directory_mode64.
 func (w *WasiStubs) pathCreateDirectoryMode(m *Module, pathPtr uint64, pathLen, mode int32) int32 {
 	pathSlice := w.memBytes(m, pathPtr, zext(pathLen))
 	if pathSlice == nil {
@@ -11097,9 +9673,6 @@ func (w *WasiStubs) pathCreateDirectoryMode(m *Module, pathPtr uint64, pathLen, 
 	return -w.pathCreateDirectory(nil, string(pathSlice), unixFileMode(uint32(mode)))
 }
 
-// pathCreateDirectory creates the directory raw, relative to from (atDir),
-// with the requested mode, less the instance's umask, and returns a wasi
-// errno.
 func (w *WasiStubs) pathCreateDirectory(from *wasiOpen, raw string, mode os.FileMode) int32 {
 	full, errno := atPath(from, raw)
 	if errno != _wasiESUCCESS {
@@ -11138,7 +9711,6 @@ func (w *WasiStubs) Path_filestat_ext64(m *Module, pathPtr int64, pathLen, follo
 	return w.pathFilestatExt(m, uint64(pathPtr), pathLen, follow, uint64(outPtr))
 }
 
-// pathFilestatExt is the body of Path_filestat_ext and Path_filestat_ext64.
 func (w *WasiStubs) pathFilestatExt(m *Module, pathPtr uint64, pathLen, follow int32, outPtr uint64) int32 {
 	pathSlice := w.memBytes(m, pathPtr, zext(pathLen))
 	out := w.memBytes(m, outPtr, wasiFilestatExtSize)
@@ -11192,7 +9764,6 @@ func (w *WasiStubs) Fd_filestat_ext64(m *Module, fd int32, outPtr int64) int32 {
 	return w.fdFilestatExt(m, fd, uint64(outPtr))
 }
 
-// fdFilestatExt is the body of Fd_filestat_ext and Fd_filestat_ext64.
 func (w *WasiStubs) fdFilestatExt(m *Module, fd int32, outPtr uint64) int32 {
 	out := w.memBytes(m, outPtr, wasiFilestatExtSize)
 	if out == nil {
@@ -11201,8 +9772,6 @@ func (w *WasiStubs) fdFilestatExt(m *Module, fd int32, outPtr uint64) int32 {
 	return w.filestatExtOf(fd, out)
 }
 
-// filestatExtOf writes the record of Fd_filestat_ext for fd to out and
-// returns 0 or a negative errno.
 func (w *WasiStubs) filestatExtOf(fd int32, out []byte) int32 {
 	w.mu.Lock()
 	op := w.openLocked(fd)
@@ -11232,7 +9801,7 @@ func (w *WasiStubs) filestatExtOf(fd int32, out []byte) int32 {
 	if op.socket() {
 		mode = unixTypeSocket | 0o777
 	}
-	// A descriptor with no file behind it belongs to user and group 0.
+
 	var uid, gid uint32
 	clear(out)
 	binary.LittleEndian.PutUint32(out[0:], mode)
@@ -11241,10 +9810,6 @@ func (w *WasiStubs) filestatExtOf(fd int32, out []byte) int32 {
 	return _wasiESUCCESS
 }
 
-// streamFileInfo describes the host file behind an entry that refers to a
-// standard stream of the instance, or returns nil when the entry is not a
-// standard stream or the stream is not a file of the host (an embedder's
-// reader or writer).
 func (w *WasiStubs) streamFileInfo(op *wasiOpen) (os.FileInfo, error) {
 	file := w.streamFile(op)
 	if file == nil {
@@ -11253,8 +9818,6 @@ func (w *WasiStubs) streamFileInfo(op *wasiOpen) (os.FileInfo, error) {
 	return file.Stat()
 }
 
-// hostStreamLink returns the target of the host's link for the descriptor
-// of file (hostFDLink), and whether the host has one.
 func hostStreamLink(file *os.File) (string, bool, error) {
 	rc, err := file.SyscallConn()
 	if err != nil {
@@ -11275,9 +9838,6 @@ func hostStreamLink(file *os.File) (string, bool, error) {
 	return target, ok, linkErr
 }
 
-// streamFile returns the host file a standard stream of the instance that
-// op refers to is, or nil when op is no standard stream or the stream is
-// not a file of the host.
 func (w *WasiStubs) streamFile(op *wasiOpen) *os.File {
 	if op == nil || op.stdio == 0 {
 		return nil
@@ -11287,15 +9847,12 @@ func (w *WasiStubs) streamFile(op *wasiOpen) *os.File {
 	return w.streamFileLocked(op)
 }
 
-// opHostFile returns the host file behind op: that of a standard stream
-// (streamFile), op's own otherwise; nil when there is none.
 func (w *WasiStubs) opHostFile(op *wasiOpen) *os.File {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.opHostFileLocked(op)
 }
 
-// opHostFileLocked is opHostFile with w.mu held. Caller holds w.mu.
 func (w *WasiStubs) opHostFileLocked(op *wasiOpen) *os.File {
 	if op.stdio != 0 {
 		return w.streamFileLocked(op)
@@ -11304,8 +9861,6 @@ func (w *WasiStubs) opHostFileLocked(op *wasiOpen) *os.File {
 	return file
 }
 
-// streamFileLocked is streamFile for a standard stream (op.stdio != 0).
-// Caller holds w.mu.
 func (w *WasiStubs) streamFileLocked(op *wasiOpen) *os.File {
 	var stream any
 	switch op.stdio {
@@ -11340,7 +9895,6 @@ func (w *WasiStubs) Fd_path64(m *Module, fd int32, bufPtr int64, bufLen int32, n
 	return w.fdPath(m, fd, uint64(bufPtr), bufLen, uint64(neededPtr))
 }
 
-// fdPath is the body of Fd_path and Fd_path64.
 func (w *WasiStubs) fdPath(m *Module, fd int32, bufPtr uint64, bufLen int32, neededPtr uint64) int32 {
 	w.mu.Lock()
 	op := w.openLocked(fd)
@@ -11359,17 +9913,10 @@ func (w *WasiStubs) fdPath(m *Module, fd int32, bufPtr uint64, bufLen int32, nee
 	return w.writeWasiRecord(m, []byte(name), bufPtr, bufLen, neededPtr)
 }
 
-// guestPath returns name, a name guestName gave, as an absolute path of the
-// guest's filesystem.
 func guestPath(name string) string { return path.Join("/", name) }
 
-// wasiFilestatExtSize is the size of the record Path_filestat_ext and
-// Fd_filestat_ext write: u32 mode, uid, gid and block size, then u64 device
-// of a special file and number of 512-byte blocks.
 const wasiFilestatExtSize = 32
 
-// writeFilestatExt writes what Path_filestat_ext and Fd_filestat_ext
-// report about the file fi describes.
 func writeFilestatExt(out []byte, fi os.FileInfo) {
 	st := fileStatOf(fi)
 	binary.LittleEndian.PutUint32(out[0:], unixTypeBits(fi.Mode())|unixModeBits(fi.Mode()))
@@ -11401,7 +9948,6 @@ func (w *WasiStubs) Path_filestat_mode64(m *Module, pathPtr int64, pathLen, foll
 	return w.pathFilestatMode(m, uint64(pathPtr), pathLen, follow, uint64(modeOutPtr))
 }
 
-// pathFilestatMode is the body of Path_filestat_mode and Path_filestat_mode64.
 func (w *WasiStubs) pathFilestatMode(m *Module, pathPtr uint64, pathLen, follow int32, modeOutPtr uint64) int32 {
 	pathSlice := w.memBytes(m, pathPtr, zext(pathLen))
 	out := w.memBytes(m, modeOutPtr, 4)
@@ -11457,7 +10003,6 @@ func (w *WasiStubs) Fd_dup64(m *Module, fd int32, outPtr int64) int32 {
 	return w.fdDup(m, fd, uint64(outPtr))
 }
 
-// fdDup is the body of Fd_dup and Fd_dup64.
 func (w *WasiStubs) fdDup(m *Module, fd int32, outPtr uint64) int32 {
 	out := w.memBytes(m, outPtr, 4)
 	if out == nil {
@@ -11472,8 +10017,6 @@ func (w *WasiStubs) fdDup(m *Module, fd int32, outPtr uint64) int32 {
 	return w.dupLocked(op, 0, out)
 }
 
-// dupLocked enters a duplicate of op under the lowest free number that is
-// at least min, and writes the number at out. Caller holds w.mu.
 func (w *WasiStubs) dupLocked(op *wasiOpen, min int32, out []byte) int32 {
 	nfd, errno := w.addFDFromLocked(op, min)
 	if errno != _wasiESUCCESS {
@@ -11497,7 +10040,6 @@ func (w *WasiStubs) Fd_dupfd64(m *Module, fd, min int32, outPtr int64) int32 {
 	return w.fdDupfd(m, fd, min, uint64(outPtr))
 }
 
-// fdDupfd is the body of Fd_dupfd and Fd_dupfd64.
 func (w *WasiStubs) fdDupfd(m *Module, fd, min int32, outPtr uint64) int32 {
 	out := w.memBytes(m, outPtr, 4)
 	if out == nil {
@@ -11528,10 +10070,6 @@ func (w *WasiStubs) Fd_dup2(m *Module, from, to int32) int32 {
 	return errno
 }
 
-// takeDup2 is Fd_dup2 up to the closing of what to held, which it takes
-// out of the table and returns (nil for nothing to close,
-// clearSlotLocked), to be closed once w.mu is let go (closeReplaced), with
-// the call's errno.
 func (w *WasiStubs) takeDup2(from, to int32) (replaced *wasiOpen, errno int32) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -11564,10 +10102,6 @@ func (w *WasiStubs) Fd_renumber(m *Module, from, to int32) int32 {
 	return errno
 }
 
-// closeReplaced closes op, which a slot held until call put another
-// descriptor there (nil for none). As on Linux, the call has done what it
-// was asked once the slot holds the other descriptor: a failure of the
-// close goes to WASIConfig.Errors.
 func (w *WasiStubs) closeReplaced(call string, op *wasiOpen) {
 	err := w.resyncReleased()
 	if op != nil {
@@ -11576,10 +10110,6 @@ func (w *WasiStubs) closeReplaced(call string, op *wasiOpen) {
 	w.reportError(call, err)
 }
 
-// takeRenumber is Fd_renumber up to the closing of what to held, which it
-// takes out of the table and returns (nil for nothing to close,
-// clearSlotLocked), to be closed once w.mu is let go (closeReplaced), with
-// the call's errno.
 func (w *WasiStubs) takeRenumber(from, to int32) (replaced *wasiOpen, errno int32) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -11613,16 +10143,6 @@ func (w *WasiStubs) Fd_renumber64(m *Module, from, to int64) int32 {
 	return w.Fd_renumber(m, int32(from), int32(to))
 }
 
-// readDirCached lazily caches the directory listing on first
-// Fd_readdir, so paged reads (cookie-driven) walk the same snapshot.
-// With rewind the snapshot is taken afresh. The returned slice is never
-// modified afterwards, so it stays valid after a later rewind.
-//
-// A directory of the host's lists its names in the order the system gives
-// them, "." and ".." among them where the system puts them on linux and
-// first on every other host (hostDirListing). A directory of a file system
-// of the embedder's own (MemFS) has no order of its own: it lists "." and
-// ".." first and then its names sorted, the same every time.
 func (op *wasiOpen) readDirCached(rewind bool) ([]os.DirEntry, error) {
 	op.mu.Lock()
 	defer op.mu.Unlock()
@@ -11672,16 +10192,13 @@ func (op *wasiOpen) readDirCached(rewind bool) ([]os.DirEntry, error) {
 	return out, nil
 }
 
-// dotEntry produces a synthetic os.DirEntry for "." and "..". Its
-// Info() returns the stat of the parent directory (good enough for
-// guest-side d_type detection).
 func dotEntry(parent, name string) os.DirEntry {
 	return &dotDirEntry{name: name, parent: parent}
 }
 
 type dotDirEntry struct {
 	name, parent string
-	ino          uint64 // 0 where the listing does not know it
+	ino          uint64
 }
 
 func (d *dotDirEntry) inode() uint64 { return d.ino }
@@ -11707,7 +10224,6 @@ func (w *WasiStubs) Fd_readdir64(m *Module, fd, buf, buflen, cookie, bufusedPtr 
 	return w.fdReaddir(m, wasiABI64, int32(fd), uint64(buf), uint64(buflen), cookie, uint64(bufusedPtr))
 }
 
-// fdReaddir is the body of Fd_readdir and Fd_readdir64.
 func (w *WasiStubs) fdReaddir(m *Module, abi wasiABI, fd int32, buf, buflen uint64, cookie int64, bufusedPtr uint64) int32 {
 	bufSlice := w.memBytes(m, buf, buflen)
 
@@ -11723,8 +10239,6 @@ func (w *WasiStubs) fdReaddir(m *Module, abi wasiABI, fd int32, buf, buflen uint
 	return _wasiESUCCESS
 }
 
-// fillDirents packs the dirents of fd_readdir into bufSlice starting at
-// the cookie'th entry and returns the byte count used.
 func (w *WasiStubs) fillDirents(fd int32, bufSlice []byte, cookie int64) (int, int32) {
 	w.mu.Lock()
 	op := w.openLocked(fd)
@@ -11745,9 +10259,9 @@ func (w *WasiStubs) fillDirents(fd int32, bufSlice []byte, cookie int64) (int, i
 	for i := startIdx; i < len(entries); i++ {
 		e := entries[i]
 		nameBytes := []byte(e.Name())
-		// dirent header: d_next u64 + d_ino u64 + d_namlen u32 + d_type u8 + 3 pad = 24 bytes.
+
 		const headerLen = 24
-		var dtype byte = 4 // regular file
+		var dtype byte = 4
 		if e.IsDir() {
 			dtype = 3
 		} else if e.Type()&os.ModeSymlink != 0 {
@@ -11759,13 +10273,7 @@ func (w *WasiStubs) fillDirents(fd int32, bufSlice []byte, cookie int64) (int, i
 		} else if e.Type()&os.ModeIrregular != 0 {
 			dtype = 0
 		}
-		// Assemble the fixed header, then copy header+name into the buffer.
-		// When a record does not fully fit we copy as much as fits so that
-		// bufused == buflen, which is the wasi-libc signal for "more entries
-		// available; call again with the last returned cookie". We must NOT
-		// zero-fill the leftover: a zeroed dirent (d_namlen=0, d_next=0) is
-		// misread by wasi-libc as end-of-directory and silently truncates the
-		// listing (e.g. makes a guest's importer miss standard-library packages).
+
 		var hdr [headerLen]byte
 		binary.LittleEndian.PutUint64(hdr[0:], uint64(i+1))
 
@@ -11806,7 +10314,6 @@ func (w *WasiStubs) Path_open64(m *Module, dirFd, dirflags, pathPtr, pathLen, of
 	return w.openGuestPath(m, int32(dirFd), int32(dirflags), uint64(pathPtr), uint64(pathLen), int32(oflags), fsRightsBase, fsRightsInherit, int32(fdflags), uint64(openedFdPtr))
 }
 
-// openGuestPath is the body of Path_open and Path_open64.
 func (w *WasiStubs) openGuestPath(m *Module, dirFd, dirflags int32, pathPtr, pathLen uint64, oflags int32, fsRightsBase, fsRightsInherit int64, fdflags int32, openedFdPtr uint64) int32 {
 	from, errno := w.atDir(dirFd)
 	if errno != _wasiESUCCESS {
@@ -11825,37 +10332,15 @@ func (w *WasiStubs) openGuestPath(m *Module, dirFd, dirflags int32, pathPtr, pat
 	return _wasiESUCCESS
 }
 
-// wasiDefaultFileMode and wasiDefaultDirMode are the modes path_open and
-// path_create_directory request for what they create, as open(2) and
-// mkdir(2) callers conventionally do: neither import has a mode argument.
-// The instance's umask is taken out of them like out of any other.
 const (
 	wasiDefaultFileMode os.FileMode = 0o666
 	wasiDefaultDirMode  os.FileMode = 0o777
 )
 
-// pathOpen is the layout-independent body of path_open: it resolves and
-// opens rel, registers the fd, and returns it. Callers own reading the
-// path and writing the opened fd at their ABI's pointer width.
 func (w *WasiStubs) pathOpen(m *Module, rel string, dirflags, oflags int32, fsRightsBase int64, fdflags int32) (int32, int32) {
 	return w.pathOpenMode(m, rel, dirflags, oflags, fsRightsBase, fdflags, wasiDefaultFileMode)
 }
 
-// ownDescriptorPath tells what rel, a name guestName gave, names of the
-// guest's own descriptors, the way the system names the descriptors of the
-// process that opens the name:
-//
-//   - a descriptor (named): /dev/stdin, /dev/stdout, /dev/stderr (0, 1, 2),
-//     /dev/fd/N, /proc/self/fd/N and /proc/PID/fd/N for the process's own
-//     pid. rest is what rel goes on with after the name, from its slash:
-//     empty when rel ends with the name, and a path from the descriptor,
-//     which then has to be a directory, otherwise;
-//   - a directory that lists the descriptors (dir): /dev/fd, /proc/self/fd
-//     and /proc/PID/fd;
-//   - nothing (dir empty).
-//
-// pid returns the process's own pid; it is called only for a name that
-// walks into proc/N/fd with N other than self.
 func ownDescriptorPath(rel string, pid func() int32) (fd int32, rest string, named bool, dir string) {
 
 	for end := 1; end <= len(rel); end++ {
@@ -11876,17 +10361,10 @@ func ownDescriptorPath(rel string, pid func() int32) (fd int32, rest string, nam
 	return 0, "", false, ""
 }
 
-// ownProcessDir reports whether name, which has three elements or more,
-// starts with proc/self/fd or proc/PID/fd for the process's own pid.
 func ownProcessDir(name []string, pid func() int32) bool {
 	return name[0] == "proc" && name[2] == "fd" && (name[1] == "self" || name[1] == strconv.Itoa(int(pid())))
 }
 
-// ownDescriptorNumber returns the descriptor a name of ownDescriptorPath
-// stands for, given by its elements in its one clean spelling. A number
-// that no descriptor has — one with a leading zero, one beyond every
-// descriptor's — is a name of the guest's own descriptors too, of none
-// that is open: -1.
 func ownDescriptorNumber(name []string, pid func() int32) (int32, bool) {
 	var num string
 	switch {
@@ -11917,11 +10395,6 @@ func ownDescriptorNumber(name []string, pid func() int32) (int32, bool) {
 	return int32(n), true
 }
 
-// descriptorListing is what a directory that lists the guest's descriptors
-// (ownDescriptorPath) is to the guest: an entry for each of them, named by
-// the number, as they were when it opened the directory. The host would
-// list the host process's, which are the runtime's and the other processes'
-// of the family as well.
 type descriptorListing struct {
 	info    ownNameInfo
 	entries []os.DirEntry
@@ -11944,20 +10417,10 @@ func (d *descriptorListing) Chmod(mode os.FileMode) error { return syscall.EPERM
 func (d *descriptorListing) Chown(uid, gid int) error     { return syscall.EPERM }
 func (d *descriptorListing) Name() string                 { return d.info.name }
 
-// ReadDir returns every entry, whatever n is: the runtime reads a directory
-// whole (readDirCached). The entries are in the order of the numbers and,
-// as on Linux, symbolic links.
 func (d *descriptorListing) ReadDir(n int) ([]os.DirEntry, error) {
 	return d.entries, nil
 }
 
-// ownDescriptorLocked returns the descriptor n, which ownDescriptorPath
-// found named with rest after the name: op, or root for the preopened root
-// at wasiPreopenFD (the root's second number, wasiRootFD, is no descriptor
-// of the guest's). ENOENT for a number that is not open, ENOTDIR when rest
-// asks for a directory and it is not one, ENOTSUP for a name from a
-// directory ("/" and "/." are the directory itself, and a name from it is
-// not resolved). Caller holds w.mu.
 func (w *WasiStubs) ownDescriptorLocked(n int32, rest string) (op *wasiOpen, root bool, errno int32) {
 	op = w.openLocked(n)
 	root = op == nil && n == wasiPreopenFD && w.preopened(n)
@@ -11973,7 +10436,6 @@ func (w *WasiStubs) ownDescriptorLocked(n int32, rest string) (op *wasiOpen, roo
 	return op, root, _wasiESUCCESS
 }
 
-// ownAccess reports how descriptor op, or the preopened root, is open.
 func ownAccess(op *wasiOpen, root bool) (read, write bool) {
 	if root {
 		return true, false
@@ -11981,10 +10443,6 @@ func ownAccess(op *wasiOpen, root bool) (read, write bool) {
 	return op.access()
 }
 
-// ownNameDev is the device number of the names the runtime makes up for
-// the guest's own descriptors: the directory that lists them, inode number
-// ownListingIno; /dev/stdin, /dev/stdout and /dev/stderr, ownAliasIno plus
-// 0, 1 and 2; the link of each descriptor, ownLinkIno plus its number.
 const (
 	ownNameDev    = 2
 	ownListingIno = 1
@@ -11992,8 +10450,6 @@ const (
 	ownLinkIno    = 5
 )
 
-// ownNameInfo describes a name the runtime makes up for the guest's own
-// descriptors. It belongs to the effective user and group of the Process.
 type ownNameInfo struct {
 	name     string
 	mode     os.FileMode
@@ -12012,8 +10468,6 @@ func (fi ownNameInfo) Sys() any {
 	return &fileStat{dev: ownNameDev, ino: fi.ino, nlink: 1, uid: fi.uid, gid: fi.gid, atime: fi.modTime, ctime: fi.modTime}
 }
 
-// ownNameEntry is the entry of descriptor fd in a directory that lists the
-// guest's descriptors.
 type ownNameEntry struct {
 	info ownNameInfo
 	fd   int32
@@ -12025,15 +10479,10 @@ func (e ownNameEntry) Type() os.FileMode          { return e.info.mode.Type() }
 func (e ownNameEntry) Info() (os.FileInfo, error) { return e.info, nil }
 func (e ownNameEntry) inode() uint64              { return e.info.ino }
 
-// listingInfo describes a directory that lists the guest's descriptors,
-// for a Process whose ids are ids.
 func (w *WasiStubs) listingInfo(name string, ids ProcessIDs) ownNameInfo {
 	return ownNameInfo{name: name, mode: os.ModeDir | 0o500, ino: ownListingIno, uid: uint32(ids.EUID), gid: uint32(ids.EGID), modTime: w.monoStart}
 }
 
-// linkInfo describes the link that names descriptor n, open for reading
-// and for writing as read and write tell: as Linux's, its permission bits
-// tell how the descriptor is open. target is what it leads to.
 func (w *WasiStubs) linkInfo(name string, n int32, read, write bool, ids ProcessIDs, target string) ownNameInfo {
 	mode := os.ModeSymlink
 	if read {
@@ -12045,28 +10494,14 @@ func (w *WasiStubs) linkInfo(name string, n int32, read, write bool, ids Process
 	return ownNameInfo{name: name, mode: mode, size: int64(len(target)), ino: uint64(n) + ownLinkIno, uid: uint32(ids.EUID), gid: uint32(ids.EGID), modTime: w.monoStart}
 }
 
-// streamAlias reports whether rel, a name ownDescriptorPath found of a
-// descriptor with rest after it, is /dev/stdin, /dev/stdout or
-// /dev/stderr: on Linux a link to /proc/self/fd/N.
 func streamAlias(rel, rest string) bool {
 	return strings.Count(strings.TrimSuffix(rel, rest), "/") == 1
 }
 
-// aliasInfo describes /dev/stdin, /dev/stdout or /dev/stderr, the link to
-// target, /proc/self/fd/n: as Linux's, open to everyone.
 func (w *WasiStubs) aliasInfo(name string, n int32, ids ProcessIDs, target string) ownNameInfo {
 	return ownNameInfo{name: name, mode: os.ModeSymlink | 0o777, size: int64(len(target)), ino: uint64(n) + ownAliasIno, uid: uint32(ids.EUID), gid: uint32(ids.EGID), modTime: w.monoStart}
 }
 
-// ownLinkTarget returns what the link of descriptor op, or the preopened
-// root, leads to, as Linux names it: the path the descriptor was opened
-// under, absolute in the guest's filesystem ("/" for the root); for a
-// host file without that path (a standard stream, a descriptor the host
-// gave), the target of the host's own link for it where the host has one
-// (hostFDLink), when the FS is a HostRootFS and the target is a name in it
-// or names no file; pipe:[N] or socket:[N] for a pipe or a socket, N the
-// inode number fstat gives it. It is "" for a descriptor that is none of
-// them, which then has no link. errno is a wasi errno.
 func (w *WasiStubs) ownLinkTarget(op *wasiOpen, root bool) (string, int32) {
 	switch {
 	case root:
@@ -12111,9 +10546,6 @@ func (w *WasiStubs) ownLinkTarget(op *wasiOpen, root bool) (string, int32) {
 	return "", _wasiESUCCESS
 }
 
-// opFileInfo describes the file behind op: the host file of a standard
-// stream, or op's own. It is nil for a descriptor that has none (a socket,
-// a stream the embedder gave).
 func (w *WasiStubs) opFileInfo(op *wasiOpen) (os.FileInfo, error) {
 	fi, err := w.streamFileInfo(op)
 	if err != nil || fi != nil || op.f == nil {
@@ -12122,18 +10554,6 @@ func (w *WasiStubs) opFileInfo(op *wasiOpen) (os.FileInfo, error) {
 	return op.f.Stat()
 }
 
-// openOwnDescriptor opens n, a descriptor of the opener's own that
-// ownDescriptorPath found named with rest after the name: the host would
-// open the host process's (a stream of the embedder's is not the host
-// process's). The new descriptor shares the open file, as /dev/fd/N does on
-// darwin and the BSDs, so the access asked for has to be one it was opened
-// with; the preopened root, which has no open file to share, is opened
-// anew as the root of the FS (openRoot). As on Linux the
-// name is a link (/dev/stdin, /dev/stdout and /dev/stderr always, as links
-// to /proc/self/fd/N): ELOOP without the follow flag (dirflags bit 0) when
-// the name ends with it, EEXIST for O_CREAT|O_EXCL. O_DIRECTORY asks for a
-// directory. alias tells that the name is /dev/stdin, /dev/stdout or
-// /dev/stderr (streamAlias).
 func (w *WasiStubs) openOwnDescriptor(n int32, rest string, alias bool, dirflags, oflags int32, fsRightsBase int64, fdflags int32, canRead, canWrite bool) (int32, int32) {
 	w.mu.Lock()
 	op, root, errno := w.ownDescriptorLocked(n, rest)
@@ -12178,8 +10598,6 @@ func (w *WasiStubs) openOwnDescriptor(n int32, rest string, alias bool, dirflags
 	return int32(binary.LittleEndian.Uint32(out[:])), _wasiESUCCESS
 }
 
-// openRoot opens the preopened root anew for a name of the guest's own
-// descriptors: the root of the FS, as a directory open for reading. O_TRUNC of a directory is EISDIR.
 func (w *WasiStubs) openRoot(oflags, fdflags int32) (int32, int32) {
 	if oflags&0x8 != 0 {
 		return -1, _wasiEISDIR
@@ -12202,9 +10620,6 @@ func (w *WasiStubs) openRoot(oflags, fdflags int32) (int32, int32) {
 	return w.addFDLocked(op)
 }
 
-// openDescriptorListing opens dir, a directory that lists the guest's
-// descriptors, with an entry for each as they are now, its own among them:
-// one that is opened for writing is a directory still.
 func (w *WasiStubs) openDescriptorListing(dir string, oflags int32, canWrite bool) (int32, int32) {
 	if oflags&(0x1|0x8) != 0 || canWrite {
 		return -1, _wasiEISDIR
@@ -12244,9 +10659,6 @@ func (w *WasiStubs) openDescriptorListing(dir string, oflags int32, canWrite boo
 	return fd, _wasiESUCCESS
 }
 
-// listingEntry is the entry of descriptor n, op or the preopened root, in a
-// directory that lists the guest's descriptors: its link, or the
-// descriptor as what it is when it has none (ownLinkTarget).
 func (w *WasiStubs) listingEntry(n int32, op *wasiOpen, root bool, ids ProcessIDs) (ownNameEntry, int32) {
 	target, errno := w.ownLinkTarget(op, root)
 	if errno != _wasiESUCCESS {
@@ -12267,17 +10679,6 @@ func (w *WasiStubs) listingEntry(n int32, op *wasiOpen, root bool, ids ProcessID
 	return ownNameEntry{info, n}, _wasiESUCCESS
 }
 
-// ownName resolves rel for the calls that describe a name (stat, lstat,
-// readlink) when it is a name of the guest's own descriptors or of a
-// directory that lists them (ownDescriptorPath); own is false when it is
-// neither, and the FS is not asked about it either way. A descriptor's own
-// name is, as on Linux, a symbolic link to the descriptor: followed
-// (follow, or a name that goes on after it) it stands for the descriptor
-// fd, which the caller describes as fstat does; not followed it is the link
-// fi (fd -1), whose target is what ownLinkTarget gives; a descriptor that
-// has no link is the descriptor either way. A listing directory is fi (fd
-// -1).
-// errno is what the name fails with (ownDescriptorLocked).
 func (w *WasiStubs) ownName(rel string, follow bool) (fd int32, fi os.FileInfo, target string, own bool, errno int32) {
 	n, rest, named, dir := ownDescriptorPath(rel, w.guestPID)
 	if !named && dir == "" {
@@ -12311,12 +10712,6 @@ func (w *WasiStubs) ownName(rel string, follow bool) (fd int32, fi os.FileInfo, 
 	return -1, w.linkInfo(path.Base(rel), n, read, write, ids, target), target, true, _wasiESUCCESS
 }
 
-// ownFile is ownName for a call that changes or asks about what name leads
-// to (chmod, chown, the times, access): own is false for a name of the FS,
-// which fsName is: name, or "." for a name that leads to the preopened
-// root, whose file is the root of the FS. Otherwise fd is the descriptor
-// the name leads to, or -1 for the link itself or a listing directory,
-// which fi describes and which the runtime changes nothing of.
 func (w *WasiStubs) ownFile(name string, follow bool) (fsName string, fd int32, fi os.FileInfo, own bool, errno int32) {
 	fd, fi, _, own, errno = w.ownName(name, follow)
 	if !own || errno != _wasiESUCCESS || fi != nil {
@@ -12331,13 +10726,6 @@ func (w *WasiStubs) ownFile(name string, follow bool) (fsName string, fd int32, 
 	return name, fd, nil, true, _wasiESUCCESS
 }
 
-// changedFile resolves the guest path raw for a call that changes what the
-// name leads to, following a symbolic link at its end or not (chmod,
-// chown, the times): the name the FS is given, or (own) the descriptor fd
-// that a name of the guest's own descriptors leads to (ownFile), whose
-// call the caller makes instead. errno is a wasi errno: guestName's, or
-// EPERM for a link of the guest's own descriptors itself and for a listing
-// directory.
 func (w *WasiStubs) changedFile(raw string, follow bool) (name string, fd int32, own bool, errno int32) {
 	if name, errno = w.guestName(raw); errno != _wasiESUCCESS {
 		return "", -1, false, errno
@@ -12354,20 +10742,12 @@ func (w *WasiStubs) changedFile(raw string, follow bool) (name string, fd int32,
 	return name, -1, false, _wasiESUCCESS
 }
 
-// The calls that change a name: one that makes it (mkdir, mkfifo, symlink,
-// the new name of a link), unlink and rmdir.
 const (
 	nameMake = iota
 	nameUnlink
 	nameRmdir
 )
 
-// lastErrno is what Linux's call (nameMake, nameUnlink, nameRmdir) fails
-// with on name, a name guestName gave of a guest path whose last element is
-// of the kind last, which is not an ordinary name: what name leads to has
-// to be a directory first (guestDirectory); then a name to make is there
-// already (EEXIST), unlink refuses a directory (EISDIR), rmdir refuses "."
-// (EINVAL) and a ".." that is not empty (ENOTEMPTY).
 func (w *WasiStubs) lastErrno(name string, call, last int) int32 {
 	if errno := w.guestDirectory(name); errno != _wasiESUCCESS {
 		return errno
@@ -12383,10 +10763,6 @@ func (w *WasiStubs) lastErrno(name string, call, last int) int32 {
 	return _wasiENOTEMPTY
 }
 
-// changedName resolves the guest path raw for call, which makes or removes
-// the name: the name the FS is given. errno is a wasi errno: guestName's,
-// lastErrno's for a name that ends in "." or "..", or ownChange's for a
-// name of the guest's own descriptors.
 func (w *WasiStubs) changedName(raw string, call int) (string, int32) {
 	name, errno := w.guestName(raw)
 	if errno != _wasiESUCCESS {
@@ -12401,11 +10777,6 @@ func (w *WasiStubs) changedName(raw string, call int) (string, int32) {
 	return name, _wasiESUCCESS
 }
 
-// changedNames resolves the guest paths oldRaw and newRaw of a rename, or
-// of a link (link): the names the FS is given. errno is a wasi errno:
-// guestName's; as on Linux, for a rename of a name, or to one, that ends in
-// "." or "..", EBUSY, and for a link to one EEXIST; or ownRename's when
-// either is a name of the guest's own descriptors.
 func (w *WasiStubs) changedNames(oldRaw, newRaw string, link bool) (oldName, newName string, errno int32) {
 	if oldName, errno = w.guestName(oldRaw); errno != _wasiESUCCESS {
 		return "", "", errno
@@ -12434,16 +10805,6 @@ func (w *WasiStubs) changedNames(oldRaw, newRaw string, link bool) (oldName, new
 	return oldName, newName, _wasiESUCCESS
 }
 
-// ownChange returns the errno of a call that makes name (makes: mkdir,
-// mkfifo, symlink, link), or removes or renames it, when name, a name
-// guestName gave, is one of the guest's own descriptors or of a directory
-// that lists them (ownDescriptorPath); own is false when it is neither. The
-// names are those of Linux's procfs, which has none of these operations:
-// making one fails with EEXIST when it names an open descriptor or a
-// listing, and with ENOENT when it names a descriptor that is not open,
-// where procfs finds no name to make; removing or renaming one fails with
-// EACCES, the directories being writable by nobody, or EPERM for a guest of
-// effective user id 0, whom that does not stop.
 func (w *WasiStubs) ownChange(name string, makes bool) (own bool, errno int32) {
 	if own, errno = w.ownLookup(name); !own || errno != _wasiESUCCESS {
 		return own, errno
@@ -12457,10 +10818,6 @@ func (w *WasiStubs) ownChange(name string, makes bool) (own bool, errno int32) {
 	return true, _wasiEACCES
 }
 
-// ownLookup tells whether name, a name guestName gave, is one of the
-// guest's own descriptors or of a directory that lists them, and the errno
-// of looking it up (ownDescriptorLocked): ENOENT for a descriptor that is
-// not open.
 func (w *WasiStubs) ownLookup(name string) (own bool, errno int32) {
 	n, rest, named, dir := ownDescriptorPath(name, w.guestPID)
 	if !named {
@@ -12472,13 +10829,6 @@ func (w *WasiStubs) ownLookup(name string) (own bool, errno int32) {
 	return true, errno
 }
 
-// ownRename returns the errno of a rename, or of a link (link), from
-// oldName to newName, names guestName gave, when either is a name of the
-// guest's own descriptors or of a directory that lists them: EXDEV when
-// only one is, as they are names of a filesystem of their own. When both
-// are, as Linux's procfs: a rename fails as looking up either name does,
-// and else as removing oldName does (ownChange); a link fails as looking up
-// oldName does, and else as making newName does.
 func (w *WasiStubs) ownRename(oldName, newName string, link bool) (own bool, errno int32) {
 	oldOwn, oldErrno := w.ownLookup(oldName)
 	newOwn, newErrno := w.ownLookup(newName)
@@ -12495,9 +10845,6 @@ func (w *WasiStubs) ownRename(oldName, newName string, link bool) (own bool, err
 	return true, cmp.Or(oldErrno, newErrno, removeErrno)
 }
 
-// ownDescriptorsLocked returns the numbers of the guest's open descriptors,
-// the preopened root at wasiPreopenFD among them, in order. Caller holds
-// w.mu.
 func (w *WasiStubs) ownDescriptorsLocked() []int32 {
 	fds := slices.Collect(maps.Keys(w.fdsLocked()))
 	if w.openLocked(wasiPreopenFD) == nil && w.preopened(wasiPreopenFD) {
@@ -12507,14 +10854,10 @@ func (w *WasiStubs) ownDescriptorsLocked() []int32 {
 	return fds
 }
 
-// pathOpenMode is pathOpen with the mode of open(2): a file the call
-// creates gets mode, less the instance's umask.
 func (w *WasiStubs) pathOpenMode(m *Module, rel string, dirflags, oflags int32, fsRightsBase int64, fdflags int32, mode os.FileMode) (int32, int32) {
 	return w.pathOpenAt(m, nil, rel, dirflags, oflags, fsRightsBase, fdflags, mode)
 }
 
-// pathOpenAt is pathOpenMode for raw, a path relative to the directory
-// descriptor from (atDir), opened through the FS atFS gives it to.
 func (w *WasiStubs) pathOpenAt(m *Module, from *wasiOpen, raw string, dirflags, oflags int32, fsRightsBase int64, fdflags int32, mode os.FileMode) (int32, int32) {
 
 	canWrite := fsRightsBase&(1<<6) != 0
@@ -12647,7 +10990,7 @@ func (w *WasiStubs) pathOpenAt(m *Module, from *wasiOpen, raw string, dirflags, 
 			return -1, w.guestErrno("path_open", err)
 		}
 	case isFIFO && flag&os.O_RDWR == 0:
-		// An open of one end waits for the other.
+
 		var errno int32
 		if f, errno = w.openFIFO(m, fsys, name, fi, flag, w.createMode(mode)); errno != _wasiESUCCESS {
 			return -1, errno
@@ -12693,13 +11036,7 @@ func (w *WasiStubs) pathOpenAt(m *Module, from *wasiOpen, raw string, dirflags, 
 		}
 		return -1, _wasiENOTDIR
 	}
-	// A directory is also opened as an FS of its own (OpenRootFS), which the
-	// names relative to its descriptor are given to: by name, a second
-	// time, so a name that changes between the two opens leaves the
-	// descriptor with the names of the directory it names now. An FS that
-	// cannot (no OpenRootFS, errors.ErrUnsupported) has the names found by the
-	// path. The FS's handle is opened with the directory, not on the first
-	// call relative to it: by then the path may name another directory.
+
 	var root FS
 	if opener, ok := fsys.(OpenRootFS); ok && isDir {
 		if root, err = opener.OpenRoot(name); err != nil && !errors.Is(err, errors.ErrUnsupported) {
@@ -12731,9 +11068,6 @@ func (w *WasiStubs) Path_create_directory64(m *Module, dirFd, pathPtr, pathLen i
 	return w.pathCreateDirectoryAt(m, int32(dirFd), uint64(pathPtr), uint64(pathLen))
 }
 
-// pathCreateDirectoryAt is the body of Path_create_directory and
-// Path_create_directory64: the directory at the path, relative to the
-// directory descriptor dirFd (atDir), with the default mode.
 func (w *WasiStubs) pathCreateDirectoryAt(m *Module, dirFd int32, pathPtr, pathLen uint64) int32 {
 	from, errno := w.atDir(dirFd)
 	if errno != _wasiESUCCESS {
@@ -12755,7 +11089,6 @@ func (w *WasiStubs) Path_unlink_file64(m *Module, dirFd, pathPtr, pathLen int64)
 	return w.pathUnlinkFile(m, int32(dirFd), uint64(pathPtr), uint64(pathLen))
 }
 
-// pathUnlinkFile is the body of Path_unlink_file and Path_unlink_file64.
 func (w *WasiStubs) pathUnlinkFile(m *Module, dirFd int32, pathPtr, pathLen uint64) int32 {
 	from, errno := w.atDir(dirFd)
 	if errno != _wasiESUCCESS {
@@ -12786,8 +11119,6 @@ func (w *WasiStubs) Path_remove_directory64(m *Module, dirFd, pathPtr, pathLen i
 	return w.pathRemoveDirectory(m, int32(dirFd), uint64(pathPtr), uint64(pathLen))
 }
 
-// pathRemoveDirectory is the body of Path_remove_directory and
-// Path_remove_directory64.
 func (w *WasiStubs) pathRemoveDirectory(m *Module, dirFd int32, pathPtr, pathLen uint64) int32 {
 	from, errno := w.atDir(dirFd)
 	if errno != _wasiESUCCESS {
@@ -12818,7 +11149,6 @@ func (w *WasiStubs) Path_rename64(m *Module, oldFd, oldPathPtr, oldPathLen, newF
 	return w.pathRename(m, int32(oldFd), uint64(oldPathPtr), uint64(oldPathLen), int32(newFd), uint64(newPathPtr), uint64(newPathLen))
 }
 
-// pathRename is the body of Path_rename and Path_rename64.
 func (w *WasiStubs) pathRename(m *Module, oldFd int32, oldPathPtr, oldPathLen uint64, newFd int32, newPathPtr, newPathLen uint64) int32 {
 	oldFrom, errno := w.atDir(oldFd)
 	if errno != _wasiESUCCESS {
@@ -12858,7 +11188,6 @@ func (w *WasiStubs) Path_filestat_get64(m *Module, dirFd, flags, pathPtr, pathLe
 	return w.pathFilestatGet(m, int32(dirFd), int32(flags), uint64(pathPtr), uint64(pathLen), uint64(outPtr))
 }
 
-// pathFilestatGet is the body of Path_filestat_get and Path_filestat_get64.
 func (w *WasiStubs) pathFilestatGet(m *Module, dirFd, flags int32, pathPtr, pathLen, outPtr uint64) int32 {
 	from, errno := w.atDir(dirFd)
 	if errno != _wasiESUCCESS {
@@ -12911,8 +11240,6 @@ func (w *WasiStubs) Path_filestat_set_times64(m *Module, dirFd, flags, pathPtr, 
 	return w.pathFilestatSetTimes(m, int32(dirFd), int32(flags), uint64(pathPtr), uint64(pathLen), atim, mtim, int32(fstFlags))
 }
 
-// pathFilestatSetTimes is the body of Path_filestat_set_times and
-// Path_filestat_set_times64.
 func (w *WasiStubs) pathFilestatSetTimes(m *Module, dirFd, flags int32, pathPtr, pathLen uint64, atim, mtim int64, fstFlags int32) int32 {
 	from, errno := w.atDir(dirFd)
 	if errno != _wasiESUCCESS {
@@ -12966,7 +11293,6 @@ func (w *WasiStubs) Path_link64(m *Module, oldFd, oldFlags, oldPathPtr, oldPathL
 	return w.pathLink(m, int32(oldFd), int32(oldFlags), uint64(oldPathPtr), uint64(oldPathLen), int32(newFd), uint64(newPathPtr), uint64(newPathLen))
 }
 
-// pathLink is the body of Path_link and Path_link64.
 func (w *WasiStubs) pathLink(m *Module, oldFd, oldFlags int32, oldPathPtr, oldPathLen uint64, newFd int32, newPathPtr, newPathLen uint64) int32 {
 	oldFrom, errno := w.atDir(oldFd)
 	if errno != _wasiESUCCESS {
@@ -13006,7 +11332,6 @@ func (w *WasiStubs) Path_symlink64(m *Module, targetPtr, targetLen, dirFd, linkP
 	return w.pathSymlink(m, uint64(targetPtr), uint64(targetLen), int32(dirFd), uint64(linkPathPtr), uint64(linkPathLen))
 }
 
-// pathSymlink is the body of Path_symlink and Path_symlink64.
 func (w *WasiStubs) pathSymlink(m *Module, targetPtr, targetLen uint64, dirFd int32, linkPathPtr, linkPathLen uint64) int32 {
 	from, errno := w.atDir(dirFd)
 	if errno != _wasiESUCCESS {
@@ -13041,7 +11366,6 @@ func (w *WasiStubs) Path_readlink64(m *Module, dirFd, pathPtr, pathLen, buf, buf
 	return w.pathReadlink(m, wasiABI64, int32(dirFd), uint64(pathPtr), uint64(pathLen), uint64(buf), uint64(buflen), uint64(bufusedPtr))
 }
 
-// pathReadlink is the body of Path_readlink and Path_readlink64.
 func (w *WasiStubs) pathReadlink(m *Module, abi wasiABI, dirFd int32, pathPtr, pathLen, buf, buflen, bufusedPtr uint64) int32 {
 	from, errno := w.atDir(dirFd)
 	if errno != _wasiESUCCESS {
@@ -13093,7 +11417,6 @@ func (w *WasiStubs) Random_get64(m *Module, buf, bufLen int64) int32 {
 	return w.randomGet(m, uint64(buf), uint64(bufLen))
 }
 
-// randomGet is the body of Random_get and Random_get64.
 func (w *WasiStubs) randomGet(m *Module, buf, bufLen uint64) int32 {
 	slice := w.memBytes(m, buf, bufLen)
 	if slice == nil {
@@ -13146,7 +11469,6 @@ func (w *WasiStubs) Poll_oneoff64(m *Module, inPtr, outPtr, nsubs, neventsPtr in
 	return w.pollOneoff(m, wasiABI64, uint64(inPtr), uint64(outPtr), uint64(nsubs), uint64(neventsPtr))
 }
 
-// pollOneoff is the body of Poll_oneoff and Poll_oneoff64.
 func (w *WasiStubs) pollOneoff(m *Module, abi wasiABI, inPtr, outPtr, nsubs, neventsPtr uint64) int32 {
 	w.endUnregistered()
 
@@ -13167,9 +11489,7 @@ func (w *WasiStubs) pollOneoff(m *Module, abi wasiABI, inPtr, outPtr, nsubs, nev
 		isRead   bool
 		errno    int32
 	}
-	// The first clock subscription on the guest's monotonic clock is due
-	// once that clock reads monoAt (monoWaits), the first on any other at
-	// endAt, a time of the host's timers (endWaits).
+
 	var monoAt uint64
 	var endAt time.Time
 	monoWaits, endWaits := false, false
@@ -13196,9 +11516,7 @@ func (w *WasiStubs) pollOneoff(m *Module, abi wasiABI, inPtr, outPtr, nsubs, nev
 			} else {
 				left := readingsApart(0, timeout)
 				if abs {
-					// Absolute timeout in nanoseconds of the subscription's
-					// clock: the time left until it. A clock there is none
-					// of has its event at once, carrying the error.
+
 					var reading uint64
 					reading, errno = w.clockNanos(clockID)
 					left = 0
@@ -13234,16 +11552,6 @@ func (w *WasiStubs) pollOneoff(m *Module, abi wasiABI, inPtr, outPtr, nsubs, nev
 	}
 	minClockNs := clockDue()
 
-	// Decide which fd subscriptions are ready. A descriptor whose read or
-	// write cannot block — a regular file, a Writer of the embedder's no
-	// other call is writing to — is ready at once. A stream whose read CAN
-	// block (pipe, socket, terminal) is ready only when input is actually
-	// there: reporting it
-	// ready regardless sends a guest multiplexing two pipes into a blocking
-	// read of the idle one while the busy one fills up and its writer
-	// stalls. Likewise a stream is writable only while it has room, and the
-	// read end of a pipe never is: an event loop told otherwise spins, or
-	// writes into a full pipe and stalls.
 	type probeKey struct {
 		op    *wasiOpen
 		write bool
@@ -13253,10 +11561,7 @@ func (w *WasiStubs) pollOneoff(m *Module, abi wasiABI, inPtr, outPtr, nsubs, nev
 	ops := make([]*wasiOpen, len(fdEvents))
 
 	hangStreams := make([]any, len(fdEvents))
-	// The streams that are descriptors of the host's are asked about in one
-	// poll(2), any other stream's reader for what it keeps (hostSet, which
-	// subscription i asks about at hostIndex[i]). Subscriptions of one key
-	// share their entry.
+
 	var hostSet []hostWaitFD
 	hostOf := map[probeKey]int{}
 	hostIndex := make([]int, len(fdEvents))
@@ -13357,16 +11662,15 @@ func (w *WasiStubs) pollOneoff(m *Module, abi wasiABI, inPtr, outPtr, nsubs, nev
 
 		e := hostWaitFD{source: reader}
 		if file, isFile := reader.hostFile(); isFile {
+
 			e.stream, e.want = file, hostWantInput
-		}
-		if _, nonblocking := reader.nonblockingFile(); !nonblocking {
+		} else {
 
 			reader.request()
 		}
 		addEntry(i, probeKey{op: op}, e)
 	}
-	// hostErr is why poll(2) could not be asked: every descriptor it was
-	// to be asked about is ready with that error.
+
 	var hostErr error
 	markHost := func() {
 		for i := range fdEvents {
@@ -13383,16 +11687,24 @@ func (w *WasiStubs) pollOneoff(m *Module, abi wasiABI, inPtr, outPtr, nsubs, nev
 		markHost()
 	}
 
+	if hostErr == nil {
+		for _, e := range hostSet {
+			if reader, isReader := e.source.(*streamReader); isReader && e.stream != nil && !e.ready {
+				if _, nonblocking := reader.nonblockingFile(); !nonblocking {
+					reader.request()
+				}
+			}
+		}
+	}
+
 	onlySignal := !anyReady && len(hostSet) == 0 && minClockNs < 0 && len(fdEvents) > 0
 	waits := !anyReady && minClockNs != 0 && (len(hostSet) > 0 || minClockNs > 0 || onlySignal)
-	// How long the call waits: until the first clock subscription is due
-	// when there is one, otherwise until a descriptor is ready.
+
 	var clockEnd time.Time
 	if minClockNs >= 0 {
 		clockEnd = time.Now().Add(time.Duration(minClockNs))
 	}
-	// The wake of this call, which a signal, a reader that has input or a
-	// close of a descriptor waited for wakes.
+
 	var wk *wasiWake
 	var wakeErr error
 
@@ -13522,12 +11834,7 @@ func (w *WasiStubs) pollOneoff(m *Module, abi wasiABI, inPtr, outPtr, nsubs, nev
 		if !ready[i] {
 			continue
 		}
-		// The hang-up goes with events for reading only. The guest's C
-		// library takes it on an event for writing as the end of
-		// writability (POLLHUP contradicts POLLWRNORM), and its select()
-		// then puts the descriptor in no set, while the host's select(2)
-		// reports a socket whose peer is gone writable: the write tells
-		// what happened.
+
 		var flags uint16
 		if errnos[i] == 0 && ev.isRead {
 			if at := hostIndex[i]; at >= 0 && hostSet[at].hungUp {
@@ -13543,7 +11850,13 @@ func (w *WasiStubs) pollOneoff(m *Module, abi wasiABI, inPtr, outPtr, nsubs, nev
 		}
 		if op := ops[i]; op != nil && ev.isRead && errnos[i] == 0 {
 			if reader != nil {
+
 				nbytes = uint64(reader.pending())
+				if stream := hostSet[hostIndex[i]].stream; stream != nil {
+					n, err := streamPending(stream, hostSet[hostIndex[i]].hungUp)
+					w.reportError("poll_oneoff", err)
+					nbytes += n
+				}
 			} else if _, pending := op.aheadReady(); pending > 0 {
 				nbytes = uint64(pending)
 			} else if op.f != nil && hostIndex[i] < 0 {
@@ -13568,26 +11881,14 @@ func (w *WasiStubs) pollOneoff(m *Module, abi wasiABI, inPtr, outPtr, nsubs, nev
 	return _wasiESUCCESS
 }
 
-// wasiEventHangup is eventrwflags' fd_readwrite_hangup: the peer of the
-// descriptor has hung up. The guest's poll() reports it as POLLHUP. It is
-// set on events for reading only (see Poll_oneoff).
 const wasiEventHangup uint16 = 1
 
-// streamHungUp reports whether a stream has been hung up on, as poll(2)
-// tells it with POLLHUP: the writers of a pipe have all closed it, a
-// connection is shut down both ways. Only the host can tell, for a stream
-// that is a descriptor of its own; of any other stream it is not known, and
-// the guest finds the end of its input by reading it.
 func streamHungUp(stream any) bool {
 	var hup bool
 	hostDescriptor(stream, func(fd uintptr) { hup = hostHungUp(fd) })
 	return hup
 }
 
-// streamPending returns the bytes FIONREAD counts of stream, a descriptor
-// of the host's that poll(2) found ready for reading and hung up on or not
-// (hostPending). Nothing is counted of a stream closed meanwhile, of which
-// hostDescriptor runs nothing: the call on it reports the closing.
 func streamPending(stream any, hungUp bool) (uint64, error) {
 	var count struct {
 		n   uint64
@@ -13642,12 +11943,6 @@ func (w *WasiStubs) Proc_raise(m *Module, sig int32) int32 {
 	return _wasiESUCCESS
 }
 
-// raiseOwn posts sig, the guest's number for a signal, to the guest itself
-// from its thread whose module m is: raised for that thread as Proc_raise
-// does when thread is true, posted to the process as kill(2) of its own pid
-// does otherwise. What the guest's own code posts is left for the guest
-// (postForGuestLocked), and a guest that has registered no flag word has the
-// signal's default action.
 func (w *WasiStubs) raiseOwn(m *Module, sig int32, thread bool) {
 	if sig == wasiSIGKILL {
 
@@ -13671,10 +11966,6 @@ func (w *WasiStubs) raiseOwn(m *Module, sig int32, thread bool) {
 	w.terminate(sig)
 }
 
-// takeSignal offers sig, a signal the runtime raises for the guest itself,
-// to WASIConfig.TakeSignal, and reports whether it was taken; see there.
-// Caller holds neither w.mu nor w.sig.mu; a stream's write lock may be
-// held.
 func (w *WasiStubs) takeSignal(sig int32) bool {
 	if w.cfg.TakeSignal == nil || sig == 0 || sig == wasiSIGKILL || sig == wasiSIGSTOP {
 		return false
@@ -13693,9 +11984,6 @@ func (w *WasiStubs) takeSignal(sig int32) bool {
 	return taken
 }
 
-// guestSignalOfWASI returns the guest's number (Linux numbering) for a WASI
-// signal (__wasi_signal_t, 0..30). WASI's enum has no SIGSTKFLT, Linux's
-// 16, so from SIGCHLD on its numbers are one lower than Linux's.
 func guestSignalOfWASI(sig int32) int32 {
 	if sig >= 16 {
 		return sig + 1
@@ -13733,8 +12021,6 @@ func (w *WasiStubs) Sock_socket(m *Module, domain, typ int32) int32 {
 	return negativeFD(w.addFDLocked(&wasiOpen{isSocket: true}))
 }
 
-// negativeFD is the result of an import that returns a new descriptor fd,
-// or a negative errno: -errno when errno is not ESUCCESS.
 func negativeFD(fd, errno int32) int32 {
 	if errno != _wasiESUCCESS {
 		return -errno
@@ -13802,10 +12088,6 @@ func (w *WasiStubs) Sock_connect64(m *Module, fd, ipBE, port int32) int32 {
 	return w.Sock_connect(m, fd, ipBE, port)
 }
 
-// dialInterruptibly dials address on network as package net does, for a
-// host whose sockets the runtime does not make (Sock_connect): a signal
-// posted to the guest meanwhile cancels the dial (EINTR). It returns the
-// connection, or nil and an errno. call is the import's name.
 func (w *WasiStubs) dialInterruptibly(m *Module, call, network, address string) (net.Conn, int32) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -13849,7 +12131,6 @@ func (w *WasiStubs) Sock_accept64(m *Module, fd, flags, fdOutPtr int64) int32 {
 	return w.sockAccept(m, int32(fd), int32(flags), uint64(fdOutPtr))
 }
 
-// sockAccept is the body of Sock_accept and Sock_accept64.
 func (w *WasiStubs) sockAccept(m *Module, fd, flags int32, fdOutPtr uint64) int32 {
 	w.endUnregistered()
 	out := w.memBytes(m, fdOutPtr, 4)
@@ -13901,7 +12182,6 @@ func (w *WasiStubs) Sock_recv64(m *Module, fd, riData, riDataLen, riFlags, roDat
 	return w.sockRecv(m, wasiABI64, int32(fd), uint64(riData), uint64(riDataLen), int32(riFlags), uint64(roDataLenPtr), uint64(roFlagsPtr))
 }
 
-// sockRecv is the body of Sock_recv and Sock_recv64.
 func (w *WasiStubs) sockRecv(m *Module, abi wasiABI, fd int32, riData, riDataLen uint64, riFlags int32, roDataLenPtr, roFlagsPtr uint64) int32 {
 	w.endUnregistered()
 	bufs, ok := w.iovecSlices(m, abi, riData, riDataLen)
@@ -13957,7 +12237,6 @@ func (w *WasiStubs) Sock_send64(m *Module, fd, siData, siDataLen, siFlags, soDat
 	return w.sockSend(m, wasiABI64, int32(fd), uint64(siData), uint64(siDataLen), int32(siFlags), uint64(soDataLenPtr))
 }
 
-// sockSend is the body of Sock_send and Sock_send64.
 func (w *WasiStubs) sockSend(m *Module, abi wasiABI, fd int32, siData, siDataLen uint64, siFlags int32, soDataLenPtr uint64) int32 {
 	w.endUnregistered()
 	bufs, ok := w.iovecSlices(m, abi, siData, siDataLen)
@@ -14055,98 +12334,40 @@ func (w *WasiStubs) Sock_shutdown(m *Module, fd, how int32) int32 {
 	return _wasiESUCCESS
 }
 
-// ----- sockets of every family ------------------------------------------------
-//
-// The imports of this section back the socket calls of a guest's C library
-// for sockets of the IPv4, IPv6 and Unix domains, of stream and of datagram
-// type. A socket has one socket of the host's, made when the guest makes
-// the socket and closed when the guest closes its last slot, as gVisor's
-// hostinet and wasi-go have it. The host socket is in non-blocking mode
-// from its making on, as Go's package net and libuv keep theirs: no call
-// of the runtime on it waits in the host, and the guest's O_NONBLOCK
-// (fd_fdstat_set_flags) is the entry's alone (fdflags). A call of the
-// guest that is to wait — a blocking accept, receive, send, or a connect
-// that is not made at once — waits in poll(2) between attempts
-// (socketWait), no longer than the socket's timeout, and a signal posted
-// to the guest meanwhile ends it with EINTR. What the socket is — bound,
-// listening, connecting, connected, shut down, the peer of a datagram
-// socket, its options and timeouts — is the host's to know and to say:
-// the runtime keeps only what the policies have allowed the socket
-// (wasiSocket.reachable) and the names of a Unix-domain socket as the
-// guest gave them.
-//
-// The imports name a socket address by a record in the guest's memory,
-// whatever its family. The record is wasiSockAddrSize bytes, little-endian:
-//
-//	offset  0  u32       family (wasiSockFamily*; 0 where there is no address)
-//	offset  4  u32       port, in host byte order (IP families)
-//	offset  8  [16]byte  address: 4 bytes for IPv4, 16 for IPv6
-//	offset 24  u32       scope id (IPv6)
-//	offset 28  u32       length of the name (Unix)
-//	offset 32  [108]byte name, as the guest gave it (Unix)
-//
-// The name of a Unix-domain socket is a path of the guest's, relative to its
-// working directory, which the host does not know: where an import takes an
-// address that may be one, it also takes the path as the filesystem imports
-// do, relative to the preopened root. A name that starts with a NUL is an
-// abstract name (Linux), which is no file.
 const (
 	wasiSockAddrSize    = 140
 	wasiSockAddrNameMax = 108
 )
 
-// The address families of a socket and of an address record, as the guest's
-// C library names them to the imports (a libc's AF_* numbers differ from
-// libc to libc).
 const (
 	wasiSockFamilyIPv4 int32 = 1
 	wasiSockFamilyUnix int32 = 2
 	wasiSockFamilyIPv6 int32 = 3
 )
 
-// The socket types of Sock_open and Sock_socketpair.
 const (
 	wasiSockTypeStream int32 = 1
 	wasiSockTypeDgram  int32 = 2
 )
 
-// wasiRecvDataTruncated is the ro_flags bit of a receive whose datagram was
-// cut to the buffer (__WASI_ROFLAGS_RECV_DATA_TRUNCATED).
 const wasiRecvDataTruncated uint16 = 1
 
-// wasiSocket is what a socket entry has of its own. Guarded by the entry's
-// mu.
 type wasiSocket struct {
-	// host is the socket of the host's, from the guest's socket() or
-	// accept() to the close of its last slot (closeWasiOpen).
 	host *os.File
-	// reachable is set once the Listen policy has allowed others to reach
-	// the socket at its local address: when it was bound, when it listened
-	// without having been bound, or when a datagram socket sent to an
-	// address without either (an implicit bind). It is never unset.
+
 	reachable bool
-	// unixLocal and unixPeer are the names of a Unix-domain socket and of
-	// its peer as the guest gave them (bind, connect), which getsockname
-	// and getpeername give back; empty for none given.
+
 	unixLocal, unixPeer string
-	// connecting is the connect(2) a goroutine makes in the host of a
-	// socket in blocking mode (connectInTheHost), under way, or one whose
-	// result no call has reported yet (takeHostConnect); nil for none.
+
 	connecting *hostConnecting
 }
 
-// hostConnecting is a connect(2) a goroutine makes in the host
-// (connectInTheHost): done is closed once it has returned, with errno that
-// of the socket's Control (EBADF for a socket closed first) and err the
-// connect's.
 type hostConnecting struct {
 	done  chan struct{}
 	errno int32
 	err   error
 }
 
-// hostSocket returns the host socket of the entry op, or nil for an entry
-// without one: no socket, or a connection or listener of package net's.
 func (op *wasiOpen) hostSocket() *os.File {
 	if op == nil {
 		return nil
@@ -14159,18 +12380,6 @@ func (op *wasiOpen) hostSocket() *os.File {
 	return op.sock.host
 }
 
-// whenReady returns an attempt of socketWait for call, a call on a socket
-// that is not to wait in the kernel (accept, a send that is not to wait,
-// which darwin makes wait whatever MSG_DONTWAIT says). Where the guest's descriptors are the host's
-// (hostFamily), the open file description of the socket is in the guest's
-// mode, or in one code outside the guest set (hostMayBlock): in blocking
-// mode, call (blocking true) is made by the holder of turn (awaitTurn) once
-// poll(2) has found the socket ready for want, and is reported again
-// otherwise, which socketWait then waits for without the turn. A signal
-// posted to the guest while the call waits for the turn ends it with EINTR.
-// A connection another process takes between the poll and the accept leaves
-// the accept waiting in the kernel. Elsewhere, and in non-blocking mode,
-// call is made as it is.
 func (w *WasiStubs) whenReady(m *Module, turn chan struct{}, want int, call func(fd int, blocking bool) (bool, error)) func(fd int) (bool, error) {
 	return func(fd int) (bool, error) {
 		if !w.hostFamily() || !hostMayBlock(uintptr(fd)) {
@@ -14191,9 +12400,6 @@ func (w *WasiStubs) whenReady(m *Module, turn chan struct{}, want int, call func
 	}
 }
 
-// socketCall runs call on the descriptor of the host socket host. It
-// reports EBADF for a host socket that was closed meanwhile, which is the
-// one failure of Control. name is the import's name.
 func (w *WasiStubs) socketCall(name string, host *os.File, call func(fd int)) int32 {
 	rc, err := host.SyscallConn()
 	if err != nil {
@@ -14205,8 +12411,6 @@ func (w *WasiStubs) socketCall(name string, host *os.File, call func(fd int)) in
 	return _wasiESUCCESS
 }
 
-// network is the name of the socket's network as the policies are given it:
-// "tcp", "udp", "unix" or "unixgram".
 func (op *wasiOpen) network() string {
 	switch {
 	case op.family == wasiSockFamilyUnix && op.dgram:
@@ -14219,9 +12423,6 @@ func (op *wasiOpen) network() string {
 	return "tcp"
 }
 
-// socketOf returns the socket entry behind fd and its host socket, or the
-// errno of a descriptor that is not open (EBADF) or not a socket
-// (ENOTSOCK). host is nil for a socket entry of package net's.
 func (w *WasiStubs) socketOf(fd int32) (op *wasiOpen, host *os.File, errno int32) {
 	w.mu.Lock()
 	op = w.openLocked(fd)
@@ -14235,9 +12436,6 @@ func (w *WasiStubs) socketOf(fd int32) (op *wasiOpen, host *os.File, errno int32
 	return op, op.hostSocket(), _wasiESUCCESS
 }
 
-// rawSocketOf is socketOf for the imports of this section, which only a
-// socket of the host's takes: a connection or listener of package net's is
-// ENOTSUP.
 func (w *WasiStubs) rawSocketOf(fd int32) (*wasiOpen, *os.File, int32) {
 	op, host, errno := w.socketOf(fd)
 	if errno == _wasiESUCCESS && host == nil {
@@ -14246,20 +12444,14 @@ func (w *WasiStubs) rawSocketOf(fd int32) (*wasiOpen, *os.File, int32) {
 	return op, host, errno
 }
 
-// wasiSockAddr is a socket address of the guest's, read from or written to
-// an address record.
 type wasiSockAddr struct {
 	family int32
-	ip     net.IP // 4 bytes for IPv4, 16 for IPv6
+	ip     net.IP
 	port   int
 	scope  uint32
-	name   string // of a Unix-domain socket, as the guest knows it
+	name   string
 }
 
-// readSockAddr reads the address record at ptr; one of family 0 is no
-// address (AF_UNSPEC). It reports an errno: EFAULT, EAFNOSUPPORT for a
-// family the host has no sockets of, EINVAL for a record that is not well
-// formed.
 func (w *WasiStubs) readSockAddr(m *Module, ptr uint64) (wasiSockAddr, int32) {
 	rec := w.memBytes(m, ptr, wasiSockAddrSize)
 	if rec == nil {
@@ -14289,8 +12481,6 @@ func (w *WasiStubs) readSockAddr(m *Module, ptr uint64) (wasiSockAddr, int32) {
 	return a, _wasiESUCCESS
 }
 
-// readSockPath reads the path that accompanies an address record (see the
-// head of this section); ok is false when it is not readable.
 func (w *WasiStubs) readSockPath(m *Module, ptr uint64, n int32) (path string, ok bool) {
 	b := w.memBytes(m, ptr, zext(n))
 	if b == nil && n != 0 {
@@ -14299,8 +12489,6 @@ func (w *WasiStubs) readSockPath(m *Module, ptr uint64, n int32) (path string, o
 	return string(b), true
 }
 
-// writeSockAddr writes a at ptr as an address record. Returns 0 or a
-// negative errno.
 func (w *WasiStubs) writeSockAddr(m *Module, ptr uint64, a wasiSockAddr) int32 {
 	rec := w.memBytes(m, ptr, wasiSockAddrSize)
 	if rec == nil {
@@ -14326,10 +12514,6 @@ func (w *WasiStubs) writeSockAddr(m *Module, ptr uint64, a wasiSockAddr) int32 {
 	return _wasiESUCCESS
 }
 
-// ipText renders the IP address, with the zone of a link-local IPv6 one as
-// the index of its interface, which package net takes: what the policies
-// are asked about, and what resolved host names are remembered under. An
-// IPv4-mapped or global address has no zone.
 func (a wasiSockAddr) ipText() string {
 	addr := net.IPAddr{IP: a.ip}
 	if a.ip.To4() == nil && (a.ip.IsLinkLocalUnicast() || a.ip.IsLinkLocalMulticast()) {
@@ -14338,8 +12522,6 @@ func (a wasiSockAddr) ipText() string {
 	return addr.String()
 }
 
-// ipZone is the zone of an IPv6 address as package net takes it: the index
-// of its interface, in text.
 func (a wasiSockAddr) ipZone() string {
 	if a.scope == 0 || a.family != wasiSockFamilyIPv6 {
 		return ""
@@ -14347,19 +12529,10 @@ func (a wasiSockAddr) ipZone() string {
 	return strconv.FormatUint(uint64(a.scope), 10)
 }
 
-// hostPort renders an IP address and port for package net.
 func (a wasiSockAddr) hostPort() string {
 	return net.JoinHostPort(a.ipText(), strconv.Itoa(a.port))
 }
 
-// unixHostPath returns the host's name for the Unix-domain address a, whose
-// name is path relative to the preopened root: the path of its file in the
-// whole host filesystem, or an abstract name as package syscall writes it
-// ("@name"). It reports an
-// errno: ENOTSUP when the instance's FS is no HostRootFS (of HostFS's, only
-// the whole host filesystem's, HostFS("/"), is one), whose files alone the
-// host can bind sockets in by their names, and for an abstract name on a
-// host without them.
 func (w *WasiStubs) unixHostPath(a wasiSockAddr, path string) (string, int32) {
 	switch {
 	case a.name == "" || path == "" && a.name[0] != 0:
@@ -14381,9 +12554,6 @@ func (w *WasiStubs) unixHostPath(a wasiSockAddr, path string) (string, int32) {
 	return hostPathIn(fsys.HostRoot(), name), _wasiESUCCESS
 }
 
-// hostPathIn returns the host's path of name, a name guestName gave, of a
-// HostRootFS whose HostRoot is root: under root, with the trailing "/" of
-// name, which filepath.Join would drop.
 func hostPathIn(root, name string) string {
 	p := filepath.Join(root, filepath.FromSlash(name))
 	if strings.HasSuffix(name, "/") {
@@ -14392,9 +12562,6 @@ func hostPathIn(root, name string) string {
 	return p
 }
 
-// guestPathOf returns the absolute guest path that names the host's file
-// at the absolute path p in fsys, and whether there is one: whether p is
-// under fsys.HostRoot().
 func guestPathOf(fsys HostRootFS, p string) (string, bool) {
 	rel, err := filepath.Rel(fsys.HostRoot(), p)
 	if err != nil || !filepath.IsLocal(rel) {
@@ -14404,10 +12571,6 @@ func guestPathOf(fsys HostRootFS, p string) (string, bool) {
 	return guestPath(filepath.ToSlash(rel)), true
 }
 
-// unixGuestName returns the name the guest knows the Unix-domain address of
-// the host's path by: the path, which is the guest's own in the whole host
-// filesystem, or an abstract name with its leading NUL. An address without
-// a name has none (package syscall writes the one of Linux as "@").
 func unixGuestName(path string) string {
 	switch {
 	case path == "" || path == "@":
@@ -14418,24 +12581,11 @@ func unixGuestName(path string) string {
 	return path
 }
 
-// listenAllowed asks the Listen policy whether the socket op may take the
-// local address (see WASIConfig.Listen).
 func (w *WasiStubs) listenAllowed(op *wasiOpen, address string) bool {
 	hook := w.cfg.Listen
 	return hook != nil && hook(op.network(), address)
 }
 
-// allowReachable asks the Listen policy, once for the socket op, whether
-// others may reach it at its local address. binds says that the call about
-// to be made binds a socket that is not bound (the listen of a stream
-// socket, the first send to an address of a datagram socket); without, the
-// call leaves the socket reachable only where it is bound already (the
-// dissolving of a datagram socket's association, connect with AF_UNSPEC,
-// which leaves a port the host picked bound on some hosts). The address is
-// the socket's, or the unspecified one of its family with port 0 for one
-// the call binds. A Unix-domain socket that was not bound has no name to be
-// reached at. Returns 0, EACCES when the policy refuses, or the errno of
-// asking the host for the address.
 func (w *WasiStubs) allowReachable(call string, op *wasiOpen, host *os.File, binds bool) int32 {
 	op.mu.Lock()
 	reachable := op.sock.reachable
@@ -14469,10 +12619,6 @@ func (w *WasiStubs) allowReachable(call string, op *wasiOpen, host *os.File, bin
 	return _wasiESUCCESS
 }
 
-// destination asks the Dial policy about the address a the socket op is to
-// connect or send to, with the path of a Unix-domain one (see
-// unixHostPath), and returns the host's name of a Unix-domain address.
-// Returns an errno: EACCES when the policy refuses.
 func (w *WasiStubs) destination(op *wasiOpen, a wasiSockAddr, path string) (string, int32) {
 	hook := w.cfg.Dial
 	network := op.network()
@@ -14492,18 +12638,6 @@ func (w *WasiStubs) destination(op *wasiOpen, a wasiSockAddr, path string) (stri
 	return "", _wasiESUCCESS
 }
 
-// socketWait makes attempt on the host socket host of op until it no
-// longer reports that it would have to wait (again), as gVisor's hostinet
-// and Go's internal/poll do: a call that does not wait (nonblocking) makes
-// it once and reports EAGAIN when it would. A blocking one waits in poll(2)
-// for what want names (hostWant...) between attempts, and a signal posted
-// to the guest meanwhile ends the wait with EINTR. It waits no longer than
-// the socket's timeout, which it reads at its first wait, as gVisor fixes
-// a call's deadline once: the receive timeout (SO_RCVTIMEO) for input or a
-// connection, the send timeout (SO_SNDTIMEO) for room; once that has passed
-// it reports expired. A host socket closed meanwhile is EBADF. Returns the
-// errno of the attempt that did not have to wait. call is the import's
-// name.
 func (w *WasiStubs) socketWait(m *Module, call string, op *wasiOpen, host *os.File, want int, nonblocking bool, expired int32, attempt func(fd int) (again bool, err error)) int32 {
 	waited := false
 	var until time.Time
@@ -14544,33 +12678,17 @@ func (w *WasiStubs) socketWait(m *Module, call string, op *wasiOpen, host *os.Fi
 	}
 }
 
-// The flags of a socket receive (Sock_recv's ri_flags, and the flags of
-// Sock_recvfrom_addr) besides wasiMsgDontWait, in WASI's numbering, which
-// the guest's C library maps MSG_* to.
 const (
-	wasiMsgPeek    int32 = 1 // what is received stays where it is
-	wasiMsgWaitAll int32 = 2 // wait until the buffer is full
+	wasiMsgPeek    int32 = 1
+	wasiMsgWaitAll int32 = 2
 )
 
-// receiveAhead receives into bufs, for the socket op, the input a command
-// was given of it and did not read (giveAhead), which comes before what the
-// socket has, and returns how much: none when there is none. A receive with
-// peek leaves it there.
 func (op *wasiOpen) receiveAhead(bufs [][]byte, peek bool) uint64 {
 	op.mu.Lock()
 	defer op.mu.Unlock()
 	return op.copyAheadLocked(bufs, peek)
 }
 
-// socketReceive receives into bufs from the socket op, whose host socket
-// is host, as recv(2) does: once, a datagram cut to the buffers
-// (truncated), or, for a stream socket with wasiMsgWaitAll, until the
-// buffers are full or the stream ends. One with wasiMsgPeek as well looks
-// at what has arrived once something has: poll(2) does not tell when more
-// has (what is there keeps the socket readable). flags are the receive's
-// (wasiMsg...). A receive that waits for more and is ended by a signal
-// after receiving something reports what it received. The NetAccess
-// policy is asked first ("recv"). call is the import's name.
 func (w *WasiStubs) socketReceive(m *Module, call string, op *wasiOpen, host *os.File, bufs [][]byte, flags int32) (n uint64, truncated bool, errno int32) {
 	if !w.checkNet("recv") {
 		return 0, false, _wasiEACCES
@@ -14618,13 +12736,6 @@ func (w *WasiStubs) socketReceive(m *Module, call string, op *wasiOpen, host *os
 	return uint64(got), truncated, errno
 }
 
-// socketSend sends bufs on the socket op, whose host socket is host, as
-// send(2) does: a datagram whole, and on a stream socket that waits, all
-// of it, waiting for room. to is the address of a datagram socket's send to
-// one (nil for its peer), with hostPath the host's name of a Unix-domain
-// one. A send that is ended by a signal after sending something reports
-// what it sent. The NetAccess policy is asked first
-// ("send"). call is the import's name.
 func (w *WasiStubs) socketSend(m *Module, call string, op *wasiOpen, host *os.File, bufs [][]byte, flags int32, to *wasiSockAddr, hostPath string) (uint64, int32) {
 	if !w.checkNet("send") {
 		return 0, _wasiEACCES
@@ -14669,7 +12780,6 @@ func (w *WasiStubs) socketSend(m *Module, call string, op *wasiOpen, host *os.Fi
 	return uint64(sent), errno
 }
 
-// leadingFrom returns bufs past their first skip bytes.
 func leadingFrom(bufs [][]byte, skip int) [][]byte {
 	out := make([][]byte, 0, len(bufs))
 	for _, b := range bufs {
@@ -14706,8 +12816,6 @@ func (w *WasiStubs) Sock_open64(m *Module, family, typ int32) int32 {
 	return w.Sock_open(m, family, typ)
 }
 
-// openSocketEntry makes a socket of the host's of the family and type and
-// gives the guest a slot for it. Returns the fd, or a negative errno.
 func (w *WasiStubs) openSocketEntry(family int32, dgram bool) int32 {
 	host, err := runtimeFile(func() (*os.File, error) {
 		f, err := openHostSocket(family, dgram)
@@ -14739,7 +12847,6 @@ func (w *WasiStubs) Sock_bind_addr64(m *Module, fd int32, addrPtr, pathPtr int64
 	return w.sockBindAddr(m, fd, uint64(addrPtr), uint64(pathPtr), pathLen)
 }
 
-// sockBindAddr is the body of Sock_bind_addr and Sock_bind_addr64.
 func (w *WasiStubs) sockBindAddr(m *Module, fd int32, addrPtr, pathPtr uint64, pathLen int32) int32 {
 	a, errno := w.readSockAddr(m, addrPtr)
 	if errno != _wasiESUCCESS {
@@ -14811,12 +12918,6 @@ func (w *WasiStubs) Sock_listen64(m *Module, fd, backlog int32) int32 {
 	return w.Sock_listen(m, fd, backlog)
 }
 
-// acceptSocket accepts a connection on the socket op, whose host socket is
-// host, as accept(2) does, giving it a slot with fdflags: a non-blocking
-// socket takes one that is waiting and reports EAGAIN when there is none;
-// a blocking one waits in poll(2) for one (socketWait). accept(2) of a
-// socket that does not listen fails at once, with the host's errno. The NetAccess policy is asked first ("accept"). Returns
-// the new fd and an errno.
 func (w *WasiStubs) acceptSocket(m *Module, op *wasiOpen, host *os.File, fdflags int32) (int32, int32) {
 	if !w.checkNet("accept") {
 		return 0, _wasiEACCES
@@ -14834,8 +12935,6 @@ func (w *WasiStubs) acceptSocket(m *Module, op *wasiOpen, host *os.File, fdflags
 	return w.addAccepted(op, conn, fdflags)
 }
 
-// addAccepted gives conn, a connection accepted on the socket op, a slot
-// with fdflags. Returns the new fd and an errno.
 func (w *WasiStubs) addAccepted(op *wasiOpen, conn int, fdflags int32) (int32, int32) {
 	if err := w.acceptedMode(conn, fdflags); err != nil {
 		return 0, w.guestErrno("sock_accept", errors.Join(err, hostCloseFD(conn)))
@@ -14876,7 +12975,6 @@ func (w *WasiStubs) Sock_connect_addr64(m *Module, fd int32, addrPtr, pathPtr in
 	return w.sockConnectAddr(m, fd, uint64(addrPtr), uint64(pathPtr), pathLen)
 }
 
-// sockConnectAddr is the body of Sock_connect_addr and Sock_connect_addr64.
 func (w *WasiStubs) sockConnectAddr(m *Module, fd int32, addrPtr, pathPtr uint64, pathLen int32) int32 {
 	a, errno := w.readSockAddr(m, addrPtr)
 	if errno != _wasiESUCCESS {
@@ -14893,9 +12991,6 @@ func (w *WasiStubs) sockConnectAddr(m *Module, fd int32, addrPtr, pathPtr uint64
 	return -w.connectSocket(m, "sock_connect_addr", op, host, a, path)
 }
 
-// connectSocket connects the socket op, whose host socket is host, to the
-// address a (see Sock_connect_addr). call is the import's name. It reports
-// an errno.
 func (w *WasiStubs) connectSocket(m *Module, call string, op *wasiOpen, host *os.File, a wasiSockAddr, path string) int32 {
 	if errno, ok := w.takeHostConnect(call, op, false); ok {
 		return errno
@@ -14943,11 +13038,7 @@ func (w *WasiStubs) connectSocket(m *Module, call string, op *wasiOpen, host *os
 	if errno := w.socketWait(m, call, op, host, hostWantRoom, false, _wasiEINPROGRESS, hostConnectDone); errno != _wasiESUCCESS {
 		return errno
 	}
-	// The host takes the socket for connected, and refuses a later connect
-	// of it (EISCONN), once a connect has reported the connection made, as
-	// a blocking connect(2) reports it: the connect that waited does so
-	// here, as gVisor's hostinet connects again (Linux reports the
-	// connection made with 0, darwin with EISCONN).
+
 	var made error
 	if errno := w.socketCall(call, host, func(fd int) { made = hostConnect(fd, a, hostPath) }); errno != _wasiESUCCESS {
 		return errno
@@ -14958,28 +13049,6 @@ func (w *WasiStubs) connectSocket(m *Module, call string, op *wasiOpen, host *os
 	return w.guestErrno(call, made)
 }
 
-// connectInTheHost is the connect(2) of a stream socket whose open file
-// description is in blocking mode, which waits in the host until the
-// connection is made or fails, where the guest's descriptors are the host's
-// (hostFamily): a goroutine of its own makes it, holding the socket until it
-// returns (socketCall), and the guest's call waits for it as a blocking call
-// (blockingAttempt). A signal posted to the guest meanwhile ends the call
-// with EINTR while the connect goes on in the host, as one interrupted by a
-// signal does; a connect of the socket while it is under way waits for it
-// too, or is EALREADY for a socket the guest set non-blocking; one after
-// it returned reports its result, once, but for one the host goes on with
-// (connectUnderWay), as the connect that waited would have (the host's connect of a connected socket can wait for the
-// listener's room before it tells EISCONN, Linux's AF_UNIX), and
-// getsockopt(SO_ERROR) reports a failure, which the host's connect took
-// from the socket, in its place (takeHostConnect). *started is
-// what the guest's connect reports: the connect's result, EINPROGRESS for
-// a socket the guest set non-blocking, or EINTR, with interrupted, for a
-// signal posted to the guest. The connect's result may itself be EINTR: the
-// host's connect(2) was interrupted by a signal of the host process (the Go
-// runtime's own; darwin restarts no connect, nor Linux one with a send
-// timeout), and the connection goes on in the host (connectSocket waits for
-// it). The host closes a socket the guest
-// closes meanwhile once the connect has returned.
 func (w *WasiStubs) connectInTheHost(m *Module, call string, op *wasiOpen, host *os.File, a wasiSockAddr, hostPath string, started *error) (errno int32, interrupted bool) {
 	op.mu.Lock()
 	c := op.sock.connecting
@@ -15033,7 +13102,6 @@ func (w *WasiStubs) connectInTheHost(m *Module, call string, op *wasiOpen, host 
 	return c.errno, false
 }
 
-// closed reports whether done has been closed.
 func closed(done <-chan struct{}) bool {
 	select {
 	case <-done:
@@ -15043,17 +13111,10 @@ func closed(done <-chan struct{}) bool {
 	}
 }
 
-// connectUnderWay reports whether err, of a connect of the host's, is one
-// the host goes on with: not made at once (EINPROGRESS), or interrupted in
-// the host (EINTR) or under way already (EALREADY).
 func connectUnderWay(err error) bool {
 	return errors.Is(err, syscall.EINPROGRESS) || errors.Is(err, syscall.EINTR) || errors.Is(err, syscall.EALREADY)
 }
 
-// takeHostConnect reports the result of the connect a goroutine made in the
-// host of the socket op (connectInTheHost) that returned and that no call
-// has reported yet, with failed only a failure, as call's errno, and
-// forgets it; ok is false for none.
 func (w *WasiStubs) takeHostConnect(call string, op *wasiOpen, failed bool) (errno int32, ok bool) {
 	op.mu.Lock()
 	c := op.sock.connecting
@@ -15084,7 +13145,6 @@ func (w *WasiStubs) Sock_name64(m *Module, fd, peer int32, addrPtr int64) int32 
 	return w.sockName(m, fd, peer, uint64(addrPtr))
 }
 
-// sockName is the body of Sock_name and Sock_name64.
 func (w *WasiStubs) sockName(m *Module, fd, peer int32, addrPtr uint64) int32 {
 	op, host, errno := w.rawSocketOf(fd)
 	if errno != _wasiESUCCESS {
@@ -15132,7 +13192,6 @@ func (w *WasiStubs) Sock_sendto_addr64(m *Module, fd int32, bufPtr int64, bufLen
 	return w.sockSendtoAddr(m, fd, uint64(bufPtr), bufLen, flags, uint64(addrPtr), uint64(pathPtr), pathLen, uint64(sentPtr))
 }
 
-// sockSendtoAddr is the body of Sock_sendto_addr and Sock_sendto_addr64.
 func (w *WasiStubs) sockSendtoAddr(m *Module, fd int32, bufPtr uint64, bufLen, flags int32, addrPtr, pathPtr uint64, pathLen int32, sentPtr uint64) int32 {
 	w.endUnregistered()
 	buf := w.memBytes(m, bufPtr, zext(bufLen))
@@ -15195,8 +13254,6 @@ func (w *WasiStubs) Sock_recvfrom_addr64(m *Module, fd int32, bufPtr int64, bufL
 	return w.sockRecvfromAddr(m, fd, uint64(bufPtr), bufLen, flags, uint64(addrPtr), uint64(receivedPtr))
 }
 
-// sockRecvfromAddr is the body of Sock_recvfrom_addr and
-// Sock_recvfrom_addr64.
 func (w *WasiStubs) sockRecvfromAddr(m *Module, fd int32, bufPtr uint64, bufLen, flags int32, addrPtr, receivedPtr uint64) int32 {
 	w.endUnregistered()
 	buf := w.memBytes(m, bufPtr, zext(bufLen))
@@ -15255,7 +13312,6 @@ func (w *WasiStubs) Sock_socketpair64(m *Module, family, typ int32, fdsOutPtr in
 	return w.sockSocketpair(m, family, typ, uint64(fdsOutPtr))
 }
 
-// sockSocketpair is the body of Sock_socketpair and Sock_socketpair64.
 func (w *WasiStubs) sockSocketpair(m *Module, family, typ int32, fdsOutPtr uint64) int32 {
 	out := w.memBytes(m, fdsOutPtr, 8)
 	switch {
@@ -15307,29 +13363,25 @@ func (w *WasiStubs) sockSocketpair(m *Module, family, typ int32, fdsOutPtr uint6
 	return _wasiESUCCESS
 }
 
-// The socket options of Sock_setopt and Sock_getopt, as the guest's C
-// library names them to the imports (a libc's option numbers differ from
-// libc to libc).
 const (
-	wasiSockOptReuseAddr int32 = 1  // SO_REUSEADDR
-	wasiSockOptReusePort int32 = 2  // SO_REUSEPORT
-	wasiSockOptKeepAlive int32 = 3  // SO_KEEPALIVE
-	wasiSockOptNoDelay   int32 = 4  // TCP_NODELAY
-	wasiSockOptRcvBuf    int32 = 5  // SO_RCVBUF
-	wasiSockOptSndBuf    int32 = 6  // SO_SNDBUF
-	wasiSockOptLinger    int32 = 7  // SO_LINGER: seconds, or -1 for off
-	wasiSockOptError     int32 = 8  // SO_ERROR (read only): the guest's errno
-	wasiSockOptType      int32 = 9  // SO_TYPE (read only): a wasiSockType
-	wasiSockOptAccepting int32 = 10 // SO_ACCEPTCONN (read only)
-	wasiSockOptV6Only    int32 = 11 // IPV6_V6ONLY
-	wasiSockOptBroadcast int32 = 12 // SO_BROADCAST
-	wasiSockOptDefer     int32 = 13 // TCP_DEFER_ACCEPT: seconds
+	wasiSockOptReuseAddr int32 = 1
+	wasiSockOptReusePort int32 = 2
+	wasiSockOptKeepAlive int32 = 3
+	wasiSockOptNoDelay   int32 = 4
+	wasiSockOptRcvBuf    int32 = 5
+	wasiSockOptSndBuf    int32 = 6
+	wasiSockOptLinger    int32 = 7
+	wasiSockOptError     int32 = 8
+	wasiSockOptType      int32 = 9
+	wasiSockOptAccepting int32 = 10
+	wasiSockOptV6Only    int32 = 11
+	wasiSockOptBroadcast int32 = 12
+	wasiSockOptDefer     int32 = 13
 )
 
-// The two timeouts of a socket, as Sock_timeout names them.
 const (
-	wasiSockTimeoutReceive int32 = 1 // SO_RCVTIMEO
-	wasiSockTimeoutSend    int32 = 2 // SO_SNDTIMEO
+	wasiSockTimeoutReceive int32 = 1
+	wasiSockTimeoutSend    int32 = 2
 )
 
 // Sock_setopt is a NON-STANDARD host import (module wasip1_posix_extension,
@@ -15369,7 +13421,6 @@ func (w *WasiStubs) Sock_getopt64(m *Module, fd, option int32, valuePtr int64) i
 	return w.sockGetopt(m, fd, option, uint64(valuePtr))
 }
 
-// sockGetopt is the body of Sock_getopt and Sock_getopt64.
 func (w *WasiStubs) sockGetopt(m *Module, fd, option int32, valuePtr uint64) int32 {
 	out := w.memBytes(m, valuePtr, 4)
 	if out == nil {
@@ -15422,7 +13473,6 @@ func (w *WasiStubs) Sock_timeout64(m *Module, fd, which, set int32, nanos, oldPt
 	return w.sockTimeout(m, fd, which, set, nanos, uint64(oldPtr))
 }
 
-// sockTimeout is the body of Sock_timeout and Sock_timeout64.
 func (w *WasiStubs) sockTimeout(m *Module, fd, which, set int32, nanos int64, oldPtr uint64) int32 {
 	out := w.memBytes(m, oldPtr, 8)
 	if out == nil {
@@ -15452,8 +13502,6 @@ func (w *WasiStubs) sockTimeout(m *Module, fd, which, set int32, nanos int64, ol
 	return _wasiESUCCESS
 }
 
-// shutdownSocket shuts the halves how (Sock_shutdown's: 1 reading, 2
-// writing) of the host socket host down. It reports an errno: the host's.
 func (w *WasiStubs) shutdownSocket(host *os.File, how int32) int32 {
 	var failed error
 	if errno := w.socketCall("sock_shutdown", host, func(fd int) { failed = hostShutdown(fd, how) }); errno != _wasiESUCCESS {
@@ -15462,11 +13510,6 @@ func (w *WasiStubs) shutdownSocket(host *os.File, how int32) int32 {
 	return w.guestErrno("sock_shutdown", failed)
 }
 
-// lookupInterruptibly runs lookup, a lookup of the host's resolver given a
-// context, as a blocking call of the guest's: a signal posted to the guest
-// meanwhile cancels the context and ends the call with EINTR, as WASIX's
-// resolve does (glibc's getaddrinfo() goes on instead). It reports an
-// errno (lookupErrno); call is the import's name.
 func (w *WasiStubs) lookupInterruptibly(m *Module, call string, lookup func(ctx context.Context) error) int32 {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -15484,11 +13527,6 @@ func (w *WasiStubs) lookupInterruptibly(m *Module, call string, lookup func(ctx 
 	return _wasiESUCCESS
 }
 
-// lookupErrno is the errno of a failed lookup of the host's resolver: ENOENT
-// for a name or address it knows nothing of or a name with no address of the
-// network's family (package net's *AddrError), EAGAIN for a failure that may
-// pass (a time-out, a server that did not answer), and the error's own
-// otherwise (guestErrno; call is the import's name).
 func (w *WasiStubs) lookupErrno(call string, err error) int32 {
 	var dnsErr *net.DNSError
 	if errors.As(err, &dnsErr) {
@@ -15506,15 +13544,6 @@ func (w *WasiStubs) lookupErrno(call string, err error) int32 {
 	return w.guestErrno(call, err)
 }
 
-// resolveHost returns the addresses of host on network ("ip", "ip4", "ip6"), as
-// the guest's getaddrinfo() asks for them. An address written in numbers
-// (with the zone of an IPv6 one) is converted: it is no lookup, and the
-// Resolve policy is not asked about it, as Go's net.Resolver looks up no
-// literal either. A name is looked up by the host's resolver
-// (lookupInterruptibly) once the policy allows it, and every address it
-// has is remembered under host, which the Dial policy is told of a connect
-// to it. It reports an errno: EACCES when the policy refuses, and the
-// lookup's.
 func (w *WasiStubs) resolveHost(m *Module, host, network string) ([]netip.Addr, int32) {
 	if a, err := netip.ParseAddr(host); err == nil {
 		return []netip.Addr{a.Unmap()}, _wasiESUCCESS
@@ -15541,8 +13570,6 @@ func (w *WasiStubs) resolveHost(m *Module, host, network string) ([]netip.Addr, 
 	return found, _wasiESUCCESS
 }
 
-// sockAddrOf is the guest's address of the IP address a, its zone the
-// scope id (scopeOfZone).
 func sockAddrOf(a netip.Addr) (wasiSockAddr, error) {
 	if a.Is4() {
 		return wasiSockAddr{family: wasiSockFamilyIPv4, ip: a.AsSlice()}, nil
@@ -15551,8 +13578,6 @@ func sockAddrOf(a netip.Addr) (wasiSockAddr, error) {
 	return wasiSockAddr{family: wasiSockFamilyIPv6, ip: a.AsSlice(), scope: scope}, err
 }
 
-// scopeOfZone returns the scope id of an IPv6 address whose zone package net
-// gives as zone: an interface's index, or its name.
 func scopeOfZone(zone string) (uint32, error) {
 	if zone == "" {
 		return 0, nil
@@ -15569,7 +13594,6 @@ func scopeOfZone(zone string) (uint32, error) {
 	return uint32(ifc.Index), nil
 }
 
-// resolveAllowed asks the Resolve policy whether host may be looked up.
 func (w *WasiStubs) resolveAllowed(host string) bool {
 	hook := w.cfg.Resolve
 	return hook != nil && hook(host)
@@ -15593,7 +13617,6 @@ func (w *WasiStubs) Sock_resolve64(m *Module, nodePtr int64, nodeLen, family int
 	return w.sockResolve(m, uint64(nodePtr), nodeLen, family, uint64(outPtr), limit, uint64(countPtr))
 }
 
-// sockResolve is the body of Sock_resolve and Sock_resolve64.
 func (w *WasiStubs) sockResolve(m *Module, nodePtr uint64, nodeLen, family int32, outPtr uint64, limit int32, countPtr uint64) int32 {
 	w.endUnregistered()
 	node := w.memBytes(m, nodePtr, zext(nodeLen))
@@ -15660,7 +13683,6 @@ func (w *WasiStubs) Sock_reverse_addr64(m *Module, addrPtr, bufPtr int64, bufLen
 	return w.sockReverseAddr(m, uint64(addrPtr), uint64(bufPtr), bufLen, uint64(neededPtr))
 }
 
-// sockReverseAddr is the body of Sock_reverse_addr and Sock_reverse_addr64.
 func (w *WasiStubs) sockReverseAddr(m *Module, addrPtr, bufPtr uint64, bufLen int32, neededPtr uint64) int32 {
 	w.endUnregistered()
 	a, errno := w.readSockAddr(m, addrPtr)
@@ -15707,7 +13729,6 @@ func (w *WasiStubs) Sock_host_by_name64(m *Module, nodePtr int64, nodeLen int32,
 	return w.sockHostByName(m, uint64(nodePtr), nodeLen, uint64(bufPtr), bufLen, uint64(neededPtr))
 }
 
-// sockHostByName is the body of Sock_host_by_name and Sock_host_by_name64.
 func (w *WasiStubs) sockHostByName(m *Module, nodePtr uint64, nodeLen int32, bufPtr uint64, bufLen int32, neededPtr uint64) int32 {
 	w.endUnregistered()
 	node := w.memBytes(m, nodePtr, zext(nodeLen))
@@ -15741,17 +13762,11 @@ func (w *WasiStubs) Sock_shutdown64(m *Module, fd, how int64) int32 {
 	return w.Sock_shutdown(m, int32(fd), int32(how))
 }
 
-// writeFilestat populates the 64-byte WASI filestat structure from a
-// backend's os.FileInfo. The device, inode, link count and the access and
-// status-change times are the POSIX metadata fileStatOf finds in it.
 func writeFilestat(out []byte, st os.FileInfo) {
 	posix := fileStatOf(st)
 	binary.LittleEndian.PutUint64(out[0:], posix.dev)
 	binary.LittleEndian.PutUint64(out[8:], posix.ino)
-	// WASI's file types: 1 block device, 2 character device, 3 directory,
-	// 4 regular file, 6 stream socket, 7 symbolic link. There is none for
-	// a FIFO, which is therefore "unknown" (0) here — not a socket — and
-	// gets its type from the filestat_ext record.
+
 	var ftype byte = 4
 	switch unixTypeBits(st.Mode()) {
 	case unixTypeDir:
@@ -15881,16 +13896,12 @@ type ProcessTimes struct {
 	User, System, ChildrenUser, ChildrenSystem time.Duration
 }
 
-// isolatedProcess is the Process of an instance that has none installed. It
-// reads nothing from the host.
 type isolatedProcess struct{}
 
 func (isolatedProcess) IDs() ProcessIDs              { return ProcessIDs{PID: 42, PPID: 1} }
 func (isolatedProcess) Times() (ProcessTimes, error) { return ProcessTimes{}, nil }
 func (isolatedProcess) Umask() os.FileMode           { return 0o022 }
 
-// An isolated process is in no supplementary group and has the nice value
-// 0.
 func (isolatedProcess) Groups() ([]int32, error)                 { return nil, nil }
 func (isolatedProcess) Priority(which, who int32) (int32, error) { return 0, nil }
 
@@ -15920,7 +13931,6 @@ func HostProcess() (Process, error) {
 // umask the guest starts with.
 func HostProcessUmask(umask os.FileMode) Process { return hostProcess{umask: umask} }
 
-// hostProcess is the Process HostProcess and HostProcessUmask return.
 type hostProcess struct {
 	umask os.FileMode
 }
@@ -15962,7 +13972,6 @@ func (hostProcess) Priority(which, who int32) (int32, error) {
 // errors.ErrUnsupported.
 func HostProcessChanges() ProcessChanges { return hostProcessChanges{} }
 
-// hostProcessChanges is the ProcessChanges HostProcessChanges returns.
 type hostProcessChanges struct{}
 
 func (hostProcessChanges) SetIDs(change IDChange) error { return setHostIDs(change) }
@@ -15987,20 +13996,14 @@ func (hostProcessChanges) Pgid(pid int32) (int32, error) { return hostGetpgid(pi
 func (hostProcessChanges) Setpgid(pid, pgid int32) error { return hostSetpgid(pid, pgid) }
 func (hostProcessChanges) Setsid() (int32, error)        { return hostSetsid() }
 
-// processChanged holds the ids, groups and nice value of a forked
-// instance's process that are its own: those it started with
-// (forkedChanges) and the nice value its guest set. The guest reads them in
-// place of the Process's.
 type processChanged struct {
-	// ids are the real, effective and saved user ids, then group ids.
 	ids    *[6]int32
 	groups []int32
-	// grouped records that groups are known (an empty list included).
+
 	grouped bool
 	nice    *int32
 }
 
-// overlay puts what of c was changed over p, sharing nothing with c.
 func (p *processChanged) overlay(c processChanged) {
 	if c.ids != nil {
 		ids := *c.ids
@@ -16015,14 +14018,6 @@ func (p *processChanged) overlay(c processChanged) {
 	}
 }
 
-// forkedChanges returns what a copy Fork makes starts with as its own
-// process's values, where the guests change them (WASIConfig.ProcessChanges):
-// the ids (ids, read by the caller), groups and nice value w's guest has
-// then, so that a later change of the root's, which reaches the host
-// process, is not the copy's. A value the Process cannot tell is left to
-// it, and its error told WASIConfig.Errors (op "fork") unless it is
-// errors.ErrUnsupported. nil without a ProcessChanges, where nothing
-// changes.
 func (w *WasiStubs) forkedChanges(ids ProcessIDs) *processChanged {
 	if w.cfg.ProcessChanges == nil {
 		return nil
@@ -16045,8 +14040,6 @@ func (w *WasiStubs) forkedChanges(ids ProcessIDs) *processChanged {
 	return start
 }
 
-// guestIDs returns the ids of the instance's guest: the Process's, with
-// those a forked instance started with (processChanged).
 func (w *WasiStubs) guestIDs() ProcessIDs {
 	ids := w.guestProcess().IDs()
 	w.mu.Lock()
@@ -16058,8 +14051,6 @@ func (w *WasiStubs) guestIDs() ProcessIDs {
 	return ids
 }
 
-// guestGroups returns the supplementary groups of the instance's guest:
-// the Process's, or those a forked instance started with.
 func (w *WasiStubs) guestGroups() ([]int32, error) {
 	w.mu.Lock()
 	if w.changed != nil && w.changed.grouped {
@@ -16071,8 +14062,6 @@ func (w *WasiStubs) guestGroups() ([]int32, error) {
 	return w.guestProcess().Groups()
 }
 
-// changedLocked returns the changes of the instance's guest, made when it
-// had none. Caller holds w.mu.
 func (w *WasiStubs) changedLocked() *processChanged {
 	if w.changed == nil {
 		w.changed = &processChanged{}
@@ -16080,19 +14069,6 @@ func (w *WasiStubs) changedLocked() *processChanged {
 	return w.changed
 }
 
-// ensureIDsKept answers the change of a forked instance's guest to its ids.
-// The credentials are those of the process the ProcessChanges changes,
-// which the root instance's guest is, and a forked instance cannot change
-// them alone: a change succeeds only when it leaves the ids as they are
-// (setuid(getuid())), and fails with EPERM otherwise. Whether it leaves
-// them is decided as Linux's calls make the change (kernel/sys.c; gVisor's
-// Task.SetUID and the rest, pkg/sentry/kernel/task_identity.go): with the
-// effective user id 0 any id may be given; otherwise only one of the real,
-// effective and saved ids, the real id of setreuid and setregid only the
-// real or the effective one, else EPERM. setuid and setgid of the
-// superuser set all three; a setreuid or setregid that sets the real id,
-// or the effective one to another than the real id, makes the saved id the
-// new effective one.
 func (w *WasiStubs) ensureIDsKept(change IDChange) error {
 	p := w.guestProcess().IDs()
 	w.mu.Lock()
@@ -16160,10 +14136,6 @@ func (w *WasiStubs) ensureIDsKept(change IDChange) error {
 	return nil
 }
 
-// The guest's signal numbers are Linux's. A host has its own (SIGUSR1 is
-// 10 here and 30 on macOS), so a number never crosses to or from the host
-// OS as it is: hostSignalOf and guestSignalOf translate it by the signal's
-// identity.
 const (
 	wasiSIGHUP    int32 = 1
 	wasiSIGINT    int32 = 2
@@ -16210,7 +14182,6 @@ func (w *WasiStubs) Proc_ids64(m *Module, outPtr int64) int32 {
 	return w.procIDs(m, uint64(outPtr))
 }
 
-// procIDs is the body of Proc_ids and Proc_ids64.
 func (w *WasiStubs) procIDs(m *Module, outPtr uint64) int32 {
 	w.endUnregistered()
 	out := w.memBytes(m, outPtr, 24)
@@ -16239,7 +14210,6 @@ func (w *WasiStubs) Proc_times64(m *Module, outPtr int64) int32 {
 	return w.procTimes(m, uint64(outPtr))
 }
 
-// procTimes is the body of Proc_times and Proc_times64.
 func (w *WasiStubs) procTimes(m *Module, outPtr uint64) int32 {
 	w.endUnregistered()
 	out := w.memBytes(m, outPtr, 32)
@@ -16272,7 +14242,6 @@ func (w *WasiStubs) Proc_groups64(m *Module, bufPtr int64, capacity int32, count
 	return w.procGroups(m, uint64(bufPtr), capacity, uint64(countPtr))
 }
 
-// procGroups is the body of Proc_groups and Proc_groups64.
 func (w *WasiStubs) procGroups(m *Module, bufPtr uint64, capacity int32, countPtr uint64) int32 {
 	if capacity < 0 {
 		return -_wasiEINVAL
@@ -16356,7 +14325,6 @@ func (w *WasiStubs) Proc_setgroups64(m *Module, listPtr int64, count int32) int3
 	return w.procSetgroups(m, uint64(listPtr), count)
 }
 
-// procSetgroups is the body of Proc_setgroups and Proc_setgroups64.
 func (w *WasiStubs) procSetgroups(m *Module, listPtr uint64, count int32) int32 {
 	if count < 0 || count > 65536 {
 		return -_wasiEINVAL
@@ -16420,7 +14388,6 @@ func (w *WasiStubs) Proc_priority64(m *Module, which, who, set, value int32, out
 	return w.procPriority(m, which, who, set, value, uint64(outPtr))
 }
 
-// procPriority is the body of Proc_priority and Proc_priority64.
 func (w *WasiStubs) procPriority(m *Module, which, who, set, value int32, outPtr uint64) int32 {
 	out := w.memBytes(m, outPtr, 4)
 	if out == nil {
@@ -16476,8 +14443,6 @@ func (w *WasiStubs) procPriority(m *Module, which, who, set, value int32, outPtr
 	return _wasiESUCCESS
 }
 
-// setOwnNice sets the nice value of a forked instance's guest to value, for
-// a setpriority of itself (own), and returns a wasi errno.
 func (w *WasiStubs) setOwnNice(own bool, value int32) int32 {
 	if !own {
 		return _wasiEPERM
@@ -16516,7 +14481,6 @@ func (w *WasiStubs) Proc_chdir64(m *Module, pathPtr int64, pathLen int32) int32 
 	return w.procChdir(m, uint64(pathPtr), pathLen)
 }
 
-// procChdir is the body of Proc_chdir and Proc_chdir64.
 func (w *WasiStubs) procChdir(m *Module, pathPtr uint64, pathLen int32) int32 {
 	w.endUnregistered()
 	path := w.memBytes(m, pathPtr, zext(pathLen))
@@ -16546,7 +14510,6 @@ func (w *WasiStubs) Proc_setenv64(m *Module, namePtr int64, nameLen int32, value
 	return w.procSetenv(m, uint64(namePtr), nameLen, uint64(valuePtr), valueLen, hasValue)
 }
 
-// procSetenv is the body of Proc_setenv and Proc_setenv64.
 func (w *WasiStubs) procSetenv(m *Module, namePtr uint64, nameLen int32, valuePtr uint64, valueLen, hasValue int32) int32 {
 	w.endUnregistered()
 	name := w.memBytes(m, namePtr, zext(nameLen))
@@ -16604,8 +14567,6 @@ type Group struct {
 	GID  int32
 }
 
-// noUsers is the empty user and group database of an instance whose
-// configuration names none.
 type noUsers struct{}
 
 func (noUsers) UserByID(int32) (User, error)      { return User{}, fs.ErrNotExist }
@@ -16615,8 +14576,6 @@ func (noUsers) GroupByID(int32) (Group, error)    { return Group{}, fs.ErrNotExi
 func (noUsers) GroupByName(string) (Group, error) { return Group{}, fs.ErrNotExist }
 func (noUsers) ListGroups() ([]Group, error)      { return nil, nil }
 
-// users returns the user and group database of the instance: an empty one
-// when the configuration names none.
 func (w *WasiStubs) users() Users {
 	if w.cfg.Users == nil {
 		return noUsers{}
@@ -16644,8 +14603,6 @@ func HostUsers(report func(op string, err error)) Users {
 	return hostUsers{passwd: "/etc/passwd", group: "/etc/group", report: report}
 }
 
-// hostUsers is the Users HostUsers returns: the files passwd and group,
-// then os/user, with report told the lines of the files that are skipped.
 type hostUsers struct {
 	passwd, group string
 	report        func(op string, err error)
@@ -16675,8 +14632,6 @@ func (u hostUsers) UserByName(name string) (User, error) {
 
 func (u hostUsers) ListUsers() ([]User, error) { return u.fileUsers("ListUsers") }
 
-// fileUsers returns the entries of the file passwd; op is the method whose
-// skipped lines report is told.
 func (u hostUsers) fileUsers(op string) ([]User, error) {
 
 	entries, err := hostDatabaseEntries(u.passwd, skippedLine(u.report, op), 7, 2, 3)
@@ -16711,8 +14666,6 @@ func (u hostUsers) GroupByName(name string) (Group, error) {
 
 func (u hostUsers) ListGroups() ([]Group, error) { return u.fileGroups("ListGroups") }
 
-// fileGroups returns the entries of the file group; op is the method whose
-// skipped lines report is told.
 func (u hostUsers) fileGroups(op string) ([]Group, error) {
 
 	entries, err := hostDatabaseEntries(u.group, skippedLine(u.report, op), 3, 2)
@@ -16723,8 +14676,6 @@ func (u hostUsers) fileGroups(op string) ([]Group, error) {
 	return groups, err
 }
 
-// skippedLine returns what is told the error of a skipped line of a
-// database file of the host: report, with op, or nobody when report is nil.
 func skippedLine(report func(op string, err error), op string) func(error) {
 	return func(err error) {
 		if report != nil {
@@ -16733,7 +14684,6 @@ func skippedLine(report func(op string, err error), op string) func(error) {
 	}
 }
 
-// hostUser returns the User of an os/user lookup's result.
 func hostUser(u *user.User, err error) (User, error) {
 	if err != nil {
 		return User{}, hostLookupError(err)
@@ -16749,7 +14699,6 @@ func hostUser(u *user.User, err error) (User, error) {
 	return User{Name: u.Username, UID: uid, GID: gid, RealName: u.Name, Home: u.HomeDir}, nil
 }
 
-// hostGroup returns the Group of an os/user lookup's result.
 func hostGroup(g *user.Group, err error) (Group, error) {
 	if err != nil {
 		return Group{}, hostLookupError(err)
@@ -16761,9 +14710,6 @@ func hostGroup(g *user.Group, err error) (Group, error) {
 	return Group{Name: g.Name, GID: gid}, nil
 }
 
-// parseHostID returns a user or group id of the host's databases, written
-// as a 32-bit id either unsigned or signed (darwin's nobody is -2, the id
-// 4294967294).
 func parseHostID(text string) (int32, error) {
 	if strings.HasPrefix(text, "-") {
 		id, err := strconv.ParseInt(text, 10, 32)
@@ -16783,8 +14729,6 @@ func parseHostID(text string) (int32, error) {
 	return int32(int64(id) - 1<<32), nil
 }
 
-// hostLookupError returns err, the error of an os/user lookup, wrapping
-// fs.ErrNotExist as well when it says that there is no such user or group.
 func hostLookupError(err error) error {
 	var (
 		uid   user.UnknownUserIdError
@@ -16798,20 +14742,11 @@ func hostLookupError(err error) error {
 	return err
 }
 
-// hostDBEntry is an entry of a database file of the host: its fields, and
-// the ids among them as numbers.
 type hostDBEntry struct {
 	fields []string
 	ids    []int32
 }
 
-// hostDatabaseEntries returns the entries of a database file of the host
-// in the files' format (passwd(5), group(5)), read once: one entry a line,
-// at least minFields fields separated by colons, the fields idFields of
-// which are ids. A line that is empty, a comment, or an entry of the NIS
-// compatibility syntax (+ or - first) is no entry; neither is one with too
-// few fields or an id that is not a number: its error is told skipped and
-// the line passed over. A file that does not exist has no entries.
 func hostDatabaseEntries(path string, skipped func(error), minFields int, idFields ...int) ([]hostDBEntry, error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -16835,8 +14770,6 @@ func hostDatabaseEntries(path string, skipped func(error), minFields int, idFiel
 	return entries, nil
 }
 
-// parseHostDBEntry returns the entry of a line of a database file of the
-// host (see hostDatabaseEntries).
 func parseHostDBEntry(line string, minFields int, idFields []int) (hostDBEntry, error) {
 	e := hostDBEntry{fields: strings.Split(line, ":")}
 	if len(e.fields) < minFields {
@@ -16852,15 +14785,11 @@ func parseHostDBEntry(line string, minFields int, idFields []int) (hostDBEntry, 
 	return e, nil
 }
 
-// appendWasiString appends s as a little-endian u32 length followed by its
-// bytes: the form every string in a record handed to the guest takes.
 func appendWasiString(rec []byte, s string) []byte {
 	rec = binary.LittleEndian.AppendUint32(rec, uint32(len(s)))
 	return append(rec, s...)
 }
 
-// writeUser answers a user lookup of the guest with the record of u (see
-// Proc_user_by_id), or with the errno of err; call is the import's name.
 func (w *WasiStubs) writeUser(m *Module, call string, u User, err error, bufPtr uint64, bufLen int32, neededPtr uint64) int32 {
 	if err != nil {
 		return -w.guestErrno(call, err)
@@ -16874,8 +14803,6 @@ func (w *WasiStubs) writeUser(m *Module, call string, u User, err error, bufPtr 
 	return w.writeWasiRecord(m, rec, bufPtr, bufLen, neededPtr)
 }
 
-// writeGroup answers a group lookup of the guest with the record of g (see
-// Proc_group_by_id), or with the errno of err; call is the import's name.
 func (w *WasiStubs) writeGroup(m *Module, call string, g Group, err error, bufPtr uint64, bufLen int32, neededPtr uint64) int32 {
 	if err != nil {
 		return -w.guestErrno(call, err)
@@ -16901,7 +14828,6 @@ func (w *WasiStubs) Proc_user_by_id64(m *Module, uid int32, bufPtr int64, bufLen
 	return w.procUserByID(m, uid, uint64(bufPtr), bufLen, uint64(neededPtr))
 }
 
-// procUserByID is the body of Proc_user_by_id and Proc_user_by_id64.
 func (w *WasiStubs) procUserByID(m *Module, uid int32, bufPtr uint64, bufLen int32, neededPtr uint64) int32 {
 	u, err := w.users().UserByID(uid)
 	return w.writeUser(m, "proc_user_by_id", u, err, bufPtr, bufLen, neededPtr)
@@ -16919,7 +14845,6 @@ func (w *WasiStubs) Proc_user_by_name64(m *Module, namePtr int64, nameLen int32,
 	return w.procUserByName(m, uint64(namePtr), nameLen, uint64(bufPtr), bufLen, uint64(neededPtr))
 }
 
-// procUserByName is the body of Proc_user_by_name and Proc_user_by_name64.
 func (w *WasiStubs) procUserByName(m *Module, namePtr uint64, nameLen int32, bufPtr uint64, bufLen int32, neededPtr uint64) int32 {
 	name := w.memBytes(m, namePtr, zext(nameLen))
 	if name == nil {
@@ -16943,7 +14868,6 @@ func (w *WasiStubs) Proc_user_at64(m *Module, index int32, bufPtr int64, bufLen 
 	return w.procUserAt(m, index, uint64(bufPtr), bufLen, uint64(neededPtr))
 }
 
-// procUserAt is the body of Proc_user_at and Proc_user_at64.
 func (w *WasiStubs) procUserAt(m *Module, index int32, bufPtr uint64, bufLen int32, neededPtr uint64) int32 {
 	if index < 0 {
 		return -_wasiENOENT
@@ -16981,7 +14905,6 @@ func (w *WasiStubs) Proc_group_by_id64(m *Module, gid int32, bufPtr int64, bufLe
 	return w.procGroupByID(m, gid, uint64(bufPtr), bufLen, uint64(neededPtr))
 }
 
-// procGroupByID is the body of Proc_group_by_id and Proc_group_by_id64.
 func (w *WasiStubs) procGroupByID(m *Module, gid int32, bufPtr uint64, bufLen int32, neededPtr uint64) int32 {
 	g, err := w.users().GroupByID(gid)
 	return w.writeGroup(m, "proc_group_by_id", g, err, bufPtr, bufLen, neededPtr)
@@ -16999,7 +14922,6 @@ func (w *WasiStubs) Proc_group_by_name64(m *Module, namePtr int64, nameLen int32
 	return w.procGroupByName(m, uint64(namePtr), nameLen, uint64(bufPtr), bufLen, uint64(neededPtr))
 }
 
-// procGroupByName is the body of Proc_group_by_name and Proc_group_by_name64.
 func (w *WasiStubs) procGroupByName(m *Module, namePtr uint64, nameLen int32, bufPtr uint64, bufLen int32, neededPtr uint64) int32 {
 	name := w.memBytes(m, namePtr, zext(nameLen))
 	if name == nil {
@@ -17022,7 +14944,6 @@ func (w *WasiStubs) Proc_group_at64(m *Module, index int32, bufPtr int64, bufLen
 	return w.procGroupAt(m, index, uint64(bufPtr), bufLen, uint64(neededPtr))
 }
 
-// procGroupAt is the body of Proc_group_at and Proc_group_at64.
 func (w *WasiStubs) procGroupAt(m *Module, index int32, bufPtr uint64, bufLen int32, neededPtr uint64) int32 {
 	if index < 0 {
 		return -_wasiENOENT
@@ -17067,7 +14988,6 @@ type Uname struct {
 // errors.ErrUnsupported on a host the runtime cannot ask.
 func HostSystem() System { return hostSystem{} }
 
-// hostSystem is the System HostSystem returns.
 type hostSystem struct{}
 
 func (hostSystem) Uname() (Uname, error) { return hostUname() }
@@ -17088,7 +15008,6 @@ func (w *WasiStubs) Proc_uname64(m *Module, bufPtr int64, bufLen int32, neededPt
 	return w.procUname(m, uint64(bufPtr), bufLen, uint64(neededPtr))
 }
 
-// procUname is the body of Proc_uname and Proc_uname64.
 func (w *WasiStubs) procUname(m *Module, bufPtr uint64, bufLen int32, neededPtr uint64) int32 {
 	if w.cfg.System == nil {
 		return -_wasiENOSYS
@@ -17135,8 +15054,6 @@ func HostServices(report func(op string, err error)) Services {
 	return hostServices{path: hostServicesFile, report: report}
 }
 
-// hostServices is the Services HostServices returns: the file path, with
-// report told why a line that is no entry was skipped.
 type hostServices struct {
 	path   string
 	report func(op string, err error)
@@ -17154,13 +15071,8 @@ func (h hostServices) ServiceByPort(port int, proto string) (Service, error) {
 	})
 }
 
-// hostServicesFile is the services database of the host.
 const hostServicesFile = "/etc/services"
 
-// findHostService returns the first entry of the services database at path,
-// services(5) — one service a line: its name, port/protocol, and aliases,
-// with comments from a # to the end of the line — that match accepts. A
-// line that is no entry is skipped and its error told skipped.
 func findHostService(path string, skipped func(error), match func(Service) bool) (Service, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -17184,8 +15096,6 @@ func findHostService(path string, skipped func(error), match func(Service) bool)
 	return Service{}, fmt.Errorf("no such service in %s: %w", path, fs.ErrNotExist)
 }
 
-// parseHostService returns the entry of the fields of a line of the
-// services database (see findHostService).
 func parseHostService(fields []string) (Service, error) {
 	if len(fields) < 2 {
 		return Service{}, fmt.Errorf("no port/protocol after %q", fields[0])
@@ -17219,7 +15129,6 @@ func (w *WasiStubs) Sock_service64(m *Module, namePtr int64, nameLen, port, byPo
 	return w.sockService(m, uint64(namePtr), nameLen, port, byPort, uint64(protoPtr), protoLen, uint64(bufPtr), bufLen, uint64(neededPtr))
 }
 
-// sockService is the body of Sock_service and Sock_service64.
 func (w *WasiStubs) sockService(m *Module, namePtr uint64, nameLen, port, byPort int32, protoPtr uint64, protoLen int32, bufPtr uint64, bufLen int32, neededPtr uint64) int32 {
 	nameBytes := w.memBytes(m, namePtr, zext(nameLen))
 	protoBytes := w.memBytes(m, protoPtr, zext(protoLen))
@@ -17252,7 +15161,6 @@ func (w *WasiStubs) sockService(m *Module, namePtr uint64, nameLen, port, byPort
 	return w.writeWasiRecord(m, rec, bufPtr, bufLen, neededPtr)
 }
 
-// The requests of a terminal a guest makes, as asm-generic numbers them.
 const (
 	linuxTCGETS     = 0x5401
 	linuxTCSETS     = 0x5402
@@ -17279,11 +15187,6 @@ const (
 	linuxTIOCSPTLCK = 0x40045431
 )
 
-// The requests of a pseudo-terminal's master side darwin makes and Linux
-// has none of (grantpt, unlockpt and ptsname of darwin's C library), as
-// darwin's sys/ttycom.h numbers them: no request of asm-generic has these
-// numbers. TIOCPTYGNAME writes the name of the slave side, a string of
-// darwinPtyNameSize bytes.
 const (
 	darwinTIOCPTYGRANT = 0x20007454
 	darwinTIOCPTYUNLK  = 0x20007452
@@ -17291,14 +15194,8 @@ const (
 	darwinPtyNameSize  = 128
 )
 
-// linuxNCCS is the number of control characters of the kernel's struct
-// termios.
 const linuxNCCS = 19
 
-// What a request of a terminal takes (terminalArg.what): nothing, an int
-// as it is, or the address of an int, of a struct termios, of a struct
-// termios2, of a struct winsize or of the name of a pseudo-terminal's
-// slave side.
 const (
 	terminalTakesNothing = iota
 	terminalTakesValue
@@ -17309,10 +15206,6 @@ const (
 	terminalTakesName
 )
 
-// linuxTermios is the kernel's struct termios2 (asm-generic): struct
-// termios, then the input and the output speed. In memory it is laid out as
-// the kernel's own, so that it is what a request of a host whose numbers
-// are asm-generic takes.
 type linuxTermios struct {
 	Iflag, Oflag, Cflag, Lflag uint32
 	Line                       uint8
@@ -17320,8 +15213,6 @@ type linuxTermios struct {
 	Ispeed, Ospeed             uint32
 }
 
-// decode reads the struct termios at mem, and the speeds of a struct
-// termios2 when mem holds one.
 func (t *linuxTermios) decode(mem []byte) {
 	t.Iflag = binary.LittleEndian.Uint32(mem[0:])
 	t.Oflag = binary.LittleEndian.Uint32(mem[4:])
@@ -17335,7 +15226,6 @@ func (t *linuxTermios) decode(mem []byte) {
 	}
 }
 
-// encode writes t at mem as decode reads it.
 func (t *linuxTermios) encode(mem []byte) {
 	binary.LittleEndian.PutUint32(mem[0:], t.Iflag)
 	binary.LittleEndian.PutUint32(mem[4:], t.Oflag)
@@ -17349,15 +15239,10 @@ func (t *linuxTermios) encode(mem []byte) {
 	}
 }
 
-// linuxWinsize is struct winsize, laid out as the kernel's.
 type linuxWinsize struct {
 	Row, Col, Xpixel, Ypixel uint16
 }
 
-// terminalArg is the argument of a request of a terminal (Fd_ioctl): what
-// it takes (terminalTakes...), and whether the call writes it (out) or
-// reads it. value is an int the request takes as it is or at its address,
-// termios and winsize the records it takes.
 type terminalArg struct {
 	what    int
 	out     bool
@@ -17367,8 +15252,6 @@ type terminalArg struct {
 	name    [darwinPtyNameSize]byte
 }
 
-// of sets what request takes, and reports whether it is one of the
-// requests of a terminal the runtime makes.
 func (a *terminalArg) of(request uint32) bool {
 	switch request {
 	case linuxTIOCEXCL, linuxTIOCNXCL, linuxTIOCNOTTY, darwinTIOCPTYGRANT, darwinTIOCPTYUNLK:
@@ -17399,8 +15282,6 @@ func (a *terminalArg) of(request uint32) bool {
 	return true
 }
 
-// size returns the size of the record at the address the request takes,
-// 0 for one that takes no address.
 func (a *terminalArg) size() uint64 {
 	switch a.what {
 	case terminalTakesInt:
@@ -17417,7 +15298,6 @@ func (a *terminalArg) size() uint64 {
 	return 0
 }
 
-// decode reads the record at mem, size bytes.
 func (a *terminalArg) decode(mem []byte) {
 	switch a.what {
 	case terminalTakesInt:
@@ -17434,7 +15314,6 @@ func (a *terminalArg) decode(mem []byte) {
 	}
 }
 
-// encode writes the record at mem as decode reads it.
 func (a *terminalArg) encode(mem []byte) {
 	switch a.what {
 	case terminalTakesInt:
@@ -17488,8 +15367,6 @@ func (w *WasiStubs) Fd_ioctl64(m *Module, fd, request int32, arg int64) int32 {
 	return w.fdIoctl(m, fd, uint32(request), uint64(arg), int32(arg))
 }
 
-// fdIoctl is the body of Fd_ioctl and Fd_ioctl64: addr is the argument as
-// an address, value as an int.
 func (w *WasiStubs) fdIoctl(m *Module, fd int32, request uint32, addr uint64, value int32) int32 {
 	w.mu.Lock()
 	op := w.openLocked(fd)
@@ -17546,11 +15423,6 @@ func (w *WasiStubs) fdIoctl(m *Module, fd int32, request uint32, addr uint64, va
 	return int32(result)
 }
 
-// foregroundGroup is TIOCGPGRP, and with set TIOCSPGRP, of the guest on
-// the host's terminal fd, which is to be the controlling terminal of the
-// guest's session: the foreground process group is read into, or set from,
-// pgrp (terminalGroup). A descriptor of the terminal it keeps no more is
-// closed, a failure to close it told WASIConfig.Errors.
 func (w *WasiStubs) foregroundGroup(fd int, set bool, pgrp *int32) error {
 	w.enterRoot()
 	self := w.guestPID()
@@ -17572,20 +15444,6 @@ func (w *WasiStubs) foregroundGroup(fd int, set bool, pgrp *int32) error {
 	return err
 }
 
-// terminalGroup returns the foreground process group of the host's
-// terminal fd as the family's process pid sees it, and with set makes it
-// pgrp, a group of pid's session; closing is a descriptor of the terminal
-// kept no more, -1 for none. The controlling terminal of the session the
-// host process is in (hostSession) is the host process's: another session
-// of the family has none (ENOTTY). A group is the host's foreground one as
-// commandJob puts the group's commands: the group the host process is in
-// is the host process's own group, another the host's group of it, and a
-// group that has none yet becomes the foreground one once its first
-// command is started, in the foreground (hostJob); a group the family does
-// not have is the host's as it is. The host's foreground group is changed
-// with SIGTTOU blocked (hostSetForeground), as a job control shell ignores
-// it: the host process may be in the background. The host's calls made do
-// not wait.
 func (p *wasiPIDs) terminalGroup(pid int32, fd int, set bool, pgrp int32) (was int32, closing int, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -17662,10 +15520,6 @@ func (p *wasiPIDs) terminalGroup(pid int32, fd int, set bool, pgrp int32) (was i
 	return was, closing, nil
 }
 
-// takeTerminal is TIOCSCTTY of the guest on the host's terminal fd: the
-// terminal becomes the controlling terminal of the guest's session
-// (wasiPIDs.takeTerminal). Whether it is the controlling terminal of a
-// session of the host's already is asked of the host (TIOCGSID).
 func (w *WasiStubs) takeTerminal(fd int) error {
 	device, err := hostDevice(fd)
 	if err != nil {
@@ -17692,14 +15546,6 @@ func (w *WasiStubs) takeTerminal(fd int) error {
 	return pids.takeTerminal(self, w.forked, sessionTerminal{path: path, device: device}, err == nil)
 }
 
-// takeTerminal makes t the controlling terminal of the session of the
-// family's process pid, as TIOCSCTTY without stealing does (tiocsctty of
-// Linux's drivers/tty/tty_jobctrl.c): for a process that leads a session of
-// the family's own without one, when t is the controlling terminal of no
-// other session, the family's or, by taken, the host's. The session the
-// host process is in is the host process's: a process forked within the
-// runtime does not lead it (EPERM), and the root instance's request is not
-// made (ENOSYS).
 func (p *wasiPIDs) takeTerminal(pid int32, forked bool, t sessionTerminal, taken bool) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -17734,11 +15580,6 @@ func (p *wasiPIDs) takeTerminal(pid int32, forked bool, t sessionTerminal, taken
 	return nil
 }
 
-// sessionTerminal returns the name on the host of the controlling
-// terminal of the session of the family's process pid, which /dev/tty
-// opens, when the session is one of the family's own: own is false for
-// the session the host process is in, whose /dev/tty is the host's, and
-// name is empty for a session without one.
 func (p *wasiPIDs) sessionTerminal(pid int32) (name string, own bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -17777,7 +15618,6 @@ type Numbering interface {
 // another system it has none.
 func HostNumbering() Numbering { return hostNumbering{} }
 
-// hostNumbering is the Numbering HostNumbering returns.
 type hostNumbering struct{}
 
 func (hostNumbering) NumberAt(family, index int32) (string, int64, bool) {
@@ -17788,7 +15628,6 @@ func (hostNumbering) NumberAt(family, index int32) (string, int64, bool) {
 	return numbers[index].name, numbers[index].value, true
 }
 
-// hostNumber is a number of the operating system under its name in C.
 type hostNumber struct {
 	name  string
 	value int64
@@ -17828,7 +15667,6 @@ func (w *WasiStubs) Host_number_at64(m *Module, family, index int32, namePtr int
 	return w.hostNumberAt(m, family, index, uint64(namePtr), nameCap, uint64(nameLenPtr), uint64(valuePtr))
 }
 
-// hostNumberAt is the body of Host_number_at and Host_number_at64.
 func (w *WasiStubs) hostNumberAt(m *Module, family, index int32, namePtr uint64, nameCap int32, nameLenPtr, valuePtr uint64) int32 {
 	if w.cfg.Numbering == nil {
 		return -_wasiENOENT
@@ -17916,11 +15754,6 @@ const (
 // errors.ErrUnsupported. LOG_CONS changes nothing.
 func HostSyslog() Syslogger { return &hostSyslogger{dial: dialHostSyslog} }
 
-// hostSyslogger is the Syslogger HostSyslog returns. conn is its
-// connection, nil while it has none, and dial makes one. Its lock is held
-// across every connection, write and close. Package log/syslog is not
-// used: its Writer gives each of its messages the tag it was made with
-// and the host process's id (os.Getpid).
 type hostSyslogger struct {
 	mu   sync.Mutex
 	conn net.Conn
@@ -17972,7 +15805,6 @@ func (l *hostSyslogger) Log(msg SyslogMessage) error {
 	return nil
 }
 
-// Close closes the connection; a message logged later connects again.
 func (l *hostSyslogger) Close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -17984,10 +15816,6 @@ func (l *hostSyslogger) Close() error {
 	return err
 }
 
-// hostSyslogLine returns msg, logged at now, as the line package log/syslog
-// writes to a local daemon (with the ident and process id of msg's guest):
-// "<PRI>Mmm dd hh:mm:ss IDENT[PID]: MESSAGE" and a newline unless the
-// message ends with one, the [PID] only with LOG_PID.
 func hostSyslogLine(msg SyslogMessage, now time.Time) string {
 	tag := msg.Ident
 	if tag == "" {
@@ -18003,17 +15831,11 @@ func hostSyslogLine(msg SyslogMessage, now time.Time) string {
 	return fmt.Sprintf("<%d>%s %s: %s%s", msg.Facility<<3|msg.Severity, now.Format(time.Stamp), tag, msg.Message, nl)
 }
 
-// familySyslog is what the instances of a fork family share of their
-// Syslogger: how many of them use it (syslogInUse). Its lock is held
-// across the Close the last of them to stop makes (stopSyslog), so an
-// instance that starts to use the Syslogger then waits for that Close.
 type familySyslog struct {
 	mu    sync.Mutex
 	users int
 }
 
-// syslogFamilyLocked returns the family's familySyslog, made on first use.
-// Caller holds w.mu.
 func (w *WasiStubs) syslogFamilyLocked() *familySyslog {
 	if w.syslog == nil {
 		w.syslog = &familySyslog{}
@@ -18021,8 +15843,6 @@ func (w *WasiStubs) syslogFamilyLocked() *familySyslog {
 	return w.syslog
 }
 
-// useSyslog records that the instance's guest uses the Syslogger, which it
-// must have.
 func (w *WasiStubs) useSyslog() {
 	w.mu.Lock()
 	family := w.syslogFamilyLocked()
@@ -18035,8 +15855,6 @@ func (w *WasiStubs) useSyslog() {
 	}
 }
 
-// stopSyslog records that the instance no longer uses the Syslogger, and
-// closes it when no instance of the family uses it any longer.
 func (w *WasiStubs) stopSyslog() error {
 	if w.cfg.Syslog == nil {
 		return nil
@@ -18057,9 +15875,6 @@ func (w *WasiStubs) stopSyslog() error {
 	return w.cfg.Syslog.Close()
 }
 
-// syslogErrno returns the negative errno of err, an error of the Syslogger
-// for the import op, and tells WASIConfig.Errors of it: the guest's
-// openlog, syslog and closelog return nothing.
 func (w *WasiStubs) syslogErrno(op string, err error) int32 {
 	if err == nil {
 		return _wasiESUCCESS
@@ -18086,7 +15901,6 @@ func (w *WasiStubs) Proc_syslog_open64(m *Module, identPtr int64, identLen, opti
 	return w.procSyslogOpen(m, uint64(identPtr), identLen, options, facility)
 }
 
-// procSyslogOpen is the body of Proc_syslog_open and Proc_syslog_open64.
 func (w *WasiStubs) procSyslogOpen(m *Module, identPtr uint64, identLen, options, facility int32) int32 {
 	ident := w.memBytes(m, identPtr, zext(identLen))
 	if ident == nil {
@@ -18118,7 +15932,6 @@ func (w *WasiStubs) Proc_syslog64(m *Module, severity, facility, options int32, 
 	return w.procSyslog(m, severity, facility, options, uint64(identPtr), identLen, uint64(msgPtr), msgLen)
 }
 
-// procSyslog is the body of Proc_syslog and Proc_syslog64.
 func (w *WasiStubs) procSyslog(m *Module, severity, facility, options int32, identPtr uint64, identLen int32, msgPtr uint64, msgLen int32) int32 {
 	ident := w.memBytes(m, identPtr, zext(identLen))
 	text := w.memBytes(m, msgPtr, zext(msgLen))
@@ -18216,10 +16029,6 @@ type IPC interface {
 	ShmDetach(at []byte) error
 }
 
-// shmAttachment is a System V shared memory segment the guest has attached
-// (Ipc_shmat): the memory it is attached over, and the runtime mapping that
-// memory is a part of. Nothing is done over the memory once the mapping is
-// released.
 type shmAttachment struct {
 	at      []byte
 	mapping *runtimeMapping
@@ -18254,10 +16063,8 @@ const (
 // its size.
 func HostIPC() IPC { return hostIPC{} }
 
-// hostIPC is the IPC HostIPC returns. Its methods are the platform's.
 type hostIPC struct{}
 
-// The guest's commands of msgctl, semctl and shmctl, which are Linux's.
 const (
 	ipcCmdRmid    = 0
 	ipcCmdSet     = 1
@@ -18269,13 +16076,11 @@ const (
 	ipcCmdGetZcnt = 15
 	ipcCmdSetVal  = 16
 	ipcCmdSetAll  = 17
-	// shmctl's own commands, whose numbers are semctl's GETPID and GETVAL
+
 	ipcCmdShmLock   = 11
 	ipcCmdShmUnlock = 12
 )
 
-// ipcStructSize is the size of the kernel's structure of the kind (struct
-// msqid64_ds, semid64_ds, shmid64_ds), the guest's.
 func ipcStructSize(kind IPCKind) int {
 	switch kind {
 	case IPCMessageQueue:
@@ -18286,12 +16091,8 @@ func ipcStructSize(kind IPCKind) int {
 	return 112
 }
 
-// Where the guest's shmid64_ds has the size of the segment (shm_segsz).
 const ipcShmSegsz = 48
 
-// ipcShmPages returns the length of the whole pages of the host that a
-// segment of segsz bytes is mapped in, and whether that is no more than
-// room.
 func ipcShmPages(segsz uint64, room int) (uint64, bool) {
 	if segsz > uint64(room) {
 		return 0, false
@@ -18301,10 +16102,6 @@ func ipcShmPages(segsz uint64, room int) (uint64, bool) {
 	return pages, pages <= uint64(room)
 }
 
-// ipcCommandPassesNoStructure reports whether the command cmd of msgctl,
-// semctl or shmctl, on an object of the kind, passes no structure: IPC_RMID,
-// semctl's GETPID, GETVAL, GETNCNT, GETZCNT and SETVAL, and shmctl's
-// SHM_LOCK and SHM_UNLOCK.
 func ipcCommandPassesNoStructure(kind, cmd int32) bool {
 	switch {
 	case cmd == ipcCmdRmid:
@@ -18317,8 +16114,6 @@ func ipcCommandPassesNoStructure(kind, cmd int32) bool {
 	return false
 }
 
-// ipc returns the IPC of the instance for a call on objects of the kind,
-// or a wasi errno: ENOSYS without one, EINVAL for a kind there is none of.
 func (w *WasiStubs) ipc(kind int32) (IPC, int32) {
 	switch {
 	case w.cfg.IPC == nil:
@@ -18341,7 +16136,6 @@ func (w *WasiStubs) Ipc_get64(m *Module, kind, key int32, arg int64, flags int32
 	return w.ipcGet(m, kind, key, uint64(arg), flags, uint64(idPtr))
 }
 
-// ipcGet is the body of Ipc_get and Ipc_get64.
 func (w *WasiStubs) ipcGet(m *Module, kind, key int32, arg uint64, flags int32, idPtr uint64) int32 {
 	w.endUnregistered()
 	out := w.memBytes(m, idPtr, 4)
@@ -18378,7 +16172,6 @@ func (w *WasiStubs) Ipc_ctl64(m *Module, kind, id, num, cmd int32, arg, bufPtr, 
 	return w.ipcCtl(m, kind, id, num, cmd, uint64(arg), uint64(bufPtr), uint64(resultPtr))
 }
 
-// ipcCtl is the body of Ipc_ctl and Ipc_ctl64.
 func (w *WasiStubs) ipcCtl(m *Module, kind, id, num, cmd int32, arg, bufPtr, resultPtr uint64) int32 {
 	w.endUnregistered()
 	out := w.memBytes(m, resultPtr, 8)
@@ -18413,9 +16206,6 @@ func (w *WasiStubs) Ipc_semop64(m *Module, id int32, opsPtr, nops int64) int32 {
 	return w.ipcSemop(m, id, uint64(opsPtr), uint64(nops))
 }
 
-// ipcSemop is the body of Ipc_semop and Ipc_semop64. A call that waits
-// looks for a signal that ends the guest again when it returns
-// (endUnregistered).
 func (w *WasiStubs) ipcSemop(m *Module, id int32, opsPtr, nops uint64) int32 {
 	w.endUnregistered()
 	ipc, errno := w.ipc(int32(IPCSemaphoreSet))
@@ -18451,9 +16241,6 @@ func (w *WasiStubs) Ipc_msgsnd64(m *Module, id int32, msgPtr, size int64, flags 
 	return w.ipcMsgsnd(m, id, uint64(msgPtr), uint64(size), flags)
 }
 
-// ipcMsgsnd is the body of Ipc_msgsnd and Ipc_msgsnd64. A call that waits
-// looks for a signal that ends the guest again when it returns
-// (endUnregistered).
 func (w *WasiStubs) ipcMsgsnd(m *Module, id int32, msgPtr, size uint64, flags int32) int32 {
 	w.endUnregistered()
 	ipc, errno := w.ipc(int32(IPCMessageQueue))
@@ -18472,8 +16259,6 @@ func (w *WasiStubs) ipcMsgsnd(m *Module, id int32, msgPtr, size uint64, flags in
 	return _wasiESUCCESS
 }
 
-// ipcMessage returns the message buffer at msgPtr: its type, a long, then
-// size bytes; nil when that is not all in the guest's memory.
 func (w *WasiStubs) ipcMessage(m *Module, msgPtr, size uint64) []byte {
 	if size > ^uint64(0)-8 {
 		return nil
@@ -18495,9 +16280,6 @@ func (w *WasiStubs) Ipc_msgrcv64(m *Module, id int32, msgPtr, size, typ int64, f
 	return w.ipcMsgrcv(m, id, uint64(msgPtr), uint64(size), typ, flags, uint64(receivedPtr))
 }
 
-// ipcMsgrcv is the body of Ipc_msgrcv and Ipc_msgrcv64. A call that waits
-// looks for a signal that ends the guest again when it returns
-// (endUnregistered).
 func (w *WasiStubs) ipcMsgrcv(m *Module, id int32, msgPtr, size uint64, typ int64, flags int32, receivedPtr uint64) int32 {
 	w.endUnregistered()
 	ipc, errno := w.ipc(int32(IPCMessageQueue))
@@ -18538,7 +16320,6 @@ func (w *WasiStubs) Ipc_shmat64(m *Module, id int32, addr, size int64, flags int
 	return w.ipcShmat(m, id, uint64(addr), uint64(size), flags)
 }
 
-// ipcShmat is the body of Ipc_shmat and Ipc_shmat64.
 func (w *WasiStubs) ipcShmat(m *Module, id int32, addr, size uint64, flags int32) int32 {
 	w.endUnregistered()
 	ipc, errno := w.ipc(int32(IPCSharedMemory))
@@ -18616,7 +16397,6 @@ func (w *WasiStubs) Ipc_shmdt64(m *Module, addr int64) int32 {
 	return w.ipcShmdt(uint64(addr))
 }
 
-// ipcShmdt is the body of Ipc_shmdt and Ipc_shmdt64.
 func (w *WasiStubs) ipcShmdt(addr uint64) int32 {
 	w.endUnregistered()
 	ipc, errno := w.ipc(int32(IPCSharedMemory))
@@ -18643,8 +16423,6 @@ func (w *WasiStubs) ipcShmdt(addr uint64) int32 {
 	return -errno
 }
 
-// detachAllShm detaches every segment the guest has attached (CloseAll),
-// and joins the errors of the ones that stay attached.
 func (w *WasiStubs) detachAllShm() error {
 	w.shmMu.Lock()
 	defer w.shmMu.Unlock()
@@ -18660,9 +16438,6 @@ func (w *WasiStubs) detachAllShm() error {
 	return err
 }
 
-// detachShm detaches the segment of the attachment while its mapping is
-// not released. A released mapping took the segment with it: nothing is
-// done over memory that is no longer the mapping.
 func detachShm(ipc IPC, attachment shmAttachment) error {
 	var err error
 	whileRuntimeMapped(attachment.mapping, func() {
@@ -18702,7 +16477,6 @@ func (w *WasiStubs) Path_access64(m *Module, pathPtr int64, pathLen, amode, flag
 	return w.pathAccess(m, uint64(pathPtr), pathLen, amode, flags)
 }
 
-// The bits of Path_access's amode (access's R_OK, W_OK, X_OK) and flags.
 const (
 	wasiAccessExec      int32 = 1
 	wasiAccessWrite     int32 = 2
@@ -18710,7 +16484,6 @@ const (
 	wasiAccessEffective int32 = 1
 )
 
-// pathAccess is the body of Path_access and Path_access64.
 func (w *WasiStubs) pathAccess(m *Module, pathPtr uint64, pathLen, amode, flags int32) int32 {
 	pathSlice := w.memBytes(m, pathPtr, zext(pathLen))
 	if pathSlice == nil {
@@ -18728,7 +16501,7 @@ func (w *WasiStubs) pathAccess(m *Module, pathPtr uint64, pathLen, amode, flags 
 	case errno != _wasiESUCCESS:
 		return -errno
 	case own && fi == nil:
-		// The descriptor the name leads to is what fd_filestat_ext tells.
+
 		var rec [wasiFilestatExtSize]byte
 		if rc := w.filestatExtOf(fd, rec[:]); rc != _wasiESUCCESS {
 			return rc
@@ -18743,12 +16516,6 @@ func (w *WasiStubs) pathAccess(m *Module, pathPtr uint64, pathLen, amode, flags 
 	return -w.accessName("path_access", name, fi, amode, flags&wasiAccessEffective != 0)
 }
 
-// accessName is the decision of Path_access about the accesses of amode to
-// name, a name guestName gave, with the
-// effective ids when effective is set: of the file of the FS, or, when fi
-// is not nil, of what a name of the guest's own descriptors leads to, which
-// fi describes. Returns 0 or a wasi errno; op names the call to
-// WASIConfig.Errors.
 func (w *WasiStubs) accessName(op, name string, fi os.FileInfo, amode int32, effective bool) int32 {
 	own := fi != nil
 	w.mu.Lock()
@@ -18783,12 +16550,6 @@ func (w *WasiStubs) accessName(op, name string, fi os.FileInfo, amode int32, eff
 	return _wasiESUCCESS
 }
 
-// modeAllows reports whether a process of user uid and group gid (with the
-// supplementary groups) may make the accesses of amode to the file fi
-// describes, by its mode bits, as access(2) decides without access control
-// lists: the owner's bits for its owner, the group's for a member of its
-// group, the others' for the rest; uid 0 may read and write anything, and
-// run what has any x bit, or search any directory.
 func modeAllows(fi os.FileInfo, st fileStat, amode, uid, gid uint32, groups []int32) bool {
 	perm := uint32(fi.Mode().Perm())
 	if uid == 0 {
@@ -18819,7 +16580,6 @@ func (w *WasiStubs) Path_mkfifo64(m *Module, pathPtr int64, pathLen, mode int32)
 	return w.pathMkfifo(m, uint64(pathPtr), pathLen, mode)
 }
 
-// pathMkfifo is the body of Path_mkfifo and Path_mkfifo64.
 func (w *WasiStubs) pathMkfifo(m *Module, pathPtr uint64, pathLen, mode int32) int32 {
 	pathSlice := w.memBytes(m, pathPtr, zext(pathLen))
 	if pathSlice == nil {
@@ -18847,8 +16607,6 @@ func (w *WasiStubs) pathMkfifo(m *Module, pathPtr uint64, pathLen, mode int32) i
 	return _wasiESUCCESS
 }
 
-// Access asks the host about an access to a file of the host filesystem
-// (hostAccess); errors.ErrUnsupported where the host cannot say.
 func (o osFS) Access(name string, mode uint32, effective bool) error {
 	asked, err := hostAccess(o.join(name), mode, effective)
 	if !asked {
@@ -18857,8 +16615,6 @@ func (o osFS) Access(name string, mode uint32, effective bool) error {
 	return err
 }
 
-// Access asks the host about an access to a file of the directory, through
-// the directory os.Root holds (rootAccess).
 func (r rootFS) Access(name string, mode uint32, effective bool) error {
 	return r.refused(rootAccess(r.root, r.name(name), mode, effective))
 }
@@ -18870,29 +16626,10 @@ func (fsys *MemFS) Access(name string, mode uint32, effective bool) error {
 	return err
 }
 
-// Mkfifo creates a FIFO in the host filesystem.
 func (o osFS) Mkfifo(name string, perm os.FileMode) error {
 	return makeHostFIFO(o.join(name), perm)
 }
 
-// openFIFO opens the FIFO name, which fi describes, for reading or for
-// writing the way a blocking open(2) does: it waits until the other end is
-// open too, on a goroutine of its own, and a signal posted to the guest
-// ends the wait with EINTR. The open cannot be called off, so it is made to
-// return: the FIFO is opened once more, for reading and writing, which is
-// the other end of either and does not wait, and both opens are closed
-// again before the guest is told — an open that was interrupted leaves no
-// end of the FIFO open behind, which the next open of the other end would
-// take for a peer. When that open fails, or opens another file than fi
-// (the name was given to another file meanwhile), its error is told
-// WASIConfig.Errors, and the first open is left to return when someone
-// else opens the FIFO: the goroutine closes what it opened then. When the
-// wait ends because the guest is ended (terminate unwinds the call), the
-// open is made to return as well, and what fails is told Errors.
-//
-// An open for reading of a FIFO of a filesystem of the host's is made
-// without opening the other end where the host can tell of the opens of
-// the FIFO (openFIFOWatched).
 func (w *WasiStubs) openFIFO(m *Module, fsys FS, name string, fi os.FileInfo, flag int, perm os.FileMode) (File, int32) {
 	openFile := fsys.OpenFile
 	if hostFiles(fsys) && flag&os.O_WRONLY == 0 {
@@ -18943,12 +16680,6 @@ func (w *WasiStubs) openFIFO(m *Module, fsys FS, name string, fi os.FileInfo, fl
 	return nil, _wasiEINTR
 }
 
-// unblockFIFOOpen makes the open of the FIFO name, which fi describes, that
-// call makes return, by opening the FIFO for reading and writing, the other
-// end of either open, which does not wait; once it has returned, what it
-// opened (*f) and that end are closed. unblockErr is why the open could not
-// be made to return: it is left to return when someone else opens the
-// FIFO, and call closes what it opens then. closeErr is the closes'.
 func unblockFIFOOpen(openFile func(name string, flag int, perm os.FileMode) (File, error), name string, fi os.FileInfo, call *detachedCall, f *File) (unblockErr, closeErr error) {
 	end, err := openFile(name, os.O_RDWR, 0)
 	if err != nil {
@@ -18969,34 +16700,23 @@ func unblockFIFOOpen(openFile func(name string, flag int, perm os.FileMode) (Fil
 	return nil, closeErr
 }
 
-// detachedCall is a call made on a goroutine of its own that the guest
-// waits for and may stop waiting for: interrupted by a signal, or ended
-// while it waits. What the call did is undone (undo) when the waiter has
-// left without its result: by the goroutine when the call returns after
-// that, by the waiter when it returned before.
 type detachedCall struct {
-	// done is closed once the call has returned (finish).
 	done chan struct{}
-	// stop is closed when the waiter leaves without the result (leave):
-	// a call that can be ended then returns.
+
 	stop chan struct{}
-	// undo undoes what a call that returned err did.
+
 	undo func(err error)
 
 	mu sync.Mutex
-	// returned, taken and left are set when the call has returned, when
-	// the waiter has taken its result, and when the waiter has left
-	// without it.
+
 	returned, taken, left bool
 	err                   error
 }
 
-// newDetachedCall returns a detachedCall whose call is undone by undo.
 func newDetachedCall(undo func(err error)) *detachedCall {
 	return &detachedCall{done: make(chan struct{}), stop: make(chan struct{}), undo: undo}
 }
 
-// finish is called by the goroutine with the call's error, once.
 func (c *detachedCall) finish(err error) {
 	c.mu.Lock()
 	c.returned, c.err = true, err
@@ -19008,8 +16728,6 @@ func (c *detachedCall) finish(err error) {
 	}
 }
 
-// take returns the call's error, which the waiter keeps: nothing is
-// undone. Only after done is closed.
 func (c *detachedCall) take() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -19017,8 +16735,6 @@ func (c *detachedCall) take() error {
 	return c.err
 }
 
-// leave is deferred by the waiter: unless it took the result, the call is
-// undone — now when it has returned, by finish otherwise.
 func (c *detachedCall) leave() {
 	c.mu.Lock()
 	if c.taken || c.left {
@@ -19056,8 +16772,6 @@ type LockFS interface {
 	Flock(f File, how int) error
 }
 
-// The operations of LockFS.Flock: flock(2)'s LOCK_SH, LOCK_EX, LOCK_NB and
-// LOCK_UN, which have these values on every system that has them.
 const (
 	flockShared    = 1
 	flockExclusive = 2
@@ -19065,7 +16779,6 @@ const (
 	flockUnlock    = 8
 )
 
-// Flock implements LockFS.Flock for the files of the host filesystem.
 func (osFS) Flock(f File, how int) error {
 	file, isHost := f.(*os.File)
 	if !isHost {
@@ -19074,7 +16787,6 @@ func (osFS) Flock(f File, how int) error {
 	return flockOSFile(file, how)
 }
 
-// Flock implements LockFS.Flock for the files of the directory.
 func (rootFS) Flock(f File, how int) error {
 	file, isHost := f.(*os.File)
 	if !isHost {
@@ -19086,16 +16798,12 @@ func (rootFS) Flock(f File, how int) error {
 // Flock implements LockFS.Flock for the files of this MemFS.
 func (fsys *MemFS) Flock(f File, how int) error { return fsys.flockUntil(f, how, nil) }
 
-// stoppableLockFS is a LockFS whose Flock that waits can be ended, as
-// MemFS's: flockUntil is Flock, whose wait for a lock held elsewhere ends
-// with errLockWaitLeft once stop is closed (a nil stop never is).
 type stoppableLockFS interface {
 	flockUntil(f File, how int, stop <-chan struct{}) error
 }
 
 var errLockWaitLeft = errors.New("the wait for the lock was left")
 
-// flockUntil implements stoppableLockFS for the files of this MemFS.
 func (fsys *MemFS) flockUntil(f File, how int, stop <-chan struct{}) error {
 	mf, ok := f.(*memFile)
 	if !ok || mf.fsys != fsys {
@@ -19144,9 +16852,6 @@ func (fsys *MemFS) flockUntil(f File, how int, stop <-chan struct{}) error {
 	return nil
 }
 
-// lockConflicts reports whether an open file other than f holds a lock on n
-// that rules out f taking lock (flockShared or flockExclusive). Caller
-// holds the MemFS lock.
 func (n *memNode) lockConflicts(f *memFile, lock int) bool {
 	for holder, held := range n.locks {
 		if holder != f && (lock == flockExclusive || held == flockExclusive) {
@@ -19156,8 +16861,6 @@ func (n *memNode) lockConflicts(f *memFile, lock int) bool {
 	return false
 }
 
-// unlockLocked removes the lock f holds, if any, and wakes the waiters.
-// Caller holds the MemFS lock.
 func (f *memFile) unlockLocked() {
 	if _, held := f.node.locks[f]; !held {
 		return
@@ -19200,8 +16903,7 @@ func (w *WasiStubs) Fd_flock(m *Module, fd, lock, wait int32) int32 {
 	if op == nil {
 		return -_wasiEBADF
 	}
-	// flock takes a lock; one that waits ends once stop is closed when
-	// stoppable says so.
+
 	var flock func(how int, stop <-chan struct{}) error
 	stoppable := false
 	switch {
@@ -19244,25 +16946,6 @@ func (w *WasiStubs) Fd_flock64(m *Module, fd, lock, wait int32) int32 {
 	return w.Fd_flock(m, fd, lock, wait)
 }
 
-// takeLock takes or removes (how flockUnlock) the flock how of the
-// descriptor op with set, which may wait for a lock held elsewhere when
-// wait is true and must not otherwise. A call that may wait is made once,
-// on a goroutine of its own (detachedCall), and the guest waits for it
-// until a signal is posted to it (awaitInterruptibly): then interrupted is
-// true. When the guest stops waiting — interrupted, or ended while it
-// waits — the call is given its stop (detachedCall), and the lock it takes
-// later is removed with unlock at once; a stoppable call returns at its
-// stop, and the guest waits for that. Until that is done, a lock of op
-// that may wait waits for it first, and one that may not fails with
-// syscall.EAGAIN, so that removing the late lock removes none the guest
-// asked for afterwards. err is the error of set; an error of unlock is
-// told WASIConfig.Errors.
-//
-// The descriptor may be shared, and several of its sharers may wait for
-// the same lock at once; their calls all get it when it is granted. So a
-// late grant is removed only when no other wait of the descriptor for that
-// lock is in progress and none has taken it: a lock a wait took counts as
-// held until the descriptor's next lock call (lockHeld).
 func (w *WasiStubs) takeLock(m *Module, how int, op *wasiOpen, wait, stoppable bool, set func(wait bool, stop <-chan struct{}) error, unlock func() error) (interrupted bool, err error) {
 	unlocks := how == flockUnlock
 	op.mu.Lock()
@@ -19341,29 +17024,19 @@ func (w *WasiStubs) takeLock(m *Module, how int, op *wasiOpen, wait, stoppable b
 	return true, nil
 }
 
-// recordLock is a POSIX record lock as Fd_lock passes it: the record at
-// its lockPtr, 32 bytes, little-endian.
-//
-//	i32 type    0 F_RDLCK, 1 F_WRLCK, 2 F_UNLCK
-//	i32 whence  0 SEEK_SET, 1 SEEK_CUR, 2 SEEK_END
-//	i64 start
-//	i64 len     0: to the end of the file, however long it grows
-//	i32 pid     F_GETLK: the process that holds the lock in the way
-//	i32 (pad)
 type recordLock struct {
 	typ, whence int32
 	start, len  int64
 	pid         int32
 }
 
-// The commands of Fd_lock, and the types of a recordLock.
 const (
-	recordLockGet  int32 = 0 // F_GETLK
-	recordLockSet  int32 = 1 // F_SETLK
-	recordLockWait int32 = 2 // F_SETLKW
-	recordRead     int32 = 0 // F_RDLCK
-	recordWrite    int32 = 1 // F_WRLCK
-	recordUnlock   int32 = 2 // F_UNLCK
+	recordLockGet  int32 = 0
+	recordLockSet  int32 = 1
+	recordLockWait int32 = 2
+	recordRead     int32 = 0
+	recordWrite    int32 = 1
+	recordUnlock   int32 = 2
 )
 
 // Fd_lock is a NON-STANDARD host import (module wasip1_posix_extension,
@@ -19447,7 +17120,6 @@ func (w *WasiStubs) Fd_lock64(m *Module, fd, cmd int32, lockPtr int64) int32 {
 	return w.fdLock(m, fd, cmd, uint64(lockPtr))
 }
 
-// fdLock is the body of Fd_lock and Fd_lock64.
 func (w *WasiStubs) fdLock(m *Module, fd, cmd int32, lockPtr uint64) int32 {
 	rec := w.memBytes(m, lockPtr, 32)
 	if rec == nil {
@@ -19500,8 +17172,6 @@ func (w *WasiStubs) fdLock(m *Module, fd, cmd int32, lockPtr uint64) int32 {
 	return w.setRecordLock(m, fd, op, f, file, want, lk.typ == recordUnlock, cmd == recordLockWait)
 }
 
-// getRecordLock is fdLock's F_GETLK of want, a lock of the file of f whose
-// table entry is file, which writes the answer in rec.
 func (w *WasiStubs) getRecordLock(rec []byte, f *os.File, file *lockedFile, want lockRow) int32 {
 	w.mu.Lock()
 	family := w.pidsLocked()
@@ -19532,16 +17202,8 @@ func (w *WasiStubs) getRecordLock(rec []byte, f *os.File, file *lockedFile, want
 	return _wasiESUCCESS
 }
 
-// setRecordLock is fdLock's F_SETLK (wait false) and F_SETLKW of want, or
-// its removal (unlocks), through descriptor fd, whose entry op is, of the
-// file of f whose table entry is file. A lock of another instance in the
-// way is waited for on the table (changed), and one of another process at
-// the host (waitHostRecordLock). The descriptor is looked at before each
-// try and after the lock is in the table (keepRecordLock), so that a lock
-// call that meets its close takes nothing (Linux's fcntl_setlk).
 func (w *WasiStubs) setRecordLock(m *Module, fd int32, op *wasiOpen, f *os.File, file *lockedFile, want lockRow, unlocks, wait bool) int32 {
-	// The failure of an open the call went on past (prepareHostLocked),
-	// reported once file.mu is let go: every return comes after.
+
 	var passed error
 	defer func() { w.reportError("fd_lock", passed) }()
 	for {
@@ -19604,10 +17266,6 @@ func (w *WasiStubs) setRecordLock(m *Module, fd int32, op *wasiOpen, f *os.File,
 	}
 }
 
-// keepRecordLock is the end of a lock fdLock has put in the table through
-// descriptor fd, whose entry op was: when fd holds op no longer, its close
-// came in between, and the instance's locks of the file go (EBADF), as the
-// close would have removed them.
 func (w *WasiStubs) keepRecordLock(fd int32, op *wasiOpen, f *os.File, file *lockedFile) int32 {
 	w.mu.Lock()
 	if w.openLocked(fd) == op {
@@ -19626,12 +17284,6 @@ func (w *WasiStubs) keepRecordLock(fd int32, op *wasiOpen, f *os.File, file *loc
 	return -_wasiEBADF
 }
 
-// waitHostRecordLock is setRecordLock's wait for want, which a lock of
-// another process is in the way of: one F_SETLKW on a goroutine of its own
-// (detachedCall), on a duplicate of the host's open file description of
-// the locks where there is one. The wait is in the table (waits) until
-// what it took is in the table or brought back to it. Caller holds
-// file.mu, which it lets go.
 func (w *WasiStubs) waitHostRecordLock(m *Module, fd int32, op *wasiOpen, f *os.File, file *lockedFile, want lockRow) int32 {
 	waitFD, err := file.waitDescriptorLocked()
 	if err != nil {
@@ -19669,10 +17321,6 @@ func (w *WasiStubs) waitHostRecordLock(m *Module, fd int32, op *wasiOpen, f *os.
 	return w.keepRecordLock(fd, op, f, file)
 }
 
-// leaveHostRecordLock is the undo of a wait of waitHostRecordLock the
-// guest left, which returned err: the wait leaves the table, and the locks
-// of the host in its range, which a lock it took changed, are brought back
-// to the table's.
 func (w *WasiStubs) leaveHostRecordLock(file *lockedFile, wait *lockRow, f *os.File, err error) {
 	file.mu.Lock()
 	file.waits = slices.DeleteFunc(file.waits, func(r *lockRow) bool { return r == wait })
@@ -19692,42 +17340,27 @@ var recordLocks = struct {
 	files map[fileKey]*lockedFile
 }{files: map[fileKey]*lockedFile{}}
 
-// fileKey names a file of the host: its device and inode.
 type fileKey struct{ dev, ino uint64 }
 
-// lockedFile is the entry of recordLocks for a file: the locks the
-// instances hold of it and the waits for one at the host, and the host's
-// locks that exclude the other processes.
 type lockedFile struct {
 	key fileKey
-	// uses counts the descriptors that use the entry (useLockedFile).
-	// Guarded by recordLocks.mu.
+
 	uses int
 
-	// mu guards the fields below. The host's locks are taken under it.
 	mu sync.Mutex
-	// rows are the locks the instances hold, by start: those of an owner
-	// do not overlap.
+
 	rows []lockRow
-	// waits are the locks waited for at the host (waitHostRecordLock).
+
 	waits []*lockRow
-	// changed is closed, and dropped for the next waiter to make a fresh
-	// one, whenever rows or waits change (changeLocked).
+
 	changed chan struct{}
-	// host is the host's open file description of the locks where they are
-	// a description's (hostRecordLocksOfDescription), -1 before the first;
-	// hostRead and hostWrite say what it is open for.
+
 	host                int
 	hostRead, hostWrite bool
-	// gone is set once the entry has left the table (releaseLockedFile).
+
 	gone bool
 }
 
-// lockRow is a record lock of an instance (owner), or a wait for one: a
-// write or a read lock of [start, end), end recordEnd for one to the end
-// of the file however long it grows. pid is the pid of the owner's
-// Process when it asked, and family its fork family's pid allocator, which
-// F_GETLK tells the pid to.
 type lockRow struct {
 	owner      *WasiStubs
 	family     *wasiPIDs
@@ -19736,17 +17369,12 @@ type lockRow struct {
 	start, end uint64
 }
 
-// recordEnd is the end of a range of a record lock to the end of the
-// file: one past the largest offset, the last byte of every such lock.
 const recordEnd uint64 = 1 << 63
 
-// conflicts reports whether r and o overlap and one of them is a write
-// lock.
 func (r lockRow) conflicts(o lockRow) bool {
 	return r.start < o.end && o.start < r.end && (r.write || o.write)
 }
 
-// hostLock returns r as a recordLock from the start of the file.
 func (r lockRow) hostLock() recordLock {
 	lk := recordLock{typ: recordRead, start: int64(r.start)}
 	if r.write {
@@ -19758,11 +17386,6 @@ func (r lockRow) hostLock() recordLock {
 	return lk
 }
 
-// recordRange returns the range [start, end) of the record lock of length
-// at start, as fcntl(2) takes one (Linux's flock64_to_posix_lock): to the
-// end of the file for length 0, the length before start for a negative
-// one. Returns a wasi errno: EINVAL for a range before the start of the
-// file, EOVERFLOW for one past the largest offset.
 func recordRange(start, length int64) (uint64, uint64, int32) {
 	switch {
 	case start < 0 || length < 0 && start+length < 0:
@@ -19777,9 +17400,6 @@ func recordRange(start, length int64) (uint64, uint64, int32) {
 	return uint64(start), uint64(start) + uint64(length), _wasiESUCCESS
 }
 
-// useLockedFile returns the table entry of op's file, which op uses from
-// then on (uses) until closeWasiOpen lets it go; nil once op has left
-// every table, to be closed.
 func (op *wasiOpen) useLockedFile() *lockedFile {
 	op.mu.Lock()
 	defer op.mu.Unlock()
@@ -19797,10 +17417,6 @@ func (op *wasiOpen) useLockedFile() *lockedFile {
 	return op.lockedFile
 }
 
-// releaseLockedFile lets go of a use of file (useLockedFile) when use is
-// true, and takes the entry out of the table once nothing uses it, holds a
-// lock of it or waits for one, closing the host's description of its
-// locks.
 func releaseLockedFile(file *lockedFile, use bool) error {
 	recordLocks.mu.Lock()
 	defer recordLocks.mu.Unlock()
@@ -19817,8 +17433,6 @@ func releaseLockedFile(file *lockedFile, use bool) error {
 	return file.closeHostLocked()
 }
 
-// changedLocked returns the channel a wait for a change of the table's
-// locks of file waits on. Caller holds file.mu.
 func (file *lockedFile) changedLocked() <-chan struct{} {
 	if file.changed == nil {
 		file.changed = make(chan struct{})
@@ -19826,8 +17440,6 @@ func (file *lockedFile) changedLocked() <-chan struct{} {
 	return file.changed
 }
 
-// changeLocked wakes the waits for a change of the locks of file: rows or
-// waits changed. Caller holds file.mu.
 func (file *lockedFile) changeLocked() {
 	if file.changed != nil {
 		close(file.changed)
@@ -19835,11 +17447,6 @@ func (file *lockedFile) changeLocked() {
 	}
 }
 
-// conflictLocked returns a lock of another instance than want's owner that
-// conflicts with want, the first by start, and with waits also a wait for
-// a lock that does — want's owner's included: a lock the host gives the
-// wait would replace in the host's description what want took. Caller
-// holds file.mu.
 func (file *lockedFile) conflictLocked(want lockRow, waits bool) (lockRow, bool) {
 	for _, r := range file.rows {
 		if r.owner != want.owner && r.conflicts(want) {
@@ -19856,16 +17463,10 @@ func (file *lockedFile) conflictLocked(want lockRow, waits bool) (lockRow, bool)
 	return lockRow{}, false
 }
 
-// holdsLocked reports whether w holds a lock of file. Caller holds
-// file.mu.
 func (file *lockedFile) holdsLocked(w *WasiStubs) bool {
 	return slices.ContainsFunc(file.rows, func(r lockRow) bool { return r.owner == w })
 }
 
-// setRowsLocked puts want, a lock of w, in the table, or removes w's locks
-// of want's range (unlocks): w's locks in the range are cut out of the
-// range, and want joins those of w of its type it touches, as fcntl(2)
-// splits and merges a process's locks. Caller holds file.mu.
 func (w *WasiStubs) setRowsLocked(file *lockedFile, want lockRow, unlocks bool) {
 	held := file.holdsLocked(w)
 	var rows []lockRow
@@ -19900,9 +17501,6 @@ func (w *WasiStubs) setRowsLocked(file *lockedFile, want lockRow, unlocks bool) 
 	file.changeLocked()
 }
 
-// dropRowsLocked removes every lock w holds of file and reports whether
-// there was one; it wakes the waits for a change either way. Caller holds
-// file.mu.
 func (w *WasiStubs) dropRowsLocked(file *lockedFile) bool {
 	held := file.holdsLocked(w)
 	file.rows = slices.DeleteFunc(file.rows, func(r lockRow) bool { return r.owner == w })
@@ -19911,9 +17509,6 @@ func (w *WasiStubs) dropRowsLocked(file *lockedFile) bool {
 	return held
 }
 
-// countHeld counts in recordLockUses that w holds locks of file now, or no
-// longer, after a change of its rows: held is whether it did before.
-// Caller holds file.mu.
 func (w *WasiStubs) countHeld(file *lockedFile, held bool) {
 	switch holds := file.holdsLocked(w); {
 	case holds && !held:
@@ -19923,15 +17518,6 @@ func (w *WasiStubs) countHeld(file *lockedFile, held bool) {
 	}
 }
 
-// resyncLocked brings the host's locks of [start, end) of file down to
-// what the table holds there, through via where the locks are the host
-// process's: in each stretch the strongest lock an instance holds, or none.
-// The stretches a wait at the host overlaps are left as they are, where
-// the host may have granted the wait its lock already. Elsewhere the
-// host's locks are the table's, and in the range of a wait no weaker (a
-// read does not wait over a write of its owner, setRecordLock): a lock set
-// here only weakens the host's, so nothing is waited for. Caller holds
-// file.mu.
 func (file *lockedFile) resyncLocked(start, end uint64, via *os.File) error {
 	if file.gone {
 		return nil
@@ -19990,19 +17576,11 @@ func (file *lockedFile) resyncLocked(start, end uint64, via *os.File) error {
 	return err
 }
 
-// lockResync is a file whose host's locks a close left to be brought down
-// to the table (resyncReleased), through via, the closed descriptor's file,
-// where they are the host process's.
 type lockResync struct {
 	file *lockedFile
 	via  *os.File
 }
 
-// releaseRecordLocksLocked removes the locks w holds of the file of op,
-// whose slot of w is being cleared, as a close removes the locks of a
-// process (Linux's locks_remove_posix), and wakes w's waits for a lock of
-// it; the host's locks are brought down once w.mu is let go
-// (resyncReleased). Caller holds w.mu.
 func (w *WasiStubs) releaseRecordLocksLocked(op *wasiOpen) {
 	if file, ok := op.f.(*blockMemFile); ok {
 		file.fsys.mu.Lock()
@@ -20028,8 +17606,6 @@ func (w *WasiStubs) releaseRecordLocksLocked(op *wasiOpen) {
 	}
 }
 
-// resyncReleased brings the host's locks of the files closes of w have
-// removed locks of down to the table (lockResyncs), and joins the errors.
 func (w *WasiStubs) resyncReleased() error {
 	w.mu.Lock()
 	pending := w.lockResyncs
@@ -20044,9 +17620,6 @@ func (w *WasiStubs) resyncReleased() error {
 	return err
 }
 
-// absoluteRecordLock makes the range of lk, a lock of the file f, one from
-// the start of the file (SEEK_SET): from the file's offset (SEEK_CUR) or its
-// size (SEEK_END) now. Returns a wasi errno.
 func (w *WasiStubs) absoluteRecordLock(f *os.File, lk *recordLock) int32 {
 	var base int64
 	switch lk.whence {
@@ -20080,7 +17653,6 @@ func (w *WasiStubs) Path_chown64(m *Module, pathPtr int64, pathLen, uid, gid, fo
 	return w.pathChown(m, uint64(pathPtr), pathLen, uid, gid, follow)
 }
 
-// pathChown is the body of Path_chown and Path_chown64.
 func (w *WasiStubs) pathChown(m *Module, pathPtr uint64, pathLen, uid, gid, follow int32) int32 {
 	pathSlice := w.memBytes(m, pathPtr, zext(pathLen))
 	if pathSlice == nil {
@@ -20124,10 +17696,6 @@ func (w *WasiStubs) Fd_chown64(m *Module, fd, uid, gid int32) int32 {
 	return w.Fd_chown(m, fd, uid, gid)
 }
 
-// writeWasiRecord hands a variable-length record to the guest: its size is
-// written at neededPtr, and the record at bufPtr when bufLen bytes are
-// enough for it. Returns 0, or a negative errno: ERANGE when the buffer is
-// too small — the guest then calls again with one of the size it was told.
 func (w *WasiStubs) writeWasiRecord(m *Module, rec []byte, bufPtr uint64, bufLen int32, neededPtr uint64) int32 {
 	needed := w.memBytes(m, neededPtr, 4)
 	if needed == nil || bufLen < 0 {
@@ -20145,41 +17713,31 @@ func (w *WasiStubs) writeWasiRecord(m *Module, rec []byte, bufPtr uint64, bufLen
 	return _wasiESUCCESS
 }
 
-// wasiZoneMoment is what holds in a time zone at one moment.
 type wasiZoneMoment struct {
-	offset int    // seconds east of UTC
-	dst    bool   // daylight saving time is in effect
-	name   string // the abbreviation in use
-	// other is the offset under the opposite daylight-saving state at the
-	// next change, or else the previous one, and equal to offset in a zone
-	// that has none.
+	offset int
+	dst    bool
+	name   string
+
 	other int
-	// stdOffset and stdName describe the zone's standard time around the
-	// moment; dstName is the abbreviation of its daylight saving time, ""
-	// when the zone has none there.
+
 	stdOffset        int
 	stdName, dstName string
 }
 
-// posixZoneRule is one date of a POSIX TZ string on which daylight saving
-// time starts or ends: Mm.w.d, Jn or n, with the time of day in seconds.
 type posixZoneRule struct {
-	kind         byte // 'M', 'J', or 'N' for the plain day number
-	month, week  int  // 'M': month 1..12, week 1..5 (5: the last)
-	day          int  // 'M': weekday 0..6 from Sunday; 'J': 1..365; 'N': 0..365
+	kind         byte
+	month, week  int
+	day          int
 	secondsOfDay int
 }
 
-// posixZone is a time zone given as a POSIX TZ string, such as "JST-9" or
-// "EST5EDT,M3.2.0,M11.1.0".
 type posixZone struct {
-	stdName, dstName string // dstName "": no daylight saving time
-	stdOffset        int    // seconds east of UTC
+	stdName, dstName string
+	stdOffset        int
 	dstOffset        int
 	dstStart, dstEnd posixZoneRule
 }
 
-// posixZoneScanner reads a POSIX TZ string left to right.
 type posixZoneScanner struct {
 	s  string
 	ok bool
@@ -20200,12 +17758,8 @@ func (p *posixZoneScanner) take(c byte) bool {
 	return true
 }
 
-// posixZoneQuotedChars are the characters of a zone abbreviation between
-// angle brackets.
 const posixZoneQuotedChars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-"
 
-// name reads a zone abbreviation: three or more letters, or three or more
-// of posixZoneQuotedChars between angle brackets.
 func (p *posixZoneScanner) name() string {
 	if p.take('<') {
 		end := strings.IndexByte(p.s, '>')
@@ -20230,7 +17784,6 @@ func (p *posixZoneScanner) name() string {
 	return name
 }
 
-// number reads an unsigned decimal number of at most max.
 func (p *posixZoneScanner) number(max int) int {
 	n, digits := 0, 0
 	for len(p.s) > 0 && p.s[0] >= '0' && p.s[0] <= '9' && digits < 4 {
@@ -20244,7 +17797,6 @@ func (p *posixZoneScanner) number(max int) int {
 	return n
 }
 
-// clock reads [+-]hh[:mm[:ss]] as seconds.
 func (p *posixZoneScanner) clock(maxHours int) int {
 	sign := 1
 	if p.take('-') {
@@ -20262,7 +17814,6 @@ func (p *posixZoneScanner) clock(maxHours int) int {
 	return sign * seconds
 }
 
-// rule reads one transition date with its optional time of day.
 func (p *posixZoneScanner) rule() posixZoneRule {
 	r := posixZoneRule{kind: 'N', secondsOfDay: 2 * 3600}
 	switch {
@@ -20294,12 +17845,6 @@ func (p *posixZoneScanner) rule() posixZoneRule {
 	return r
 }
 
-// parsePosixZone reads a POSIX TZ string: std offset [dst [offset]
-// [,start[/time],end[/time]]]. An offset is what is added to local time to
-// get UTC, so a zone east of Greenwich has a negative one. Daylight saving
-// time is one hour ahead of standard time unless it has an offset of its
-// own, and follows the rules of the United States unless the string has
-// rules. ok is false for anything that is not such a string.
 func parsePosixZone(tz string) (zone *posixZone, ok bool) {
 	p := &posixZoneScanner{s: tz, ok: true}
 	z := &posixZone{}
@@ -20334,8 +17879,6 @@ func parsePosixZone(tz string) (zone *posixZone, ok bool) {
 	return z, true
 }
 
-// localSeconds returns the rule's moment in the given year as seconds since
-// the epoch on a clock that is not adjusted for any zone.
 func (r posixZoneRule) localSeconds(year int) int64 {
 	var day time.Time
 	switch r.kind {
@@ -20357,9 +17900,6 @@ func (r posixZoneRule) localSeconds(year int) int64 {
 	return day.Unix() + int64(r.secondsOfDay)
 }
 
-// inDST reports whether daylight saving time is in effect at utc (seconds
-// since the epoch). It never is in a year whose rules start and end it at
-// the same instant.
 func (z *posixZone) inDST(utc int64) bool {
 	if z.dstName == "" {
 		return false
@@ -20377,8 +17917,6 @@ func (z *posixZone) inDST(utc int64) bool {
 	return utc >= start || utc < end
 }
 
-// moment answers for a POSIX zone. With local set, t is a reading of the
-// zone's own clock rather than seconds since the epoch.
 func (z *posixZone) moment(t int64, local bool) wasiZoneMoment {
 	zm := wasiZoneMoment{stdOffset: z.stdOffset, stdName: z.stdName, dstName: z.dstName}
 	dst := false
@@ -20398,9 +17936,6 @@ func (z *posixZone) moment(t int64, local bool) wasiZoneMoment {
 	return zm
 }
 
-// locationMoment answers for a zone of the host's zone database (or a fixed
-// one). With local set, t is a reading of the zone's own clock (see
-// zoneReading).
 func locationMoment(loc *time.Location, t int64, local bool) wasiZoneMoment {
 	at := time.Unix(t, 0).In(loc)
 	if local {
@@ -20439,12 +17974,6 @@ func locationMoment(loc *time.Location, t int64, local bool) wasiZoneMoment {
 	return zm
 }
 
-// zoneReading returns the moment a reading t of loc's own clock (seconds
-// counted as since the epoch) stands for. A reading that one offset of the
-// zone gives is that moment; one that two give (the hour repeated when
-// daylight saving time ends) or none does (the hour skipped when it starts)
-// is taken as standard time, as posixZone.moment takes it, and when neither
-// side of the change is standard time, as the time before it.
 func zoneReading(loc *time.Location, t int64) time.Time {
 	u := time.Unix(t, 0).UTC()
 	at := time.Date(u.Year(), u.Month(), u.Day(), u.Hour(), u.Minute(), u.Second(), 0, loc)
@@ -20494,14 +18023,11 @@ func zoneReading(loc *time.Location, t int64) time.Time {
 	return fits[0]
 }
 
-// wasiZone is a zone a TZ value names, resolved: one of a zone
-// database or of a zone file (loc), or one a POSIX TZ string gives (posix).
 type wasiZone struct {
 	loc   *time.Location
 	posix *posixZone
 }
 
-// moment answers for the zone; see posixZone.moment and locationMoment.
 func (z wasiZone) moment(t int64, local bool) wasiZoneMoment {
 	if z.posix != nil {
 		return z.posix.moment(t, local)
@@ -20509,22 +18035,8 @@ func (z wasiZone) moment(t int64, local bool) wasiZoneMoment {
 	return locationMoment(z.loc, t, local)
 }
 
-// wasiZoneFileMax is the size of the largest file a TZ value can name as a
-// zone file: the limit of the standard library's readFile, which
-// time.LoadLocation reads zone files with.
 const wasiZoneFileMax = 10 << 20
 
-// zoneMoment resolves the zone a guest named and answers for it. No name
-// (TZ not set) is the configuration's LocalZone, UTC when it has none. A
-// name, with the ':' it may start with dropped, is a zone of the zone
-// database ("Europe/Paris"), the configuration's ZoneInfo or the host's, or,
-// when it starts with '/', the zone file of that path in the guest's
-// filesystem ("/usr/share/zoneinfo/Europe/Paris")
-// (see loadZone). As for a C library, a name that loads no zone, whatever
-// the reason, is read as a POSIX TZ string, and one that is not such a
-// string either is UTC, and the configuration's Errors is told the error of
-// loading it. The instance keeps the zone of the last name it
-// resolved, and resolves a name again when it differs from that one.
 func (w *WasiStubs) zoneMoment(tz string, named bool, t int64, local bool) wasiZoneMoment {
 	if !named {
 		loc := w.cfg.LocalZone
@@ -20557,11 +18069,6 @@ func (w *WasiStubs) zoneMoment(tz string, named bool, t int64, local bool) wasiZ
 	return zone.moment(t, local)
 }
 
-// loadZone loads the zone of a name (see zoneMoment) from the zone database
-// (loadZoneInfo) or, for a path, from the guest's filesystem. "Local" names
-// no zone of the database; a path names one only when it is a regular file
-// of at most wasiZoneFileMax bytes. The file is opened without waiting where
-// the host can (hostONonblock), and what it is is told by the open file.
 func (w *WasiStubs) loadZone(name string) (*time.Location, error) {
 	if name == "Local" {
 		return nil, fs.ErrNotExist
@@ -20580,12 +18087,6 @@ func (w *WasiStubs) loadZone(name string) (*time.Location, error) {
 	return readZoneFile(name, f)
 }
 
-// loadZoneInfo loads the zone of a name of the zone database: the file of
-// that name in the configuration's ZoneInfo, which is a zone only when it is
-// a regular file of at most wasiZoneFileMax bytes, or, without a ZoneInfo,
-// the zone time.LoadLocation loads from the host's database. "" and "UTC"
-// are UTC, as for time.LoadLocation, and a name fs.ValidPath refuses (one
-// with a ".." or an empty element) names no file of ZoneInfo.
 func (w *WasiStubs) loadZoneInfo(name string) (*time.Location, error) {
 	if w.cfg.ZoneInfo == nil || name == "" || name == "UTC" {
 		return time.LoadLocation(name)
@@ -20600,9 +18101,6 @@ func (w *WasiStubs) loadZoneInfo(name string) (*time.Location, error) {
 	return readZoneFile(name, f)
 }
 
-// readZoneFile loads the zone called name from f, an open zone file, which
-// it closes: a zone only when f is a regular file of at most
-// wasiZoneFileMax bytes.
 func readZoneFile(name string, f fs.File) (*time.Location, error) {
 	var data []byte
 	fi, err := f.Stat()
@@ -20619,8 +18117,6 @@ func readZoneFile(name string, f fs.File) (*time.Location, error) {
 	return time.LoadLocationFromTZData(name, data)
 }
 
-// wasiZoneNameSize is the space a zone abbreviation has in the record
-// Clock_zone writes, its terminating NUL included.
 const wasiZoneNameSize = 16
 
 // Clock_zone is a NON-STANDARD host import (module wasip1_posix_extension,
@@ -20646,7 +18142,6 @@ func (w *WasiStubs) Clock_zone64(m *Module, tzPtr int64, tzLen, hasTZ int32, t i
 	return w.clockZone(m, uint64(tzPtr), tzLen, hasTZ, t, local, uint64(outPtr))
 }
 
-// clockZone is the body of Clock_zone and Clock_zone64.
 func (w *WasiStubs) clockZone(m *Module, tzPtr uint64, tzLen, hasTZ int32, t int64, local int32, outPtr uint64) int32 {
 	out := w.memBytes(m, outPtr, 16+3*wasiZoneNameSize)
 	var tz []byte
@@ -20754,7 +18249,6 @@ var ErrSyscallNotMade = errors.New("system call not made for a forked process")
 // bytes are not all in the guest's memory with EFAULT.
 func HostSyscalls() Syscalls { return hostSyscalls{} }
 
-// hostSyscalls is the Syscalls HostSyscalls returns.
 type hostSyscalls struct{}
 
 func (hostSyscalls) Syscall(call Syscall) (int64, error) {
@@ -20778,9 +18272,6 @@ func (hostSyscalls) Syscall(call Syscall) (int64, error) {
 	return hostSyscall(call.Number, call.Args, call.Pointers, call.Memory)
 }
 
-// The numbers of the Linux ABI of the guest's system calls (Syscall) that
-// the runtime names, from Linux 7.2's scripts/syscall.tbl. A host whose own
-// numbers are other has no constants of them.
 const (
 	linuxSysClockGettime    = 113
 	linuxSysClockGetres     = 114
@@ -20788,27 +18279,20 @@ const (
 	linuxSysUname           = 160
 	linuxSysGetcpu          = 168
 	linuxSysGettimeofday    = 169
-	linuxSysRecvmmsg        = 243 // the last before the architecture's own (244-259)
+	linuxSysRecvmmsg        = 243
 	linuxSysWait4           = 260
 	linuxSysGetrandom       = 278
-	linuxSysKexecFileLoad   = 294 // the last before 295-423, which no 64-bit architecture has
-	linuxSysPidfdSendSignal = 424 // the first of the numbers every architecture shares
+	linuxSysKexecFileLoad   = 294
+	linuxSysPidfdSendSignal = 424
 	linuxSysRseqSliceYield  = 471
 )
 
-// linuxSyscallAssigned reports whether the Linux ABI of Syscall assigns the
-// number to a call shared by the 64-bit architectures: the architecture's
-// own range, and the numbers of 32-bit architectures only, are not the
-// guest's.
 func linuxSyscallAssigned(number int64) bool {
 	return 0 <= number && number <= linuxSysRecvmmsg ||
 		linuxSysWait4 <= number && number <= linuxSysKexecFileLoad ||
 		linuxSysPidfdSendSignal <= number && number <= linuxSysRseqSliceYield
 }
 
-// sysSyscallNotMade is what sys_syscall returns for a call the Syscalls did
-// not make for a copy made by Fork (ErrSyscallNotMade): no errno, as the
-// call was not made at all.
 const sysSyscallNotMade = 1
 
 // Sys_syscall is a NON-STANDARD host import (module wasip1_posix_extension,
@@ -20827,7 +18311,6 @@ func (w *WasiStubs) Sys_syscall64(m *Module, number int64, argsPtr int64, nargs,
 	return w.sysSyscall(m, number, uint64(argsPtr), nargs, ptrs, uint64(resultPtr))
 }
 
-// sysSyscall is the body of Sys_syscall and Sys_syscall64.
 func (w *WasiStubs) sysSyscall(m *Module, number int64, argsPtr uint64, nargs, ptrs int32, resultPtr uint64) int32 {
 	w.endUnregistered()
 	if w.cfg.Syscalls == nil {
@@ -20856,29 +18339,18 @@ func (w *WasiStubs) sysSyscall(m *Module, number int64, argsPtr uint64, nargs, p
 	return _wasiESUCCESS
 }
 
-// forkedSyscall is a system call that HostSyscalls makes for a copy made by
-// Fork (forkedSyscallMade).
 type forkedSyscall struct {
 	number int64
-	// clock: the first argument is a clock id, and the call is made for
-	// every clock but a CPU-time one (cpuTimeClock)
+
 	clock bool
-	// pointers are the arguments of the call that are pointers; every
-	// other argument is a number.
+
 	pointers []syscallPointer
 }
 
-// syscallPointer is an argument of a system call that is a pointer: the call
-// reads or writes size bytes there, or as many as the argument length says
-// when that is not negative.
 type syscallPointer struct {
 	arg, size, length int
 }
 
-// validateArgs refuses a call of c whose arguments are not what c takes
-// (HostSyscalls): EINVAL for a pointer declared where c has a number, or a
-// number other than 0 where c has a pointer; EFAULT for a pointer whose
-// bytes are not all in the guest's memory.
 func (c forkedSyscall) validateArgs(call Syscall) error {
 	var pointers uint32
 	for _, p := range c.pointers {
@@ -20904,31 +18376,8 @@ func (c forkedSyscall) validateArgs(call Syscall) error {
 	return nil
 }
 
-// forkedSyscallMade reports whether HostSyscalls makes the system call of
-// the number, with args, for a copy made by Fork. Such a copy shares the
-// host process with the guest it was forked from, so a call is made only
-// when what the kernel does for it depends on no state of that process (its
-// identity, descriptors, working directory, signals, memory maps,
-// credentials and limits, exec and exit): the call then gives the copy what
-// it would give a process of its own. These are the calls, each depending
-// on no such state for this reason:
-//
-//   - getrandom: bytes of the kernel's random pool, which is the system's;
-//   - clock_gettime, clock_getres: the time and the resolution of a clock of
-//     the system, for every clock but a CPU-time one (cpuTimeClock), which
-//     counts the time of the host process or of a thread;
-//   - gettimeofday: the time of the system;
-//   - uname: the name and the version of the system;
-//   - sched_yield: gives the calling thread's CPU to another thread;
-//   - getcpu: the CPU the calling thread runs on.
-//
-// It returns the entry of the call, and whether the call is made.
 func forkedSyscallMade(number int64, args *[6]uint64) (forkedSyscall, bool) {
-	// The pointers of the calls, by the structures the kernel writes there:
-	// struct new_utsname (6 fields of 65 bytes), struct timeval and
-	// timezone, struct timespec, the two unsigned ints of getcpu (its third
-	// argument is unused), and the buffer of getrandom, whose length is its
-	// second argument.
+
 	var (
 		utsname   = []syscallPointer{{0, 390, -1}}
 		timeOfDay = []syscallPointer{{0, 16, -1}, {1, 8, -1}}
@@ -20952,11 +18401,6 @@ func forkedSyscallMade(number int64, args *[6]uint64) (forkedSyscall, bool) {
 	return forkedSyscall{}, false
 }
 
-// cpuTimeClock reports whether a clock id of the Linux ABI names a CPU-time
-// clock: CLOCK_PROCESS_CPUTIME_ID (2), CLOCK_THREAD_CPUTIME_ID (3), or a
-// negative id, the CPU-time clock of a given process or thread
-// (clock_getcpuclockid, pthread_getcpuclockid). Package syscall has no
-// constants of the ids.
 func cpuTimeClock(id int32) bool {
 	return id < 0 || id == 2 || id == 3
 }
@@ -21030,179 +18474,95 @@ func (w *WasiStubs) DeliverSignal(sig int32, reach SignalReach) {
 	}
 }
 
-// wasiSignals is the signal state of one instance: the process's, and each
-// thread's of the guest (wasiSignalThread), as POSIX divides them — the
-// dispositions are the process's, the mask is a thread's. A signal posted to
-// the process waits for it until a thread takes it, and is delivered to one
-// of the threads that have registered and do not block it (targetLocked);
-// while every thread blocks it, it waits until one unblocks it. A signal the
-// guest raises is its calling thread's.
-//
-// It is guarded by mu, apart from what is said otherwise. Nothing that runs
-// code of others — the wakes of blocking calls, the interrupts of code
-// outside the guest — nor a write to the guest's memory is done with mu
-// held: what a change under mu leaves to do is kept in due and done once mu
-// is let go (unlockSignals).
 type wasiSignals struct {
 	mu sync.Mutex
-	// flagMu is held while a flag word is written (raiseSignalFlag), so
-	// that once delivery has ended (detachSignals) nothing writes to the
-	// guest's memory any more.
+
 	flagMu sync.Mutex
-	// handled and ignored are the dispositions the guest reported: the
-	// signals it has a handler for and the ones it ignores explicitly
-	// (SIG_IGN). A signal in neither has its default action; see discards.
+
 	handled, ignored uint64
-	// pending holds the signals posted to the process that no thread has
-	// taken yet.
+
 	pending uint64
-	// threads are the threads of the guest the host has seen, in the order
-	// it saw them, and byModule finds one by its module: wasi-threads runs
-	// each thread on a module instance of its own, so the module of a host
-	// call names the thread that made it (threadLocked).
+
 	threads  []*wasiSignalThread
 	byModule map[*Module]*wasiSignalThread
-	// agentEnds has the runtime tell agentEnded of each thread of the guest
-	// that ends (lockSignalThread).
+
 	agentEnds sync.Once
-	// quiet is the thread whose own host call posts what is posted at the
-	// moment (postForGuestLocked): it runs no code outside the guest then.
+
 	quiet *wasiSignalThread
-	// due is what the changes made under mu leave to do once it is let go.
+
 	due wasiSignalsDue
-	// timer is the running real-time interval timer (setitimer's
-	// ITIMER_REAL, which alarm and ualarm set as well), timerAt the reading
-	// of the guest's monotonic clock it fires next at, and timerEvery the
-	// interval at which it fires again after that: 0 for a timer that fires
-	// once.
+
 	timer      *time.Timer
 	timerAt    uint64
 	timerEvery time.Duration
-	// detached records that delivery has ended (detachSignals): what is
-	// posted from then on is dropped, for a forked instance too.
+
 	detached bool
-	// stop is the end of the instance once it has been asked for
-	// (requestStopLocked): every thread of the guest unwinds with it
-	// (endIfStopped). It is set with mu held and read without.
+
 	stop atomic.Pointer[wasiStop]
-	// execed is the command the guest has become (Proc_exec) while it
-	// runs: a signal for the process is the command's (signalProcess).
+
 	execed *execedCommand
-	// offers are the firings of the interval timer being offered
-	// WASIConfig.TakeSignal (offerAlarm), each closed once it has been
-	// taken or posted. A blocking call that begins or ends waits for the
-	// ones in progress (postDueTimerLocked): their moment came first.
+
 	offers []chan struct{}
 }
 
-// wasiSignalThread is the signal state of one thread of the guest.
 type wasiSignalThread struct {
-	// module is the thread's module. It is nil for the registration a
-	// forked instance inherited (forkInto) until the first thread of its
-	// guest calls the host (threadLocked).
 	module *Module
-	// registered records that the thread has registered its flag word, at
-	// flagAddr (Proc_signal_register). The address is a guest address at
-	// full width, which a memory64 guest's may need; the flag word itself is
-	// a 32-bit int, which the host stores atomically.
+
 	registered bool
 	flagAddr   uint64
-	// blocked is the thread's signal mask, and pending holds the signals
-	// raised for the thread that it has not taken yet.
+
 	blocked, pending uint64
-	// interrupt records that a signal is waiting for the thread and no
-	// blocking call of its has reported it yet: the next one (or the one in
-	// progress) ends with EINTR, once — as a system call does for one
-	// delivered signal.
+
 	interrupt bool
-	// wakes are the thread's blocking calls in progress, whose wakes end
-	// them early. beginBlocking adds one, endBlocking removes its own, and a
-	// signal for the thread removes them all and calls their wakes
-	// (takeWakes).
+
 	wakes map[*wasiBlocking]bool
-	// outside are the calls of code outside the guest that the thread is in
-	// (BeginOutside), the one it runs at the moment last: the host learns of
-	// such code only from the one who runs it, and only that one knows how
-	// to interrupt it.
+
 	outside []*OutsideCall
 }
 
-// wasiStop is an end of the instance that its threads unwind with.
 type wasiStop struct {
 	end wasiEnd
 }
 
-// wasiEnd is the panic value of an end of the whole instance: Proc_exit's
-// *WasiExitError or the *WasiSignalError of an end by a signal.
 type wasiEnd interface {
 	error
 	endsInstance()
 }
 
-// wasiBlocking is a blocking call of the guest's in progress (beginBlocking).
 type wasiBlocking struct {
-	// thread is the thread that makes the call.
 	thread *wasiSignalThread
-	// wake ends the call's wait.
+
 	wake func()
-	// woken is made when a post takes the call out of the signal state to
-	// call its wake, and closed once wake has returned: the call does not
-	// end before (endBlocking), so that its wake does nothing to what comes
-	// after it.
+
 	woken chan struct{}
 }
 
-// wasiSignalsDue is what changes of the signal state leave to do once its
-// lock is let go (unlockSignals).
 type wasiSignalsDue struct {
-	// raises are the flag words to raise for signals posted for a thread.
 	raises []wasiRaise
-	// wakes are the blocking calls taken out to be woken.
+
 	wakes []*wasiBlocking
-	// stop records that the end of the instance was asked for
-	// (requestStopLocked): the flag words of stopFlags are raised, for a
-	// guest that computes to come to its safe point and end there; the
-	// calls of code outside the guest of stopOutside, the ones the threads
-	// ran then, whose interrupts are counted already, are interrupted, for
-	// that code to return to the guest; and the waits of the guest's agents
-	// on its memory (stopAgents) of stopModule, a module of the guest when
-	// one is known, end.
+
 	stop        bool
 	stopFlags   []*wasiSignalThread
 	stopOutside []*OutsideCall
 	stopModule  *Module
-	// alarm is the command the guest has become (Proc_exec), to be sent
-	// the interval timer's SIGALRM (fireDueTimerLocked).
+
 	alarm *commandProcess
-	// alarmOffer is a firing of the interval timer to offer
-	// WASIConfig.TakeSignal (fireDueTimerLocked), one of wasiSignals.offers;
-	// alarmFor, the thread whose own host call it came due in, to post it
-	// for if not taken (postForGuestLocked), nil for the host's timer.
+
 	alarmOffer chan struct{}
 	alarmFor   *wasiSignalThread
 }
 
-// wasiRaise is a flag word to raise for the signals of bits, posted for
-// thread. Once it is raised, the ones of them still waiting for the thread
-// interrupt it (wasiSignalThread.interrupt) and end its blocking calls in
-// progress, or else interrupt outside, its call of code outside the guest,
-// when the thread still runs it.
 type wasiRaise struct {
 	thread  *wasiSignalThread
 	bits    uint64
 	outside *OutsideCall
 }
 
-// discards returns the signals that have no effect on the guest: the ones it
-// ignores, and the ones left at a default action that is to do nothing.
 func (s *wasiSignals) discards() uint64 {
 	return s.ignored | wasiDefaultIgnoredSignals&^s.handled
 }
 
-// unregisteredEnd returns the signal that ends a guest that has not
-// registered for signals, or 0: such a guest takes no signal, so a pending
-// signal whose default action ends a process has that action, by the host.
-// Caller holds s.mu.
 func (s *wasiSignals) unregisteredEnd() int32 {
 	if s.registeredLocked() {
 		return 0
@@ -21213,27 +18573,16 @@ func (s *wasiSignals) unregisteredEnd() int32 {
 	return 0
 }
 
-// registeredLocked reports whether a thread of the guest has registered for
-// signals, or a forked instance inherited a registration (forkInto). Caller
-// holds s.mu.
 func (s *wasiSignals) registeredLocked() bool {
 	return slices.ContainsFunc(s.threads, (*wasiSignalThread).isRegistered)
 }
 
 func (t *wasiSignalThread) isRegistered() bool { return t.registered }
 
-// deliverable returns the signals waiting for t that it does not block: the
-// ones raised for it and the ones posted to the process. Caller holds s.mu.
 func (s *wasiSignals) deliverable(t *wasiSignalThread) uint64 {
 	return (s.pending | t.pending) &^ t.blocked
 }
 
-// threadLocked returns the signal state of the thread whose module m is. A
-// thread the host has not seen before is the copy of the thread that forked,
-// when the instance inherited a registration not bound to a thread yet
-// (forkInto): a forked instance starts with that thread alone, so its first
-// call of the host is that thread's. Otherwise the thread is new. Caller
-// holds s.mu.
 func (s *wasiSignals) threadLocked(m *Module) *wasiSignalThread {
 	if t := s.byModule[m]; t != nil {
 		return t
@@ -21257,22 +18606,12 @@ func (s *wasiSignals) threadLocked(m *Module) *wasiSignalThread {
 	return t
 }
 
-// lockSignalThread takes w.sig.mu and returns the signal state of the thread
-// whose module m is (threadLocked). The first time, it has the runtime tell
-// agentEnded of each thread of the guest that ends. The caller lets go of
-// w.sig.mu with unlockSignals.
 func (w *WasiStubs) lockSignalThread(m *Module) *wasiSignalThread {
 	w.sig.agentEnds.Do(func() { OnAgentEnd(m, w.agentEnded) })
 	w.sig.mu.Lock()
 	return w.sig.threadLocked(m)
 }
 
-// agentEnded forgets the thread of the guest whose module m is, which has
-// ended: the signals raised for it go with it, and the ones posted to the
-// process that it would have taken go to another thread (retargetLocked),
-// as they do for a thread that exits in Linux (exit_signals). Its flag word
-// is not written from then on: a raise of it in progress is over first
-// (flagMu).
 func (w *WasiStubs) agentEnded(m *Module) {
 	s := &w.sig
 	s.flagMu.Lock()
@@ -21287,13 +18626,6 @@ func (w *WasiStubs) agentEnded(m *Module) {
 	w.unlockSignals()
 }
 
-// forkInto gives child, the signal state of a copy that Fork makes, what a
-// forked process inherits (POSIX fork): the dispositions, and the
-// registration and mask of the thread whose module from is — the one that
-// forks, of which the copy's one thread is a copy — or, for a nil from or a
-// thread that has not registered, of the first thread that registered. The
-// copy's thread is not known yet (threadLocked). Nothing is pending for it.
-// Caller holds no lock of s; child is nobody else's yet.
 func (s *wasiSignals) forkInto(child *wasiSignals, from *Module) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -21309,9 +18641,6 @@ func (s *wasiSignals) forkInto(child *wasiSignals, from *Module) {
 	child.threads = []*wasiSignalThread{{registered: true, flagAddr: t.flagAddr, blocked: t.blocked}}
 }
 
-// reportDispositions tells WASIConfig.Signals the dispositions of a forked
-// instance that inherited a registration (forkInto), with w as the target:
-// its guest has them without reporting them. Caller holds no lock of w.
 func (w *WasiStubs) reportDispositions() {
 	s := &w.sig
 	s.mu.Lock()
@@ -21327,11 +18656,6 @@ func (w *WasiStubs) reportDispositions() {
 	}
 }
 
-// targetLocked returns the thread a signal of the process (its mask bit) is
-// delivered to: one that has registered and does not block it, prefer when
-// it is such a thread, else the first such thread in the order the host saw
-// them (Linux's complete_signal tries the suggested thread first as well).
-// nil is none: the signal waits for the process. Caller holds s.mu.
 func (s *wasiSignals) targetLocked(bit uint64, prefer *wasiSignalThread) *wasiSignalThread {
 	takes := func(t *wasiSignalThread) bool { return t.registered && t.blocked&bit == 0 }
 	if prefer != nil && takes(prefer) {
@@ -21343,10 +18667,6 @@ func (s *wasiSignals) targetLocked(bit uint64, prefer *wasiSignalThread) *wasiSi
 	return nil
 }
 
-// retargetLocked delivers the signals of bits that wait for the process to
-// the threads that take them, as Linux's retarget_shared_pending does when
-// the thread they were delivered to can take them no longer: it has blocked
-// them, or has ended. Caller holds s.mu.
 func (s *wasiSignals) retargetLocked(bits uint64) {
 	for bits != 0 {
 		bit := bits & -bits
@@ -21357,11 +18677,6 @@ func (s *wasiSignals) retargetLocked(bits uint64) {
 	}
 }
 
-// announceLocked has the flag word of t raised for the signals of bits once
-// s.mu is let go, and t interrupted for the ones still waiting for it then:
-// its blocking calls end, or else its call of code outside the guest is
-// interrupted — unless the post is made by t's own host call
-// (postForGuestLocked). Caller holds s.mu.
 func (s *wasiSignals) announceLocked(t *wasiSignalThread, bits uint64) {
 	r := wasiRaise{thread: t, bits: bits}
 	if t != s.quiet {
@@ -21370,8 +18685,6 @@ func (s *wasiSignals) announceLocked(t *wasiSignalThread, bits uint64) {
 	s.due.raises = append(s.due.raises, r)
 }
 
-// current returns the call of code outside the guest that t runs at the
-// moment, or nil. Caller holds the signal state's mu.
 func (t *wasiSignalThread) current() *OutsideCall {
 	if n := len(t.outside); n > 0 {
 		return t.outside[n-1]
@@ -21379,10 +18692,6 @@ func (t *wasiSignalThread) current() *OutsideCall {
 	return nil
 }
 
-// blockedByAllLocked returns the signals that every thread that has
-// registered blocks: the ones the guest takes none of while they are blocked.
-// A guest with no registered thread has the mask of its thread t. Caller
-// holds s.mu.
 func (s *wasiSignals) blockedByAllLocked(t *wasiSignalThread) uint64 {
 	if !s.registeredLocked() {
 		return t.blocked
@@ -21396,24 +18705,16 @@ func (s *wasiSignals) blockedByAllLocked(t *wasiSignalThread) uint64 {
 	return blocked
 }
 
-// reapsChildren reports whether the guest ignores SIGCHLD explicitly. As
-// POSIX has it, a child of such a process leaves nothing to wait for when
-// it ends, and a wait reports ECHILD once no child is left running. Caller
-// does not hold s.mu.
 func (s *wasiSignals) reapsChildren() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.ignored&wasiSignalBit(wasiSIGCHLD) != 0
 }
 
-// isWasiSignalNumber reports whether sig is 0, the existence probe of
-// kill, or a signal number of the guest (1 to 64).
 func isWasiSignalNumber(sig int32) bool {
 	return sig == 0 || wasiSignalBit(sig) != 0
 }
 
-// wasiSignalBit returns the mask bit of a signal number, or 0 for a number
-// that is not a signal's.
 func wasiSignalBit(sig int32) uint64 {
 	if sig < 1 || sig > 64 {
 		return 0
@@ -21421,8 +18722,6 @@ func wasiSignalBit(sig int32) uint64 {
 	return uint64(1) << uint(sig-1)
 }
 
-// The signals whose default action is to do nothing to the process (the
-// stop signals among them: stopping has no meaning for a guest).
 const wasiDefaultIgnoredSignals = uint64(1)<<(wasiSIGCHLD-1) |
 	uint64(1)<<(wasiSIGCONT-1) |
 	uint64(1)<<(wasiSIGSTOP-1) |
@@ -21468,9 +18767,6 @@ func (w *WasiStubs) PostSignal(sig int32) {
 	w.reportError("kill", err)
 }
 
-// postSignalLocked posts sig to the guest as PostSignal does, and reports
-// whether the instance still takes signals: false once delivery to it has
-// ended. Caller holds w.sig.mu, and lets go of it with unlockSignals.
 func (w *WasiStubs) postSignalLocked(sig int32) bool {
 	s := &w.sig
 	if s.detached {
@@ -21502,10 +18798,6 @@ func (w *WasiStubs) postSignalLocked(sig int32) bool {
 	return true
 }
 
-// raiseLocked raises sig for the thread t, as raise(3) does (Proc_raise):
-// it waits for t alone, which is interrupted for it unless t blocks it. A
-// thread that has not registered takes no signal of its own: sig is posted
-// to the process then. Caller holds w.sig.mu.
 func (w *WasiStubs) raiseLocked(t *wasiSignalThread, sig int32) {
 	s := &w.sig
 	bit := wasiSignalBit(sig)
@@ -21522,10 +18814,6 @@ func (w *WasiStubs) raiseLocked(t *wasiSignalThread, sig int32) {
 	}
 }
 
-// unlockSignals lets go of w.sig.mu and does what the changes made under it
-// left to do (wasiSignalsDue): it raises the flag words, then interrupts the
-// threads for the signals still waiting for them, and calls the wakes of the
-// blocking calls taken out, or the interrupts of the code outside the guest.
 func (w *WasiStubs) unlockSignals() {
 	s := &w.sig
 	due := s.due
@@ -21582,9 +18870,6 @@ func (w *WasiStubs) unlockSignals() {
 	}
 }
 
-// takeWakes removes the blocking calls of t in progress from the signal state
-// and returns them, for their wakes to be called once the signal state's mu
-// is let go. Caller holds that mu.
 func (t *wasiSignalThread) takeWakes() []*wasiBlocking {
 	taken := slices.Collect(maps.Keys(t.wakes))
 	clear(t.wakes)
@@ -21594,7 +18879,6 @@ func (t *wasiSignalThread) takeWakes() []*wasiBlocking {
 	return taken
 }
 
-// takeAllWakes is takeWakes of every thread. Caller holds s.mu.
 func (s *wasiSignals) takeAllWakes() []*wasiBlocking {
 	var taken []*wasiBlocking
 	for _, t := range s.threads {
@@ -21609,9 +18893,7 @@ type OutsideCall struct {
 	w         *WasiStubs
 	thread    *wasiSignalThread
 	interrupt func()
-	// calls counts the calls of interrupt in progress, and idle is made by
-	// End while there are some, to be closed by the last of them. Guarded
-	// by the signal state's mu.
+
 	calls int
 	idle  chan struct{}
 }
@@ -21674,12 +18956,6 @@ func (c *OutsideCall) End() {
 	}
 }
 
-// raiseSignalFlag stores 1 in the flag word of t, atomically: the guest runs
-// on another goroutine. It may be growing its memory, hence accessMemory:
-// the word is looked up in the guest's memory (memBytes) under the lock
-// growth takes. Nothing is stored for a thread that has not registered or
-// is not known yet, nor once delivery has ended. Caller does not hold
-// w.sig.mu.
 func (w *WasiStubs) raiseSignalFlag(t *wasiSignalThread) {
 	s := &w.sig
 	s.flagMu.Lock()
@@ -21697,18 +18973,6 @@ func (w *WasiStubs) raiseSignalFlag(t *wasiSignalThread) {
 	})
 }
 
-// beginBlocking is called by a host call of the thread whose module m is that
-// is about to block the guest's thread. It reports false when the call must
-// not block at all because a signal is waiting for the thread to notice it:
-// the call then returns EINTR. Otherwise wake is registered for the call b: a
-// signal delivered to the thread calls it, once, from another goroutine and
-// without a lock of the instance held, to end the wait. Every beginBlocking
-// that returned true is followed by endBlocking with its b.
-//
-// A call of an instance that is to stop (requestStopLocked) does not block:
-// it ends the guest's thread (endIfStopped). A guest that has not registered
-// for signals would never take a signal: the call ends the guest instead
-// (unregisteredEnd).
 func (w *WasiStubs) beginBlocking(m *Module, wake func()) (b *wasiBlocking, ok bool) {
 	s := &w.sig
 	t := w.lockSignalThread(m)
@@ -21734,12 +18998,6 @@ func (w *WasiStubs) beginBlocking(m *Module, wake func()) (b *wasiBlocking, ok b
 	return b, true
 }
 
-// endBlocking ends what beginBlocking started as b and reports whether a
-// signal was delivered to the thread in between that this call is to report:
-// a signal ends one of the thread's blocking calls in progress with EINTR.
-// The others resume their wait. It returns once a wake of b that was called
-// has returned, and ends the guest's thread instead when the instance is to
-// stop.
 func (w *WasiStubs) endBlocking(b *wasiBlocking) (interrupted bool) {
 	s := &w.sig
 	s.mu.Lock()
@@ -21761,13 +19019,6 @@ func (w *WasiStubs) endBlocking(b *wasiBlocking) (interrupted bool) {
 	return interrupted
 }
 
-// postDueTimerLocked posts the firing of the interval timer whose time has
-// come for the guest, from the host call of the thread t
-// (postForGuestLocked), as a blocking call does when it begins and when it
-// ends, and has the guest interrupted by it before the call goes on. A
-// firing the host's timer is offering WASIConfig.TakeSignal meanwhile is
-// waited for until it has been taken or posted. Caller holds w.sig.mu,
-// which it holds again on return.
 func (w *WasiStubs) postDueTimerLocked(t *wasiSignalThread) {
 	w.postForGuestLocked(t, w.fireDueTimerLocked)
 	if len(w.sig.due.raises) > 0 || len(w.sig.due.wakes) > 0 || w.sig.due.alarm != nil || w.sig.due.alarmOffer != nil {
@@ -21784,11 +19035,6 @@ func (w *WasiStubs) postDueTimerLocked(t *wasiSignalThread) {
 	}
 }
 
-// keepInterrupt is called when a call of the thread whose module m is that a
-// signal had interrupted was carried out after all, because it did not have
-// to wait. The thread has not noticed the signal yet, and nothing has told
-// it: its next call that has to wait is interrupted, as the one that was let
-// through would have been.
 func (w *WasiStubs) keepInterrupt(m *Module) {
 	t := w.lockSignalThread(m)
 	defer w.unlockSignals()
@@ -21824,8 +19070,6 @@ func (w *WasiStubs) Proc_signal_register64(m *Module, flagPtr int64) int32 {
 	return w.procSignalRegister(m, uint64(flagPtr))
 }
 
-// procSignalRegister is the body of Proc_signal_register and
-// Proc_signal_register64.
 func (w *WasiStubs) procSignalRegister(m *Module, flagPtr uint64) int32 {
 
 	w.endUnregistered()
@@ -21956,7 +19200,6 @@ func (w *WasiStubs) Proc_signal_take64(m *Module, maskPtr int64) int32 {
 	return w.procSignalTake(m, uint64(maskPtr))
 }
 
-// procSignalTake is the body of Proc_signal_take and Proc_signal_take64.
 func (w *WasiStubs) procSignalTake(m *Module, maskPtr uint64) int32 {
 
 	w.endIfStopped()
@@ -21999,7 +19242,6 @@ func (w *WasiStubs) Proc_itimer64(m *Module, set int32, value, interval, oldPtr 
 	return w.procItimer(m, set, value, interval, uint64(oldPtr))
 }
 
-// procItimer is the body of Proc_itimer and Proc_itimer64.
 func (w *WasiStubs) procItimer(m *Module, set int32, value, interval int64, oldPtr uint64) int32 {
 	w.endUnregistered()
 	out := w.memBytes(m, oldPtr, 16)
@@ -22024,9 +19266,6 @@ func (w *WasiStubs) procItimer(m *Module, set int32, value, interval int64, oldP
 	return _wasiESUCCESS
 }
 
-// timerStateLocked returns the time until the interval timer fires next and
-// its reload interval; both are 0 when no timer is set. Caller holds
-// w.sig.mu.
 func (w *WasiStubs) timerStateLocked() (left, every time.Duration) {
 	s := &w.sig
 	if s.timer == nil {
@@ -22040,11 +19279,6 @@ func (w *WasiStubs) timerStateLocked() (left, every time.Duration) {
 	return left, s.timerEvery
 }
 
-// startTimerLocked sets the interval timer: it fires after value, and then
-// every every when that is not 0. Each firing posts SIGALRM. Firings the
-// host was late for are not made up one by one — the signal would only be
-// pending once anyway. Caller holds w.sig.mu and has stopped any earlier
-// timer.
 func (w *WasiStubs) startTimerLocked(value, every time.Duration) {
 
 	at := monotonicAfter(w.monotonicNanos(), value)
@@ -22065,16 +19299,6 @@ func (w *WasiStubs) startTimerLocked(value, every time.Duration) {
 	w.sig.timer, w.sig.timerAt, w.sig.timerEvery = timer, at, every
 }
 
-// fireDueTimerLocked makes the firing of the interval timer whose time has
-// come: SIGALRM is posted (offered WASIConfig.TakeSignal first), and the
-// timer is set for its next firing or is over. The host's own timer does
-// this when it runs, which is some time after the moment it was set for; a
-// blocking call of the guest's does it when it begins and when it ends, so
-// that the guest sees the two in the order of their times — a wait that
-// ended by a timeout later than the timer's time ends after the signal was
-// posted, as it does when a kernel keeps both (alarm(1); sleep(1) finds its
-// handler run when sleep is over).
-// Caller holds w.sig.mu.
 func (w *WasiStubs) fireDueTimerLocked() {
 	s := &w.sig
 	if s.timer == nil {
@@ -22114,11 +19338,6 @@ func (w *WasiStubs) fireDueTimerLocked() {
 	w.postSignalLocked(wasiSIGALRM)
 }
 
-// offerAlarm offers SIGALRM, the firing of the interval timer, to
-// WASIConfig.TakeSignal, and posts it when it is not taken, from the host
-// call of the thread t (postForGuestLocked) when t is not nil; then offer,
-// the firing's in wasiSignals.offers, is closed. Caller holds neither w.mu
-// nor w.sig.mu; a stream's write lock may be held.
 func (w *WasiStubs) offerAlarm(t *wasiSignalThread, offer chan struct{}) {
 	if !w.takeSignal(wasiSIGALRM) {
 		w.sig.mu.Lock()
@@ -22131,12 +19350,6 @@ func (w *WasiStubs) offerAlarm(t *wasiSignalThread, offer chan struct{}) {
 	close(offer)
 }
 
-// postForGuestLocked runs post, which posts signals while the guest's own
-// code is running on the thread t — a host call it made, a blocking call of
-// its that begins or ends: what post posts for t is left for t and its next
-// blocking call, not delivered to code outside the guest (BeginOutside),
-// which t does not run then; and a signal of the process goes to t when t
-// takes it. Caller holds w.sig.mu.
 func (w *WasiStubs) postForGuestLocked(t *wasiSignalThread, post func()) {
 	quiet := w.sig.quiet
 	w.sig.quiet = t
@@ -22144,8 +19357,6 @@ func (w *WasiStubs) postForGuestLocked(t *wasiSignalThread, post func()) {
 	w.sig.quiet = quiet
 }
 
-// stopTimerLocked disarms the interval timer, if one is set. Caller holds
-// w.sig.mu.
 func (w *WasiStubs) stopTimerLocked() {
 	s := &w.sig
 	if s.timer == nil {
@@ -22165,19 +19376,10 @@ func (w *WasiStubs) Proc_terminate(m *Module, sig int32) {
 	w.stop(m, &WasiSignalError{Signal: sig})
 }
 
-// terminate ends the guest by signal sig (stop) with a *WasiSignalError. It
-// does not return. Caller holds no lock of the instance.
 func (w *WasiStubs) terminate(sig int32) {
 	w.stop(nil, &WasiSignalError{Signal: sig})
 }
 
-// stop ends the instance with end, the panic value of an end by a signal or
-// of Proc_exit, unless an end was asked for before, which is then the one:
-// signal delivery to the instance ends, the calling thread of the guest is
-// unwound with the end at once, and the others at their next blocking call
-// or call that looks (endIfStopped). m is the calling thread's module, nil
-// when the caller has none. It does not return. Caller holds no lock of the
-// instance.
 func (w *WasiStubs) stop(m *Module, end wasiEnd) {
 	w.sig.mu.Lock()
 	w.requestStopLocked(m, end)
@@ -22185,13 +19387,6 @@ func (w *WasiStubs) stop(m *Module, end wasiEnd) {
 	w.endIfStopped()
 }
 
-// requestStopLocked asks for the end of the instance with end, unless one
-// was asked for before: the blocking calls in progress end, the calls of code
-// outside the guest the threads run are interrupted, the flag words are
-// raised, the waits of the guest's agents end, and each thread of the guest
-// unwinds with the end (endIfStopped). m is a module of the guest, nil when
-// the caller has none: the module of a thread the host knows stands in for
-// it then. Caller holds w.sig.mu.
 func (w *WasiStubs) requestStopLocked(m *Module, end wasiEnd) {
 	s := &w.sig
 	if s.stop.Load() == nil {
@@ -22212,9 +19407,6 @@ func (w *WasiStubs) requestStopLocked(m *Module, end wasiEnd) {
 	}
 }
 
-// endIfStopped unwinds the calling thread of the guest when the end of the
-// instance has been asked for (requestStopLocked): signal delivery ends, and
-// the thread panics with the end. Caller holds no lock of the instance.
 func (w *WasiStubs) endIfStopped() {
 	st := w.sig.stop.Load()
 	if st == nil {
@@ -22224,11 +19416,6 @@ func (w *WasiStubs) endIfStopped() {
 	panic(st.end)
 }
 
-// endUnregistered ends the guest's thread when the instance is to stop
-// (endIfStopped), and the guest by a pending signal it would never take, not
-// having registered for signals (unregisteredEnd). The host calls fd_read,
-// fd_write, poll_oneoff and the proc_ ones call it first; a blocking call
-// looks again when it begins and ends.
 func (w *WasiStubs) endUnregistered() {
 	w.endIfStopped()
 	w.sig.mu.Lock()
@@ -22244,9 +19431,6 @@ func (w *WasiStubs) Proc_terminate64(m *Module, sig int32) {
 	w.Proc_terminate(m, sig)
 }
 
-// detachSignals ends signal delivery to this instance: nothing may touch the
-// guest's memory once it is being torn down, and once it has returned
-// nothing does (raiseSignalFlag).
 func (w *WasiStubs) detachSignals() {
 	s := &w.sig
 	s.flagMu.Lock()
@@ -22262,13 +19446,6 @@ func (w *WasiStubs) detachSignals() {
 	s.detached = true
 }
 
-// readStream reads from a stream whose read can block, as the guest asked
-// for it: a non-blocking descriptor (O_NONBLOCK) reports EAGAIN when no
-// input is there, a blocking one waits and reports EINTR when a signal is
-// posted to the guest meanwhile. A stream of the entry's own that the Go
-// runtime polls is read by readPolledStream, any other descriptor of the
-// host's that poll(2) waits for by readHostStream, any other stream by
-// readThroughReader.
 func (w *WasiStubs) readStream(m *Module, call string, op *wasiOpen, src io.Reader, bufs [][]byte) (uint64, int32) {
 	switch {
 	case w.netpolled(op, src):
@@ -22279,23 +19456,6 @@ func (w *WasiStubs) readStream(m *Module, call string, op *wasiOpen, src io.Read
 	return w.readThroughReader(m, call, op, src, bufs, op.nonblocking())
 }
 
-// readThroughReader reads src, the stream behind the entry op, as the guest
-// asked for it: what its reader r keeps, or else a Read r is asked for. A
-// descriptor of the host's whose open file description is in non-blocking
-// mode, which r does not read, is read with one readv(2) instead (readNow)
-// once a Read r has in progress ends (directFile), and waited for in
-// poll(2), whose wait for a FIFO does
-// not end at the close of its last writer where poll(2) does not report the
-// end of its input (hostPollReportsFIFOEnd). A non-blocking read
-// (nonblocking) reports EAGAIN when there is nothing, which the Read r is
-// asked for, or the input poll(2) finds, ends the wait of a poll for; a
-// blocking one waits for it, and a signal posted to the guest meanwhile
-// ends the wait with EINTR. What there is when the signal ends the wait is
-// read all the same, as read(2) returns the input there to a process with a
-// signal pending; a Read that returns later keeps its input for the next
-// read. The wait holds no turn: the reads it wakes each take what there is,
-// and one that finds nothing waits again. The mode is asked again each
-// time, since whoever shares the description can change it.
 func (w *WasiStubs) readThroughReader(m *Module, call string, op *wasiOpen, src io.Reader, bufs [][]byte, nonblocking bool) (uint64, int32) {
 	r := w.inputReader(op, src)
 
@@ -22340,11 +19500,6 @@ func (w *WasiStubs) readThroughReader(m *Module, call string, op *wasiOpen, src 
 	}
 }
 
-// directFile returns the reader's stream when it is read and waited for
-// without the reader (nonblockingFile) and the reader has no Read in
-// progress and keeps nothing: a Read asked for in blocking mode can be
-// waiting in the kernel still and take the input that comes first, and the
-// reads take what it read first.
 func (r *streamReader) directFile() (*os.File, bool) {
 	if r.busy() {
 		return nil, false
@@ -22352,11 +19507,6 @@ func (r *streamReader) directFile() (*os.File, bool) {
 	return r.nonblockingFile()
 }
 
-// nonblockingFile returns the reader's stream when it is a descriptor of
-// the host's whose open file description is in non-blocking mode, in which
-// the reader's Read would not wait for input and report EAGAIN, neither
-// input nor its end. Not for a file that cannot be asked (closed), whose
-// Read reports the closing.
 func (r *streamReader) nonblockingFile() (*os.File, bool) {
 	file, isFile := r.hostFile()
 	if !isFile {
@@ -22367,18 +19517,11 @@ func (r *streamReader) nonblockingFile() (*os.File, bool) {
 	return file, !mayBlock
 }
 
-// hostFile returns the reader's stream when it is a descriptor of the
-// host's that poll(2) can be asked about: not where the host has none.
 func (r *streamReader) hostFile() (*os.File, bool) {
 	file, isFile := r.src.(*os.File)
 	return file, isFile && hostPolls
 }
 
-// inputReader returns the reader of src, the stream behind the entry op
-// that poll(2) does not wait for (readStream): the family's for the
-// instance's stdin, which every instance of the family reads from
-// (familyStreams), the entry's own for any other stream, which every slot
-// of the entry reads from, made on first use.
 func (w *WasiStubs) inputReader(op *wasiOpen, src io.Reader) *streamReader {
 	if op.stdio == 1 {
 		w.mu.Lock()
@@ -22393,13 +19536,6 @@ func (w *WasiStubs) inputReader(op *wasiOpen, src io.Reader) *streamReader {
 	return op.reader
 }
 
-// readPolledStream reads src, a stream of the entry op that the Go runtime
-// polls (netpolled), as the guest asked for it. A non-blocking read is one
-// readv(2) (readNow); of a standard stream of the embedder's, which can
-// change the mode of its description, it is readEmbedderNow's, which asks
-// the mode first. A blocking one waits in the poller of the Go runtime
-// (readInterruptibly); the input there when a signal ends the wait is read
-// all the same, as read(2) returns it to a process with a signal pending.
 func (w *WasiStubs) readPolledStream(m *Module, call string, op *wasiOpen, src deadlineReader, bufs [][]byte) (uint64, int32) {
 	conn := src.(syscall.Conn)
 	now := func() (uint64, int32) {
@@ -22427,9 +19563,6 @@ func (w *WasiStubs) readPolledStream(m *Module, call string, op *wasiOpen, src d
 	return got, errno
 }
 
-// readNow reads src, the stream behind the entry op, once with readv(2) in
-// its Control (tryStream), which does not wait in a descriptor in
-// non-blocking mode: EAGAIN when there is nothing.
 func (w *WasiStubs) readNow(call string, op *wasiOpen, src syscall.Conn, bufs [][]byte) (uint64, int32) {
 	n, again, errno := w.tryStream(call, src, func(fd uintptr) (int, bool, error) { return readvRaw(fd, bufs) })
 	if n > 0 {
@@ -22441,13 +19574,6 @@ func (w *WasiStubs) readNow(call string, op *wasiOpen, src syscall.Conn, bufs []
 	return uint64(n), errno
 }
 
-// readEmbedderNow is a read that does not wait of src, a standard stream of
-// the embedder's that the Go runtime polls and the stream behind the entry
-// op. The mode of its description is asked first, since the embedder can
-// change it: one in non-blocking mode is one readv(2), one in blocking mode
-// is read as readHostAttempt reads, by the holder of the turn at its input
-// once poll(2) has found input there, and is EAGAIN while another holds
-// the turn. EAGAIN when there is nothing.
 func (w *WasiStubs) readEmbedderNow(m *Module, call string, op *wasiOpen, src syscall.Conn, bufs [][]byte) (uint64, int32) {
 	mayBlock := false
 	k, again, errno := w.tryStream(call, src, func(fd uintptr) (int, bool, error) {
@@ -22472,19 +19598,6 @@ func (w *WasiStubs) readEmbedderNow(m *Module, call string, op *wasiOpen, src sy
 	return n, errno
 }
 
-// readHostStream reads src, a descriptor of the host's that poll(2) waits
-// for (inputPolled) and the stream behind the entry op, as the guest asked
-// for it: once (readHostAttempt), the input a command left of it first
-// (giveAhead). A non-blocking read (nonblocking) reports EAGAIN when there
-// is none, or another reader holds the turn at the input (as writeHostOnce
-// does); a blocking one waits in poll(2) for input, and a signal posted
-// to the guest meanwhile ends the wait with EINTR. The input there when the
-// signal ends the wait is read all the same, as read(2) returns it to a
-// process with a signal pending. The wait holds no turn: the readers it
-// wakes each try again, and one that finds nothing waits again, as the
-// readers of a Linux pipe do (fs/pipe.c, anon_pipe_read). A wait that
-// found input is followed by the read without another look when no read
-// of the entry has taken any since the wait began (readHostAttempt).
 func (w *WasiStubs) readHostStream(m *Module, call string, op *wasiOpen, src syscall.Conn, bufs [][]byte, nonblocking bool) (uint64, int32) {
 	set := []hostWaitFD{{stream: src, want: hostWantInput, op: op}}
 	found, reads := false, uint64(0)
@@ -22528,21 +19641,6 @@ func (w *WasiStubs) readHostStream(m *Module, call string, op *wasiOpen, src sys
 	}
 }
 
-// readHostAttempt reads src, the stream behind the entry op, once without
-// waiting (tryStream), and reports again when there is nothing. It reads
-// as the holder of the turn at the input, whatever the mode of the
-// description: a socket without waiting (MSG_DONTWAIT), anything else with
-// one readv(2) once poll(2) has found input there. The readers poll(2) woke
-// together thus do not both read the input one of them found, which in
-// blocking mode would leave the other waiting in readv(2), as the readers
-// of a Linux pipe hold its mutex while they look and copy (fs/pipe.c). The
-// look is left out when the caller's wait found input (found) and no read
-// of the entry has taken any since it began (the entry's inputReads, which
-// were reads then): that input is still there. A process outside the
-// runtime that shares the descriptor can still take the input in between.
-// wait says whether the turn is waited for (awaitTurn) or taken only when
-// it is free; tried is false when it was not taken — a signal is to be
-// reported, or it was not free — and nothing was read.
 func (w *WasiStubs) readHostAttempt(m *Module, call string, op *wasiOpen, src syscall.Conn, bufs [][]byte, wait, found bool, reads uint64) (n uint64, again bool, errno int32, tried bool) {
 	turn := op.inputTurn()
 	if wait {
@@ -22584,25 +19682,14 @@ func (w *WasiStubs) readHostAttempt(m *Module, call string, op *wasiOpen, src sy
 	return uint64(k), again, errno, true
 }
 
-// awaitOutputTurn takes the turn at op's output for a blocking write of the
-// guest's (awaitTurn).
 func (w *WasiStubs) awaitOutputTurn(m *Module, op *wasiOpen) bool {
 	return w.awaitTurn(m, op.outputTurn())
 }
 
-// awaitInputTurn takes the turn at op's input for a blocking call of the
-// guest's (awaitTurn).
 func (w *WasiStubs) awaitInputTurn(m *Module, op *wasiOpen) bool {
 	return w.awaitTurn(m, op.inputTurn())
 }
 
-// awaitTurn takes turn for a blocking call of the guest's. It reports false
-// when the call is to report a signal posted to the guest meanwhile: the
-// call is then to be reported as EINTR, and the turn is not held. A signal
-// another blocking call reports leaves the wait on. A call that terminate
-// unwinds does not keep the turn. A turn that is free is taken without
-// waiting, whatever signal is posted: the call that has it then does what
-// does not wait, as a system call does for a process with a signal pending.
 func (w *WasiStubs) awaitTurn(m *Module, turn chan struct{}) bool {
 	select {
 	case turn <- struct{}{}:
@@ -22628,12 +19715,6 @@ func (w *WasiStubs) awaitTurn(m *Module, turn chan struct{}) bool {
 	}
 }
 
-// readInterruptibly is readVec for a stream whose read can block and that
-// the Go runtime polls (readPolledStream): a signal posted while the read
-// waits — for its turn at the stream, or for input — ends it, with EINTR
-// when that happened before any byte arrived, and so does input a command
-// leaves meanwhile (giveAhead), which the read then returns. The read is
-// one, as readv(2)'s.
 func (w *WasiStubs) readInterruptibly(m *Module, call string, op *wasiOpen, src deadlineReader, bufs [][]byte) (uint64, int32) {
 	if !w.awaitInputTurn(m, op) {
 		return 0, _wasiEINTR
@@ -22651,11 +19732,7 @@ func (w *WasiStubs) readInterruptibly(m *Module, call string, op *wasiOpen, src 
 		if n, errno, served := w.takeAhead(call, op, bufs); served {
 			return n, errno
 		}
-		// wake sets a deadline, which must not outlive the attempt. A stream
-		// closed meanwhile refuses it, as it may have refused wake's: the
-		// closing is what the read failed of. Input a command leaves while
-		// the read waits sets one as well (watchAhead), which the read
-		// clears once that can no longer happen.
+
 		var wakeErr, aheadErr error
 		aheadWoken := false
 		if op.watchAhead(func() { aheadWoken, aheadErr = true, src.SetReadDeadline(time.Now()) }) {
@@ -22697,10 +19774,8 @@ func (w *WasiStubs) readInterruptibly(m *Module, call string, op *wasiOpen, src 
 	}
 }
 
-// wasiFdflagNonblock is the O_NONBLOCK bit of the fdflags (fd_fdstat_set_flags).
 const wasiFdflagNonblock int32 = 0x4
 
-// nonblocking reports whether the guest has set O_NONBLOCK on the entry.
 func (op *wasiOpen) nonblocking() bool {
 	op.mu.Lock()
 	defer op.mu.Unlock()

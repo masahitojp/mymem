@@ -1,10 +1,6 @@
-// The host's monotonic clock is read through the Go runtime by a
-// //go:linkname, which the declarations of wasip1_native.go spliced into
-// the generated output do not keep: this file is emitted as it is.
-
 package base
 
-import _ "unsafe" // for go:linkname
+import _ "unsafe"
 
 // HostMonotonicClock returns a reader, for WASIConfig.MonotonicClock, of
 // the clock the Go runtime's timers count (runtime.nanotime), in
@@ -25,9 +21,5 @@ func HostMonotonicClock() func() uint64 {
 	return func() uint64 { return uint64(runtimeNanotime()) }
 }
 
-// runtimeNanotime is the Go runtime's reading of the clock its timers
-// count, which package time keeps to itself (a time.Time carries it only as
-// an offset from the start of the process).
-//
 //go:linkname runtimeNanotime runtime.nanotime
 func runtimeNanotime() int64

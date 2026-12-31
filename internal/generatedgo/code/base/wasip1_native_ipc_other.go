@@ -4,11 +4,6 @@ package base
 
 import "errors"
 
-// The System V IPC of HostIPC where the runtime does not reach the host's
-// (a system other than Linux and darwin, or an architecture of Linux whose
-// structures are not the guest's): every call fails with
-// errors.ErrUnsupported.
-
 func (hostIPC) Get(kind IPCKind, key int32, arg uint64, flags int32) (int32, error) {
 	return -1, errors.ErrUnsupported
 }

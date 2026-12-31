@@ -4,7 +4,6 @@ package base
 
 import "syscall"
 
-// The numbers of recvmsg(2), sendmsg(2), connect(2) and getsockopt(2).
 const (
 	hostSysRecvmsg    = syscall.SYS_RECVMSG
 	hostSysSendmsg    = syscall.SYS_SENDMSG

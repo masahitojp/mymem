@@ -1,0 +1,662 @@
+--- a/internal/codegen/emit_memops.go
++++ b/internal/codegen/emit_memops.go
+@@ -13,6 +13,9 @@
+ // emit_memops.go renders wasm linear-memory load/store ops as an
+ // inline `unsafe.Pointer` expression instead of a per-access helper
+ // CALL.
++//
++// The unchecked intrinsic-only rationale below applies to other backends.
++// Pure memory32 uses checked effective addresses (see Bounds check).
+ //
+ // Background: the Go wasm linker rejects any function whose internal
+ // PC counter reaches 65536 with "function too big: %s exceeds 65536
+@@ -143,7 +146,20 @@
+ // per-call refresh statements.
+ func (em *ssaEmitter) unsafeDerefExpr(spec memOpSpec, baseExpr ast.Expr, offset uint64, baseVal *ssa.Value) ast.Expr {
+ 	castFn := &ast.ParenExpr{X: &ast.StarExpr{X: newID(spec.elemType)}}
+-	cast := &ast.CallExpr{Fun: castFn, Args: []ast.Expr{em.memPtrExpr(baseExpr, offset, baseVal)}}
++	var ptr ast.Expr
++	if em.t != nil && em.t.pureMemory32() {
++		em.useImport("unsafe")
++		em.useHelper("memoryEA")
++		addr := ast.Expr(&ast.CallExpr{Fun: newID("uint64"), Args: []ast.Expr{&ast.CallExpr{Fun: newID("uint32"), Args: []ast.Expr{baseExpr}}}})
++		if c := ssaConstBase(baseVal); c != nil {
++			addr = uintLit(uint64(uint32(c.AuxInt)))
++		}
++		ea := &ast.CallExpr{Fun: em.helperRef("memoryEA"), Args: []ast.Expr{newID("m"), addr, uintLit(offset), uintLit(spec.accessWidth())}}
++		ptr = &ast.CallExpr{Fun: &ast.SelectorExpr{X: newID("unsafe"), Sel: newID("Add")}, Args: []ast.Expr{em.memBasePtrExpr(), ea}}
++	} else {
++		ptr = em.memPtrExpr(baseExpr, offset, baseVal)
++	}
++	cast := &ast.CallExpr{Fun: castFn, Args: []ast.Expr{ptr}}
+ 	return &ast.StarExpr{X: cast}
+ }
+ 
+@@ -384,6 +400,22 @@
+ 	elemType   string
+ 	outerCast  string
+ 	valSrcType string
++}
++
++// accessWidth is the byte width of the typed dereference, before extension.
++func (spec memOpSpec) accessWidth() uint64 {
++	switch spec.elemType {
++	case "uint8", "int8":
++		return 1
++	case "uint16", "int16":
++		return 2
++	case "uint32", "int32", "float32":
++		return 4
++	case "uint64", "int64", "float64":
++		return 8
++	default:
++		panic("unsupported memory access type: " + spec.elemType)
++	}
+ }
+ 
+ // loadSpec returns the access spec for an OpLoad* value.
+@@ -736,7 +768,15 @@
+ 	if err != nil {
+ 		return nil, false, err
+ 	}
+-	added := em.memPtrExpr(baseExpr, offU, v.Args[0])
++	var added ast.Expr
++	if em.t != nil && em.t.pureMemory32() {
++		em.useImport("unsafe")
++		em.useHelper("atomicEA")
++		ea := &ast.CallExpr{Fun: em.helperRef("atomicEA"), Args: []ast.Expr{newID("m"), baseExpr, goConstI32(int32(offU)), uintLit((memOpSpec{elemType: spec.elemType}).accessWidth())}}
++		added = &ast.CallExpr{Fun: &ast.SelectorExpr{X: newID("unsafe"), Sel: newID("Add")}, Args: []ast.Expr{em.memBasePtrExpr(), ea}}
++	} else {
++		added = em.memPtrExpr(baseExpr, offU, v.Args[0])
++	}
+ 	if spec.rmw != "" {
+ 		expr, err := em.emitAtomicRmw(v, spec, added, emitExpr)
+ 		return expr, err == nil, err
+--- a/internal/codegen/helpers/helpers.go
++++ b/internal/codegen/helpers/helpers.go
+@@ -46,7 +46,8 @@
+ 	// is the only thing growth moves.
+ 	memSize *atomic.Uint64
+ 	// memShared records that the memory was declared shared (threads).
+-	memShared bool
++	memShared         bool
++	prepareMemoryGrow func(uint64, uint64) error
+ 	// dataSegs holds passive data segments by original index (nil = active
+ 	// or dropped); memory.init copies out of them, data.drop nils them.
+ 	dataSegs [][]byte
+@@ -147,13 +148,13 @@
+ func wasm_trap_unreachable() { panic("wasm: unreachable") }
+ 
+ //go:noinline
+-func wasm_trap_memfill_oob() { panic(memoryOutOfBounds{}) }
+-
+-//go:noinline
+-func wasm_trap_memcopy_oob() { panic(memoryOutOfBounds{}) }
+-
+-//go:noinline
+-func wasm_trap_meminit_oob() { panic(memoryOutOfBounds{}) }
++func wasm_trap_memfill_oob() { panic("wasm: memory.fill out of bounds") }
++
++//go:noinline
++func wasm_trap_memcopy_oob() { panic("wasm: memory.copy out of bounds") }
++
++//go:noinline
++func wasm_trap_meminit_oob() { panic("wasm: memory.init out of bounds") }
+ 
+ // memoryOutOfBounds is the trap value of every out-of-bounds linear-memory
+ // access: a wasm32 access faulting in its guard reservation, a memory64
+@@ -1027,6 +1028,9 @@
+ 		if want > uint64(len(m.memory)) {
+ 			return -1
+ 		}
++		if m.prepareMemoryGrow != nil && m.prepareMemoryGrow(cur, want) != nil {
++			return -1
++		}
+ 		m.memSize.Store(want)
+ 		return prev
+ 	}
+@@ -1101,7 +1105,8 @@
+ func accessMemory(m *Module, f func(mem []byte)) {
+ 	m.memMu.Lock()
+ 	defer m.memMu.Unlock()
+-	f(m.memory)
++	bound := memBound(m)
++	f(m.memory[:bound:bound])
+ }
+ 
+ // ----- Integer unary helpers ----------------------------------------------
+@@ -1360,14 +1365,14 @@
+ //go:noinline
+ func memoryInit(m *Module, seg int, dst int32, src int32, n int32) {
+ 	data := m.dataSegs[seg]
++	if uint64(uint32(src))+uint64(uint32(n)) > uint64(len(data)) ||
++		uint64(uint32(dst))+uint64(uint32(n)) > m.memSize.Load() {
++		wasm_trap_meminit_oob()
++	}
+ 	if n == 0 {
+ 		return
+ 	}
+-	if data == nil ||
+-		uint64(uint32(src))+uint64(uint32(n)) > uint64(len(data)) ||
+-		uint64(uint32(dst))+uint64(uint32(n)) > m.memSize.Load() {
+-		wasm_trap_meminit_oob()
+-	}
++
+ 	// Record where the data segments land. The END of that region is where BSS
+ 	// begins, and an embedding sharing an initialized memory image has to know
+ 	// it: the image may carry the data segments (identical everywhere) but must
+@@ -1426,13 +1431,14 @@
+ }
+ 
+ func memoryFill(m *Module, dst int32, val int32, n int32) {
+-	if n == 0 {
+-		return
+-	}
+ 	end := uint64(uint32(dst)) + uint64(uint32(n))
+ 	if end > m.memSize.Load() {
+ 		wasm_trap_memfill_oob()
+ 	}
++	if n == 0 {
++		return
++	}
++
+ 	b := m.memory[uint32(dst):uint32(end)]
+ 	v := byte(val)
+ 	// Run the rare non-zero fill at memmove speed by seeding one byte and
+@@ -1448,14 +1454,15 @@
+ }
+ 
+ func memoryCopy(m *Module, dst int32, src int32, n int32) {
+-	if n == 0 {
+-		return
+-	}
+ 	srcEnd := uint64(uint32(src)) + uint64(uint32(n))
+ 	dstEnd := uint64(uint32(dst)) + uint64(uint32(n))
+ 	if size := m.memSize.Load(); srcEnd > size || dstEnd > size {
+ 		wasm_trap_memcopy_oob()
+ 	}
++	if n == 0 {
++		return
++	}
++
+ 	copy(m.memory[uint32(dst):uint32(dstEnd)], m.memory[uint32(src):uint32(srcEnd)])
+ }
+ 
+@@ -1470,7 +1477,7 @@
+ // which is every architecture wasm2go targets.
+ 
+ //go:noinline
+-func wasm_trap_atomic_oob() { panic(memoryOutOfBounds{}) }
++func wasm_trap_atomic_oob() { panic("wasm: atomic access out of bounds") }
+ 
+ //go:noinline
+ func wasm_trap_atomic_unaligned() { panic("wasm: unaligned atomic access") }
+@@ -1478,6 +1485,21 @@
+ //go:noinline
+ func wasm_trap_atomic_wait_forever() {
+ 	panic("wasm: blocking atomic wait with no other agents (wasi-threads not enabled)")
++}
++
++// memoryEA is the shared non-wrapping logical-bound rule. Subtractions make
++// both additions safe. This rule is used by the pure memory32 lowering.
++func memoryInBounds(m *Module, addr, offset, size uint64) bool {
++	bound := m.memSize.Load()
++	return addr <= bound && offset <= bound-addr && size <= bound-addr-offset
++}
++
++//go:noinline
++func memoryEA(m *Module, addr, offset, size uint64) uint64 {
++	if !memoryInBounds(m, addr, offset, size) {
++		panic("wasm: memory access out of bounds")
++	}
++	return addr + offset
+ }
+ 
+ // atomicEA bounds- and alignment-checks an atomic access and returns the
+@@ -1495,7 +1517,7 @@
+ 	// declared maximum from the start, so only memSize says how much of it
+ 	// the guest may touch — and reading it atomically is what keeps growth
+ 	// race-free without a lock on this path.
+-	if ea+size > m.memSize.Load() {
++	if !memoryInBounds(m, uint64(uint32(addr)), uint64(uint32(offset)), size) {
+ 		wasm_trap_atomic_oob()
+ 	}
+ 	if ea&(size-1) != 0 {
+@@ -2490,7 +2512,16 @@
+ 	// (test262 asserts lapse >= timeout), so a timer that fires at exactly the
+ 	// requested nanosecond can look EARLY once both ends truncate. Late by a
+ 	// millisecond is spec-legal; early is not.
+-	timer := time.NewTimer(time.Duration(timeout) + time.Millisecond)
++	// Saturate the clock-granularity allowance at Go's positive duration
++	// limit. A requested positive timeout must never wrap into an expired timer.
++	const maxWait = time.Duration(1<<63 - 1)
++	duration := time.Duration(timeout)
++	if duration > maxWait-time.Millisecond {
++		duration = maxWait
++	} else {
++		duration += time.Millisecond
++	}
++	timer := time.NewTimer(duration)
+ 	defer timer.Stop()
+ 	select {
+ 	case <-ch:
+@@ -2857,9 +2888,26 @@
+ // threadPool stays deliberately small: a TID counter, a WaitGroup so a host
+ // can await quiescence, and the wait/notify parking lot — whose map is only
+ // allocated if an agent actually blocks.
++//
++// memBound returns the guest-visible logical memory size in bytes.
++func memBound(m *Module) uint64 { return m.memSize.Load() }
++
++// forceContendedAtomics is used by deterministic host-side Wait fixtures.
++func forceContendedAtomics(m *Module) {
++	if m.threads == nil {
++		m.threads = &threadPool{}
++	}
++	if m.threads.nextTID.Load() == 0 {
++		m.threads.nextTID.Store(1)
++	}
++}
++
+ type threadPool struct {
+ 	nextTID atomic.Int32
+ 	wg      sync.WaitGroup
++
++	trapMu sync.Mutex
++	trap   any
+ 
+ 	parkMu sync.Mutex
+ 	parked map[uint64][]chan struct{}
+@@ -2885,6 +2932,17 @@
+ // ended with end, the panic value its threads unwind with: every parked
+ // waiter is released, and a wait that is released or begins from then on
+ // panics with end. The first end is the one.
++// WaitThreads joins all launched agents and returns the first worker panic.
++// Call only after the root has stopped launching workers. Retaining the panic
++// makes repeated joins observe failure rather than turn it into success.
++// This is cooperative quiescence, not forced cancellation of other agents.
++func (p *threadPool) WaitThreads() any {
++	p.wg.Wait()
++	p.trapMu.Lock()
++	defer p.trapMu.Unlock()
++	return p.trap
++}
++
+ func (p *threadPool) stop(end any) {
+ 	p.parkMu.Lock()
+ 	defer p.parkMu.Unlock()
+@@ -2960,7 +3018,21 @@
+ //
+ //go:noinline
+ func threadLaunch(m *Module, body func(child *Module, tid int32)) int32 {
+-	tid := m.threads.nextTID.Add(1)
++	// wasi.thread-spawn reserves zero and the upper three ID bits. Reject
++	// exhaustion before adding a worker or starting it; failed spawn must
++	// not race the guest's allocation cleanup. Never recycle IDs or reset
++	// the contention marker after workers finish.
++	var tid int32
++	for {
++		previous := m.threads.nextTID.Load()
++		if previous < 0 || previous >= (1<<29)-1 {
++			return -1
++		}
++		tid = previous + 1
++		if m.threads.nextTID.CompareAndSwap(previous, tid) {
++			break
++		}
++	}
+ 	m.threads.wg.Add(1)
+ 	// The agent runs on a struct COPY: same memory (the slice header is
+ 	// immutable for a shared memory), same pointered shared state
+@@ -2989,14 +3061,11 @@
+ 					return
+ 				}
+ 				r = memoryAccessTrap(child, r)
+-				println("wasm2go: wasi thread", tid, "trapped:")
+-				switch v := r.(type) {
+-				case error:
+-					println("  ", v.Error())
+-				case string:
+-					println("  ", v)
++				m.threads.trapMu.Lock()
++				if m.threads.trap == nil {
++					m.threads.trap = r
+ 				}
+-				panic(r)
++				m.threads.trapMu.Unlock()
+ 			}
+ 		}()
+ 		body(child, tid)
+@@ -3177,7 +3246,7 @@
+ 	// Same shape as atomicEA, minus the alignment trap: SIMD memory access
+ 	// is alignment-hint-only, never trapping on misalignment.
+ 	ea := uint64(uint32(addr)) + uint64(uint32(offset))
+-	if ea+size > m.memSize.Load() {
++	if !memoryInBounds(m, uint64(uint32(addr)), uint64(uint32(offset)), size) {
+ 		wasm_trap_simd_oob()
+ 	}
+ 	return ea
+--- /dev/null
++++ b/internal/codegen/helpers/simd_relaxed.go
+@@ -0,0 +1,12 @@
++package helpers
++
++import "math"
++
++// Relaxed SIMD permits either fused or separately rounded multiply/add.
++// Choose the fused projection consistently for both lanes on every platform.
++func simd_f64x2_relaxed_madd(a, b, c [2]uint64) (r [2]uint64) {
++ for i := range r {
++  r[i] = math.Float64bits(math.FMA(math.Float64frombits(a[i]), math.Float64frombits(b[i]), math.Float64frombits(c[i])))
++ }
++ return
++}
+--- /dev/null
++++ b/internal/codegen/memory_store_order_test.go
+@@ -0,0 +1,65 @@
++package codegen
++
++import (
++	"github.com/goccy/wasm2go/internal/ssa"
++	"github.com/goccy/wasm2go/internal/ssa/pass"
++	"github.com/goccy/wasm2go/internal/wasm"
++	"testing"
++)
++
++func TestPureMemory32RetainsIndividualStores(t *testing.T) {
++	f := &ssa.Func{}
++	b := &ssa.Block{Kind: ssa.BlockPlain}
++	f.Blocks = []*ssa.Block{b}
++	next := ssa.ValueID(0)
++	value := func(op ssa.Op, typ ssa.Type, args ...*ssa.Value) *ssa.Value {
++		next++
++		v := &ssa.Value{ID: next, Op: op, Type: typ, Args: args, Block: b}
++		b.Values = append(b.Values, v)
++		return v
++	}
++	root := value(ssa.OpParam, ssa.TypeI32)
++	w := value(ssa.OpParam, ssa.TypeV128)
++	bits := value(ssa.OpSimdCall, ssa.TypeI64, w)
++	bits.Aux = "simd_f16x4_cvt_bits"
++	c32 := value(ssa.OpConst64, ssa.TypeI64)
++	c32.AuxInt = 32
++	c16 := value(ssa.OpConst32, ssa.TypeI32)
++	c16.AuxInt = 16
++	stores := []*ssa.Value{}
++	for lane := 0; lane < 4; lane++ {
++		word := bits
++		if lane >= 2 {
++			word = value(ssa.OpShrU64, ssa.TypeI64, word, c32)
++		}
++		part := value(ssa.OpTrunc64To32, ssa.TypeI32, word)
++		if lane%2 != 0 {
++			part = value(ssa.OpShrU32, ssa.TypeI32, part, c16)
++		}
++		store := value(ssa.OpStore16, ssa.TypeMem, root, part)
++		store.AuxInt = int64(lane * 2)
++		stores = append(stores, store)
++	}
++	translator := &translator{mod: &wasm.Module{}, opts: Options{PureOnly: true}}
++	if translator.mergeF16Stores(f) {
++		t.Fatal("pure memory32 merged stores that can partially write before trapping")
++	}
++	for lane, store := range stores {
++		if store.Op != ssa.OpStore16 || store.AuxInt != int64(lane*2) {
++			t.Fatal("original store order/width/offset changed")
++		}
++	}
++	// Positive control: this is a real merging opportunity, not an inert fixture.
++	if !pass.MergeF16Stores(f) {
++		t.Fatal("fixture did not exercise the store merge")
++	}
++	count := 0
++	for _, v := range b.Values {
++		if v.Op == ssa.OpStore64 {
++			count++
++		}
++	}
++	if count != 1 {
++		t.Fatal("unchecked positive control did not merge four stores into one")
++	}
++}
+--- /dev/null
++++ b/internal/codegen/memory_width_test.go
+@@ -0,0 +1,11 @@
++package codegen
++
++import "testing"
++
++func TestMemoryAccessWidths(t *testing.T) {
++	for typ, want := range map[string]uint64{"uint8": 1, "int8": 1, "uint16": 2, "int16": 2, "uint32": 4, "int32": 4, "float32": 4, "uint64": 8, "int64": 8, "float64": 8} {
++		if got := (memOpSpec{elemType: typ}).accessWidth(); got != want {
++			t.Fatalf("%s: %d != %d", typ, got, want)
++		}
++	}
++}
+--- /dev/null
++++ b/internal/codegen/mymem_imports.go
+@@ -0,0 +1,4 @@
++package codegen
++// Type witnesses for reflection by the translator only.
++func (*WasiStubs) Mysql_command_gate(*Module, int32, int32, int32) int32 { panic("type witness only") }
++func (*WasiStubs) Mysql_fd_lock_process(*Module, int32, int32, int32) int32 { panic("type witness only") }
+--- a/internal/codegen/simd_files.go
++++ b/internal/codegen/simd_files.go
+@@ -16,6 +16,9 @@
+ // simd_scalar.go is tagged out there, since keeping generated Go small is
+ // the whole point of the asm backend. amd64 compiles the full set, which a
+ // CPU without AVX runs. tools/gen-simd-asm regenerates all of them.
++
++//go:embed helpers/simd_relaxed.go
++var simdRelaxedSrc string
+ 
+ //go:embed helpers/simd_scalar.go
+ var simdScalarSrc string
+@@ -108,6 +111,7 @@
+ 	asmFile("simd_asm_arm64.s", simdAsmArm64Src)
+ 	asmFile("simd_asm_amd64.s", simdAsmAmd64Src)
+ 	return goFiles(map[string]string{
++		"simd_relaxed.go":           simdRelaxedSrc,
+ 		"simd_scalar.go":            simdScalarSrc,
+ 		"simd_pair.go":              simdPairSrc,
+ 		"simd_fallback.go":          simdFallbackSrc,
+--- a/internal/codegen/translate.go
++++ b/internal/codegen/translate.go
+@@ -478,6 +478,9 @@
+ 	// module has a memory so the API is uniformly available.
+ 	if len(m.MemorySpace()) > 0 {
+ 		t.helpers["accessMemory"] = true
++		for _, n := range []string{"forceContendedAtomics", "memBound", "atomicRmwAdd32At", "atomicRmwXchg32At", "atomicPtr32At", "atomicWait32At"} {
++			t.helpers[n] = true
++		}
+ 		// stopAgents ends the waits of the agents when the WASI host's
+ 		// instance ends.
+ 		t.helpers["stopAgents"] = true
+@@ -486,7 +489,6 @@
+ 		// A shared memory may have agents the host runs: more instances of
+ 		// the module on it, which the host joins to the first.
+ 		if t.memoryIsShared() {
+-			t.helpers["JoinAgent"] = true
+ 			t.helpers["WaitNotify"] = true
+ 			t.helpers["Notify"] = true
+ 			t.helpers["EndAgents"] = true
+@@ -2129,6 +2131,14 @@
+ 		// and the start_arg width follow the module's start_arg
+ 		// (threadStartArg64): an i64 linear-memory pointer is read by the
+ 		// threadSpawn_m64 helper through the threadStart64 field.
++		// Optional shared memory32 owner: prepare pages before publishing size.
++		fields = append(fields, &ast.Field{
++			Names: []*ast.Ident{newID(t.fieldName("prepareMemoryGrow"))},
++			Type: &ast.FuncType{Params: &ast.FieldList{List: []*ast.Field{
++				{Type: newID("uint64")}, {Type: newID("uint64")},
++			}}, Results: &ast.FieldList{List: []*ast.Field{{Type: newID("error")}}}},
++		})
++
+ 		threadStartField, argType := "threadStart", "int32"
+ 		if t.threadStartArg64() {
+ 			threadStartField, argType = "threadStart64", "int64"
+@@ -3272,7 +3282,7 @@
+ 		startFn := ast.Expr(t.funcRef(start))
+ 		call := append([]ast.Stmt{
+ 			&ast.ExprStmt{X: t.callFunc(start, []ast.Expr{newID("m"), newID("tid"), newID("arg")})},
+-		}, t.trapUncaught(start)...)
++		}, t.workerUncaught(start)...)
+ 		if t.opts.StepBudget {
+ 			// An agent's copy of the module starts without the slice of
+ 			// steps the spawning code held: it takes its own (see
+@@ -3553,6 +3563,10 @@
+ // shared (threads proposal, limits flag 0x02) — as a defined memory or an
+ // imported one. Memory-optimization passes that assume single-writer
+ // semantics must be skipped for such modules.
++func (t *translator) pureMemory32() bool { return t.opts.PureOnly && !t.mod.Memory64() }
++func (t *translator) mergeF16Stores(fn *ssa.Func) bool {
++	return !t.pureMemory32() && pass.MergeF16Stores(fn)
++}
+ func (t *translator) memoryIsShared() bool {
+ 	for _, m := range t.mod.MemorySpace() {
+ 		if m.Limits.Shared {
+@@ -3572,6 +3586,16 @@
+ 	ssaFn, err := lower.LowerFunction(t.mod, funcIdx, t.funcName(funcIdx), t.throwSet)
+ 	if err != nil {
+ 		return nil, err
++	}
++	// Scalar loads can trap even when unused. Mark before any optimizing pass.
++	if t.pureMemory32() {
++		for _, b := range ssaFn.Blocks {
++			for _, v := range b.Values {
++				if _, ok := loadSpec(v); ok {
++					v.MemoryMayTrap = true
++				}
++			}
++		}
+ 	}
+ 	insBefore := ssa.CountValues(ssaFn)
+ 	// MemOpt (redundant-load elimination + store-to-load forwarding) is
+@@ -3583,7 +3607,8 @@
+ 	// would drop that read. Disable the pass whole-module when the memory
+ 	// is shared. (Atomic ops are OpAtomicCall — MemOpt already treats them
+ 	// as barriers and never touches them.)
+-	memOptOK := !t.memoryIsShared()
++	// Without an explicit non-trapping proof, forwarding can remove a trap.
++	memOptOK := !t.memoryIsShared() && !t.pureMemory32()
+ 	// SIMD loop unrolling runs BEFORE the fixpoint so its cloned
+ 	// pointer-bump chains constant-fold and the bounds/window passes
+ 	// see the unrolled straight-line body. OPT-IN via Options.SIMDUnroll:
+@@ -3684,7 +3709,7 @@
+ 	// lines; collapse each into one 64-bit store of the packed word,
+ 	// then fuse the conversion INTO the store so both ride inside the
+ 	// fused region (no vector -> GPR-pair round trip at the boundary).
+-	if pass.MergeF16Stores(ssaFn) {
++	if t.mergeF16Stores(ssaFn) {
+ 		pass.DCE(ssaFn)
+ 	}
+ 	pass.FuseF16CvtStores(ssaFn, t.mod.Memory64())
+@@ -4853,3 +4878,15 @@
+ 		return true
+ 	})
+ }
++
++func (t *translator) workerUncaught(start uint32) []ast.Stmt {
++	stmts := t.trapUncaught(start)
++	if len(stmts) == 0 {
++		return nil
++	}
++	t.use("fmt")
++	call := stmts[0].(*ast.IfStmt).Body.List[1].(*ast.ExprStmt).X.(*ast.CallExpr)
++	call.Args[0] = &ast.CallExpr{Fun: &ast.SelectorExpr{X: newID("fmt"), Sel: newID("Sprintf")}, Args: []ast.Expr{
++		stringLit("wasi thread %d exited with uncaught wasm exception (tag=%d, val=%#x)"), newID("tid"), t.fieldRef("excTag"), &ast.IndexExpr{X: t.fieldRef("excVals"), Index: intLit(0)}}}
++	return stmts
++}
+--- a/internal/codegen/wasip1_posix_module.go
++++ b/internal/codegen/wasip1_posix_module.go
+@@ -35,6 +35,8 @@
+ 	"fd_dupfd":                   true,
+ 	"fd_filestat_ext":            true,
+ 	"fd_flock":                   true,
++	"mysql_fd_lock_process":      true,
++	"mysql_command_gate": true,
+ 	"fd_ioctl":                   true,
+ 	"fd_lock":                    true,
+ 	"fd_path":                    true,
+--- a/internal/lower/simd.go
++++ b/internal/lower/simd.go
+@@ -36,6 +36,7 @@
+ // (0x0c), i8x16.shuffle (0x0d) and the lane ops (0x15–0x22) are handled
+ // directly in handleFDOp because they carry immediates.
+ var fdSimd = map[uint32]fdSimdSpec{
++	0x107: {"simd_f64x2_relaxed_madd", []ssa.Type{simdV, simdV, simdV}, simdV},
+ 	0x0e: {"simd_i8x16_swizzle", []ssa.Type{simdV, simdV}, simdV},
+ 
+ 	0x0f: {"simd_i8x16_splat", []ssa.Type{sdI32}, simdV},
+--- /dev/null
++++ b/internal/ssa/memory_trap_test.go
+@@ -0,0 +1,14 @@
++package ssa
++
++import "testing"
++
++func TestTrappingLoadIsObservable(t *testing.T) {
++	v := &Value{Op: OpLoad32}
++	if v.HasSideEffect() {
++		t.Fatal("legacy flag-free behavior changed")
++	}
++	v.MemoryMayTrap = true
++	if !v.HasSideEffect() {
++		t.Fatal("guest trap must remain observable")
++	}
++}
+--- a/internal/ssa/op.go
++++ b/internal/ssa/op.go
+@@ -463,6 +463,9 @@
+ func (v *Value) HasSideEffect() bool {
+ 	if v == nil {
+ 		return false
++	}
++	if v.MemoryMayTrap {
++		return true
+ 	}
+ 	if v.Op == OpAtomicCall {
+ 		return true
+--- /dev/null
++++ b/internal/ssa/pass/memory_trap_test.go
+@@ -0,0 +1,17 @@
++package pass
++
++import (
++	"github.com/goccy/wasm2go/internal/ssa"
++	"testing"
++)
++
++func TestDCEKeepsTrappingLoad(t *testing.T) {
++	addr := &ssa.Value{ID: 1, Op: ssa.OpConst32, Type: ssa.TypeI32}
++	load := &ssa.Value{ID: 2, Op: ssa.OpLoad32, Type: ssa.TypeI32, Args: []*ssa.Value{addr}, MemoryMayTrap: true}
++	dead := &ssa.Value{ID: 3, Op: ssa.OpConst32, Type: ssa.TypeI32}
++	f := &ssa.Func{Blocks: []*ssa.Block{{Kind: ssa.BlockPlain, Values: []*ssa.Value{addr, load, dead}}}}
++	DCE(f)
++	if load.Op != ssa.OpLoad32 || addr.Op != ssa.OpConst32 || dead.Op != ssa.OpInvalid {
++		t.Fatal("trapping load/address must survive, ordinary dead value must not")
++	}
++}
+--- a/internal/ssa/ssa.go
++++ b/internal/ssa/ssa.go
+@@ -254,7 +254,8 @@
+ 
+ // Value is one SSA node.
+ type Value struct {
+-	ID ValueID
++	MemoryMayTrap bool
++	ID            ValueID
+ 	// Offset is where in the code section the instruction is that the value
+ 	// was made for, 0 for one that is made after the lowering.
+ 	Offset uint32
+--- a/internal/wasm/instr.go
++++ b/internal/wasm/instr.go
+@@ -232,6 +232,8 @@
+ 			return err
+ 		case sub == 0x5c || sub == 0x5d: // v128.load32_zero / load64_zero
+ 			return skipMemarg()
++		case sub == 0x107: // f64x2.relaxed_madd: three vectors, no immediate
++			return nil
+ 		case sub <= 0xff: // plain lane / arithmetic ops
+ 			return nil
+ 		}

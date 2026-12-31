@@ -17,6 +17,52 @@ import check_reachability as checker
 import fetch_tlc
 
 
+class DownloadTest(unittest.TestCase):
+    url = fetch_tlc.RELEASES + "/tags/v1.8.0"
+
+    @patch("subprocess.check_output", return_value=b"data")
+    def test_local_download_without_token(self, run):
+        with patch.dict(os.environ, clear=True):
+            self.assertEqual(fetch_tlc.download(self.url, "application/json"), b"data")
+        self.assertEqual(run.call_args.kwargs["input"], b"Accept: application/json\n")
+
+    @patch.dict(os.environ, GITHUB_TOKEN="test-secret")
+    def test_authenticated_failure_logs_only_rate_limits_and_status(self):
+        def fail(cmd, *, input, env):
+            self.assertIn(b"Authorization: Bearer test-secret\n", input)
+            self.assertNotIn("test-secret", str(cmd))
+            self.assertNotIn("GITHUB_TOKEN", env)
+            self.assertEqual(cmd[:2], ["curl", "-q"])
+            self.assertNotIn("--location-trusted", cmd)
+            Path(cmd[cmd.index("--dump-header") + 1]).write_bytes(
+                b"HTTP/2 403 Forbidden\r\nX-RateLimit-Limit: 1000\r\n"
+                b"x-ratelimit-remaining: 0\r\nx-ratelimit-reset: 1234\r\n"
+                b"Retry-After: 30\r\nAuthorization: Bearer test-secret\r\n"
+                b"Location: https://example.org/?signature=private\r\n"
+                b"x-ratelimit-used: invalid\r\n")
+            raise subprocess.CalledProcessError(22, cmd)
+
+        log = io.StringIO()
+        with patch("subprocess.check_output", side_effect=fail) as run, contextlib.redirect_stderr(log):
+            with self.assertRaises(subprocess.CalledProcessError) as err:
+                fetch_tlc.download(self.url, "application/json")
+        run.assert_called_once()
+        self.assertNotIn("test-secret", str(err.exception))
+        self.assertEqual(log.getvalue().splitlines(), [
+            "TLC HTTP 403", "X-RateLimit-Limit: 1000", "x-ratelimit-remaining: 0",
+            "x-ratelimit-reset: 1234", "Retry-After: 30"])
+
+    @patch("subprocess.check_output")
+    def test_reject_foreign_origin_and_header_injection(self, run):
+        with patch.dict(os.environ, GITHUB_TOKEN="test-secret"):
+            with self.assertRaises(ValueError):
+                fetch_tlc.download("https://example.org/", "application/json")
+        with patch.dict(os.environ, GITHUB_TOKEN="bad\nExtra: header"):
+            with self.assertRaises(ValueError):
+                fetch_tlc.download(self.url, "application/json")
+        run.assert_not_called()
+
+
 class FetchTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

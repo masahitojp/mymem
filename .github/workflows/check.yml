@@ -45,6 +45,7 @@ jobs:
       - name: Script & version sanity checks
         run: |
           bash -n scripts/build_guest.sh
+          bash -n scripts/build_wasm2go.sh
           bash -n scripts/translate_guest.sh
           python3 -m unittest discover -s scripts -p 'test_guest_*.py' -v
           python3 -m py_compile scripts/*.py guest/patches/mysql84/*.py
@@ -71,7 +72,14 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-      - name: Verify TLC 1.8.0 and check KeepDatabase
+      - name: Fetch and verify TLC 1.8.0
+        working-directory: docs/formal/keep-database
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          : "${GITHUB_TOKEN:?GitHub token required in CI}"
+          python3 -B fetch_tlc.py "$RUNNER_TEMP/tla2tools.jar"
+      - name: Check KeepDatabase
         working-directory: docs/formal/keep-database
         shell: bash
         run: |
@@ -79,7 +87,6 @@ jobs:
           export JAVA_HOME="${JAVA_HOME_11_X64:?JDK 11 is required}"
           export PATH="$JAVA_HOME/bin:$PATH"
           export TLA_JAR="$RUNNER_TEMP/tla2tools.jar"
-          python3 -B fetch_tlc.py "$TLA_JAR"
           java -version
           python3 --version
           python3 -B check_reachability.py --all

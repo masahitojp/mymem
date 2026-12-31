@@ -2,25 +2,16 @@
 
 package base
 
-// Numbers of the operating system (see "the numbers of the operating
-// system" in wasip1_native_posix.go). A family is a kind of number, and a
-// name is the one the number has in C.
-
 import "syscall"
 
-// hostNumbersFromHeaders holds the numbers of linux that package syscall
-// lacks on some architecture, by family and name, for the architectures
-// this file is built for: SIGSTKFLT, which package syscall has on each of
-// them, from it, and the others as the system's C headers define them,
-// which those architectures share.
 var hostNumbersFromHeaders = map[int32][]hostNumber{
-	1: { // errno
+	1: {
 		{"EHWPOISON", 133},
 	},
-	2: { // signal
+	2: {
 		{"SIGSTKFLT", int64(syscall.SIGSTKFLT)},
 	},
-	4: { // poll
+	4: {
 		{"POLLIN", 1},
 		{"POLLPRI", 2},
 		{"POLLOUT", 4},
@@ -32,15 +23,15 @@ var hostNumbersFromHeaders = map[int32][]hostNumber{
 		{"POLLWRNORM", 256},
 		{"POLLWRBAND", 512},
 	},
-	9: { // so
+	9: {
 		{"SO_REUSEPORT", 15},
 	},
-	10: { // ip
+	10: {
 		{"IP_BIND_ADDRESS_NO_PORT", 24},
 		{"IP_MULTICAST_ALL", 49},
 		{"IP_NODEFRAG", 22},
 	},
-	12: { // tcp
+	12: {
 		{"TCP_CC_INFO", 26},
 		{"TCP_FASTOPEN", 23},
 		{"TCP_FASTOPEN_CONNECT", 30},
@@ -52,7 +43,7 @@ var hostNumbersFromHeaders = map[int32][]hostNumber{
 		{"TCP_TX_DELAY", 37},
 		{"TCP_USER_TIMEOUT", 18},
 	},
-	14: { // ai
+	14: {
 		{"AI_PASSIVE", 1},
 		{"AI_CANONNAME", 2},
 		{"AI_NUMERICHOST", 4},
@@ -61,14 +52,14 @@ var hostNumbersFromHeaders = map[int32][]hostNumber{
 		{"AI_ADDRCONFIG", 32},
 		{"AI_NUMERICSERV", 1024},
 	},
-	15: { // ni
+	15: {
 		{"NI_NUMERICHOST", 1},
 		{"NI_NUMERICSERV", 2},
 		{"NI_NOFQDN", 4},
 		{"NI_NAMEREQD", 8},
 		{"NI_DGRAM", 16},
 	},
-	16: { // eai
+	16: {
 		{"EAI_AGAIN", -3},
 		{"EAI_BADFLAGS", -1},
 		{"EAI_FAIL", -4},
@@ -82,7 +73,7 @@ var hostNumbersFromHeaders = map[int32][]hostNumber{
 		{"EAI_NODATA", -5},
 		{"EAI_ADDRFAMILY", -9},
 	},
-	17: { // lc
+	17: {
 		{"LC_ALL", 6},
 		{"LC_COLLATE", 3},
 		{"LC_CTYPE", 0},
@@ -91,12 +82,12 @@ var hostNumbersFromHeaders = map[int32][]hostNumber{
 		{"LC_NUMERIC", 1},
 		{"LC_TIME", 2},
 	},
-	18: { // sighow
+	18: {
 		{"SIG_BLOCK", 0},
 		{"SIG_UNBLOCK", 1},
 		{"SIG_SETMASK", 2},
 	},
-	19: { // sa
+	19: {
 		{"SA_NOCLDSTOP", 1},
 		{"SA_NOCLDWAIT", 2},
 		{"SA_NODEFER", 1073741824},
@@ -105,11 +96,11 @@ var hostNumbersFromHeaders = map[int32][]hostNumber{
 		{"SA_SIGINFO", 4},
 		{"SA_ONSTACK", 134217728},
 	},
-	21: { // ioctl
+	21: {
 		{"FIONREAD", 21531},
 		{"FIONBIO", 21537},
 	},
-	22: { // langinfo
+	22: {
 		{"ABDAY_1", 131072},
 		{"ABDAY_2", 131073},
 		{"ABDAY_3", 131074},

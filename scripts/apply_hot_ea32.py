@@ -1,12 +1,8 @@
 #!/usr/bin/env python3
 """Selectively rewrite hot generated functions from base.MemoryEA to inlineable base.MemoryEA32.
 
-Using a CPU pprof profile collected from the current translated guest, this
-rewrites only the ~2-3% of call sites inside hot functions (those appearing in
-the profile) to call base.MemoryEA32 (inline cost 77 <= 80, out-of-line 2-arg
-slow path), while leaving ~97% cold call sites on cost-84 out-of-line
-base.MemoryEA so binary size and .gopclntab stay compact without requiring
--pgo flags from Go or Python consumers.
+Only addresses in profiled functions with a recognized memory32 form are
+rewritten. Keep other sites on the general helper to limit binary growth.
 """
 import argparse
 from collections import defaultdict
@@ -16,7 +12,9 @@ import subprocess
 import sys
 
 
-PAT_CAST = re.compile(r"base\.MemoryEA\(m, uint64\((uint32\([^\n]+?\))\), (\d+), (\d+)\)")
+# Only rewrite the simple unsigned memory32 alias form. Nested expressions
+# retain their existing checked address.
+PAT_CAST = re.compile(r"base\.MemoryEA\(m, v\((u\([^()\n]+\))\), (\d+), (\d+)\)")
 PAT_CONST = re.compile(r"base\.MemoryEA\(m, (\d+), (\d+), (\d+)\)")
 
 
@@ -42,6 +40,13 @@ def extract_hot_functions(repo: Path, profile: Path, nodecount: int) -> dict[str
 
 
 def apply_hot_ea32(code_dir: Path, hot_by_pkg: dict[str, set[str]]) -> tuple[int, int]:
+    # Check all packages before modifying any of them.
+    for pkg in hot_by_pkg:
+        aliases = (code_dir / pkg / f"{pkg}.go").read_text()
+        for name, typ in (("u", "uint32"), ("v", "uint64")):
+            if not re.search(rf"^[ \t]*{name}\s*=\s*{typ}\s*$", aliases, re.M):
+                raise ValueError(f"unexpected memory32 alias {name} in {pkg}")
+
     rewritten_sites = 0
     rewritten_fns = 0
     for pkg, fns in sorted(hot_by_pkg.items()):
@@ -80,6 +85,8 @@ def main() -> None:
     if not hot_by_pkg:
         raise SystemExit(f"no generated code/pN.Fn* functions found in {args.profile}")
     fns, sites = apply_hot_ea32(args.code_dir.resolve(), hot_by_pkg)
+    if not sites:
+        raise SystemExit("no hot memory32 sites matched")
     print(f"Rewrote {sites} MemoryEA call sites across {fns} hot functions in {args.code_dir}")
 
 

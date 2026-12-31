@@ -9,26 +9,10 @@ import (
 	"unsafe"
 )
 
-// The System V IPC of HostIPC where the runtime reaches the host's: the
-// calls, which are made alike on Linux and darwin. The system's file
-// (wasip1_native_ipc_linux.go, wasip1_native_ipc_darwin.go) has what is
-// its own: its structure of a kind (ipcStat, ipcHostStruct), its number of
-// a command (ipcHostCommand), and the flags of msgrcv it has not
-// (ipcMsgrcvUnsupported). The constraint names the architectures of Linux
-// there is no file for: the gcasm capture and bundle drop a file whose
-// constraint names amd64 or arm64.
-
-// shmget's SHM_HUGETLB, the guest's (Linux's).
 const ipcShmHugetlb = 0o4000
 
-// Where the guest's semid64_ds has the number of semaphores of the set
-// (sem_nsems).
 const ipcSemNsems = 64
 
-// ipcCall makes the system call call makes and returns its result. A call
-// the host process is interrupted in (EINTR) is made again, as package os
-// does (ignoringEINTR): SA_RESTART restarts none of msgsnd, msgrcv and
-// semop (signal(7)).
 func ipcCall(call func() (r, r2 uintptr, errno syscall.Errno)) (uintptr, error) {
 	for {
 		r, _, errno := call()
@@ -63,9 +47,6 @@ func (hostIPC) Get(kind IPCKind, key int32, arg uint64, flags int32) (int32, err
 	return int32(r), nil
 }
 
-// ipcCtl makes the control call of the kind with the command (the
-// guest's, ipcHostCommand) and its argument p (an address, or nil), or
-// value for a semctl whose argument is a value.
 func ipcCtl(kind IPCKind, id, num, cmd int32, p unsafe.Pointer, value uintptr) (int64, error) {
 	cmd, ok := ipcHostCommand(kind, cmd)
 	if !ok {
@@ -91,8 +72,6 @@ func ipcCtl(kind IPCKind, id, num, cmd int32, p unsafe.Pointer, value uintptr) (
 	return int64(int32(r)), nil
 }
 
-// ipcStructOf returns the first n bytes of buf for a structure of the
-// kernel's, of the kind; EFAULT when buf is shorter.
 func ipcStructOf(buf []byte, n int) ([]byte, error) {
 	if len(buf) < n {
 		return nil, syscall.EFAULT
@@ -121,8 +100,7 @@ func (hostIPC) Control(kind IPCKind, id, num, cmd int32, arg uint64, buf []byte)
 		st := ipcHostStruct(kind, guest)
 		return ipcCtl(kind, id, num, cmd, unsafe.Pointer(&st[0]), 0)
 	case kind == IPCSemaphoreSet && (cmd == ipcCmdGetAll || cmd == ipcCmdSetAll):
-		// the values of the set's semaphores, an unsigned short each, as
-		// many as the set has
+
 		st, err := ipcStat(kind, id)
 		if err != nil {
 			return -1, err
@@ -139,8 +117,7 @@ func (hostIPC) Control(kind IPCKind, id, num, cmd int32, arg uint64, buf []byte)
 		kind == IPCSharedMemory && (cmd == ipcCmdShmLock || cmd == ipcCmdShmUnlock):
 		return ipcCtl(kind, id, num, cmd, nil, 0)
 	}
-	// the commands that read or write a structure the guest has no layout
-	// of (IPC_INFO, SEM_INFO, MSG_STAT, ...)
+
 	return -1, syscall.EINVAL
 }
 

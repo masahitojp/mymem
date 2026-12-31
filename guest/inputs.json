@@ -7,9 +7,9 @@
   },
   "wasm2go": {
     "repo": "https://github.com/goccy/wasm2go",
-    "commit": "00aa9c706bd201543ed977474c4ad419be9f3809",
-    "archive_url": "https://codeload.github.com/goccy/wasm2go/tar.gz/00aa9c706bd201543ed977474c4ad419be9f3809",
-    "archive_sha256": "0f0f6efba81c3245227eca86e74455e875fd9a9ff49a4032ea893093d3023192"
+    "commit": "03c903234c63d30fce1267c73eccdcde4bf43fee",
+    "archive_url": "https://codeload.github.com/goccy/wasm2go/tar.gz/03c903234c63d30fce1267c73eccdcde4bf43fee",
+    "archive_sha256": "974c9a169a74a018ede401a5dbe01790ceb206f10aa51e0b9f4e0dfaa8f75b96"
   },
   "toolchain": {
     "go": "1.26.11",
