@@ -4,7 +4,7 @@ MAJOR = 0
 MINOR = 1
 PATCH = 0
 STAGE = "beta"
-SERIAL = 1
+SERIAL = 2
 
 _PEP440_STAGE = {
     "": "",
