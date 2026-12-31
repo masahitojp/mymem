@@ -13,7 +13,6 @@ export GOCACHE="$work/go-cache"
 export GOMODCACHE="$work/go-mod"
 
 mysql_patches="$repo/guest/patches/mysql84"
-wasm2go_patches="$repo/guest/patches/wasm2go"
 
 cd "$work"
 fetch() {
@@ -76,17 +75,7 @@ hosttools_pid=$!
 mysql_pid=$!
 
 (
-  fetch https://codeload.github.com/goccy/wasm2go/tar.gz/00aa9c706bd201543ed977474c4ad419be9f3809 converter.tar.gz 0f0f6efba81c3245227eca86e74455e875fd9a9ff49a4032ea893093d3023192
-  mkdir -p converter
-  tar -xzf converter.tar.gz --strip-components=1 -C converter
-  cd converter
-  git init -q
-  for name in imported-memory.patch relaxed-madd.patch pure-memory32.patch controlled-thread-traps.patch host-logical-memory.patch linear-memory-owner.patch helper-bridge.patch export-collision.patch zero-bulk-bounds.patch wait-timeout-range.patch thread-id-range.patch memory32-bounds-subsumption.patch; do
-    git apply --unidiff-zero "$wasm2go_patches/$name"
-  done
-  python3 "$wasm2go_patches/register-import.py" "$work/converter"
-  git apply "$wasm2go_patches/dead-catch.patch"
-  go build -mod=readonly -trimpath -buildvcs=false -p 4 -o "$work/wasm2go-fixed" ./cmd/wasm2go
+  bash "$repo/scripts/build_wasm2go.sh" "$work"
 ) >logs/converter.log 2>&1 &
 converter_pid=$!
 

@@ -1,6 +1,86 @@
-diff --git a/internal/codegen/bounds_subsumption.go b/internal/codegen/bounds_subsumption.go
-new file mode 100644
-index 0000000..db06209
+--- a/internal/codegen/emit_ssa.go
++++ b/internal/codegen/emit_ssa.go
+@@ -17,6 +17,7 @@
+ // (helper registration into translator.helpers, multi-package vs
+ // single-package qualifier choice, etc).
+ type ssaEmitter struct {
++	subsumedBounds map[ssa.ValueID]bool
+ 	// mem64: the module memory uses 64-bit addressing; memory access
+ 	// emission casts addresses to uint64 instead of uint32 and the
+ 	// size/grow/bulk helpers switch to their 64-bit variants.
+@@ -146,6 +147,10 @@
+ 	em.simdCalls = nil
+ 	em.simdConsts = nil
+ 	em.curFn = f
++	em.subsumedBounds = nil
++	if em.t != nil && em.t.pureMemory32() {
++		em.subsumedBounds = computeSubsumedBounds(f)
++	}
+ 	em.untypedInts = !funcHasSimd(f)
+ 	em.spinHeaders = spinGuardHeaders(f)
+ 	em.spinGuardEmitted = false
+--- a/internal/codegen/emit_memops.go
++++ b/internal/codegen/emit_memops.go
+@@ -85,7 +85,7 @@
+ 	// module, shared or not. wasm gives non-atomic accesses hardware-like
+ 	// coherence and the CPU keeps another agent's stores visible; only the
+ 	// explicit atomic ops (lowered to OpAtomicCall helpers) need ordering.
+-	expr := em.unsafeDerefExpr(spec, baseExpr, uint64(v.AuxInt), v.Args[0])
++	expr := em.unsafeDerefExpr(spec, baseExpr, uint64(v.AuxInt), v.Args[0], em.subsumedBounds[v.ID])
+ 	if spec.outerCast != "" {
+ 		expr = &ast.CallExpr{Fun: newID(spec.outerCast), Args: []ast.Expr{expr}}
+ 	}
+@@ -118,7 +118,7 @@
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	dst := em.unsafeDerefExpr(spec, baseExpr, uint64(v.AuxInt), v.Args[0])
++	dst := em.unsafeDerefExpr(spec, baseExpr, uint64(v.AuxInt), v.Args[0], em.subsumedBounds[v.ID])
+ 	// A full-width store writes a cell of the value's own type.
+ 	rhs := em.untypedInt(v.Args[1], valExpr)
+ 	if spec.elemType != spec.valSrcType {
+@@ -144,17 +144,35 @@
+ // before returning to the caller. The result is one shared pointer
+ // every load/store can deref without any per-function prologue or
+ // per-call refresh statements.
+-func (em *ssaEmitter) unsafeDerefExpr(spec memOpSpec, baseExpr ast.Expr, offset uint64, baseVal *ssa.Value) ast.Expr {
++func (em *ssaEmitter) unsafeDerefExpr(spec memOpSpec, baseExpr ast.Expr, offset uint64, baseVal *ssa.Value, subsumed bool) ast.Expr {
+ 	castFn := &ast.ParenExpr{X: &ast.StarExpr{X: newID(spec.elemType)}}
+ 	var ptr ast.Expr
+ 	if em.t != nil && em.t.pureMemory32() {
+ 		em.useImport("unsafe")
+-		em.useHelper("memoryEA")
+-		addr := ast.Expr(&ast.CallExpr{Fun: newID("uint64"), Args: []ast.Expr{&ast.CallExpr{Fun: newID("uint32"), Args: []ast.Expr{baseExpr}}}})
+-		if c := ssaConstBase(baseVal); c != nil {
+-			addr = uintLit(uint64(uint32(c.AuxInt)))
++		var ea ast.Expr
++		if subsumed {
++			// A dominating access proved the bound. Reuse the normal memory32
++			// address lowering so even hoisted constant bases use the ARM64
++			// literal table. Widen before adding to avoid i32 wraparound.
++			addr, off := em.memOffsetExpr(baseExpr, offset, baseVal)
++			ea = addr
++			if off != nil {
++				widen := func(x ast.Expr) ast.Expr {
++					return &ast.CallExpr{Fun: newID("uint64"), Args: []ast.Expr{x}}
++				}
++				if offset >= largeConstThreshold {
++					off = widen(off)
++				}
++				ea = &ast.BinaryExpr{X: widen(addr), Op: token.ADD, Y: off}
++			}
++		} else {
++			em.useHelper("memoryEA")
++			addr := ast.Expr(&ast.CallExpr{Fun: newID("uint64"), Args: []ast.Expr{&ast.CallExpr{Fun: newID("uint32"), Args: []ast.Expr{baseExpr}}}})
++			if c := ssaConstBase(baseVal); c != nil {
++				addr = uintLit(uint64(uint32(c.AuxInt)))
++			}
++			ea = &ast.CallExpr{Fun: em.helperRef("memoryEA"), Args: []ast.Expr{newID("m"), addr, uintLit(offset), uintLit(spec.accessWidth())}}
+ 		}
+-		ea := &ast.CallExpr{Fun: em.helperRef("memoryEA"), Args: []ast.Expr{newID("m"), addr, uintLit(offset), uintLit(spec.accessWidth())}}
+ 		ptr = &ast.CallExpr{Fun: &ast.SelectorExpr{X: newID("unsafe"), Sel: newID("Add")}, Args: []ast.Expr{em.memBasePtrExpr(), ea}}
+ 	} else {
+ 		ptr = em.memPtrExpr(baseExpr, offset, baseVal)
 --- /dev/null
 +++ b/internal/codegen/bounds_subsumption.go
 @@ -0,0 +1,365 @@
@@ -369,16 +449,14 @@ index 0000000..db06209
 +	}
 +	return subsumed
 +}
-diff --git a/internal/codegen/bounds_subsumption_test.go b/internal/codegen/bounds_subsumption_test.go
-new file mode 100644
-index 0000000..63f48ae
 --- /dev/null
 +++ b/internal/codegen/bounds_subsumption_test.go
-@@ -0,0 +1,470 @@
+@@ -0,0 +1,494 @@
 +package codegen
 +
 +import (
 +	"bytes"
++	"fmt"
 +	"go/format"
 +	"go/token"
 +	"os"
@@ -593,7 +671,7 @@ index 0000000..63f48ae
 +}
 +
 +func TestSubsumedMemOffsetExprLargeConst(t *testing.T) {
-+	tr := &translator{mod: &wasm.Module{}, opts: Options{PureOnly: true}, imports: map[string]string{}}
++	tr := &translator{mod: &wasm.Module{}, opts: Options{PureOnly: true}, helpers: map[string]bool{}, imports: map[string]string{}}
 +	em := &ssaEmitter{t: tr, memBaseHoisted: true}
 +	_, _, p := newTestSSAFunc("f", 1)
 +	spec := memOpSpec{elemType: "int32"}
@@ -845,115 +923,26 @@ index 0000000..63f48ae
 +		t.Fatalf("e2e run failed: %v\n%s", err, out)
 +	}
 +}
-diff --git a/internal/codegen/emit_memops.go b/internal/codegen/emit_memops.go
-index d9e517c..f5c2c17 100644
---- a/internal/codegen/emit_memops.go
-+++ b/internal/codegen/emit_memops.go
-@@ -73,7 +73,7 @@ func (em *ssaEmitter) emitMemLoadExpr(v *ssa.Value, emitExpr func(*ssa.Value) (a
- 	// module, shared or not. wasm gives non-atomic accesses hardware-like
- 	// coherence and the CPU keeps another agent's stores visible; only the
- 	// explicit atomic ops (lowered to OpAtomicCall helpers) need ordering.
--	expr := em.unsafeDerefExpr(spec, baseExpr, uint64(v.AuxInt), v.Args[0])
-+	expr := em.unsafeDerefExpr(spec, baseExpr, uint64(v.AuxInt), v.Args[0], em.subsumedBounds[v.ID])
- 	if spec.outerCast != "" {
- 		expr = &ast.CallExpr{Fun: newID(spec.outerCast), Args: []ast.Expr{expr}}
- 	}
-@@ -106,7 +106,7 @@ func (em *ssaEmitter) emitMemStoreStmt(v *ssa.Value, emitExpr func(*ssa.Value) (
- 	if err != nil {
- 		return nil, err
- 	}
--	dst := em.unsafeDerefExpr(spec, baseExpr, uint64(v.AuxInt), v.Args[0])
-+	dst := em.unsafeDerefExpr(spec, baseExpr, uint64(v.AuxInt), v.Args[0], em.subsumedBounds[v.ID])
- 	rhs := valExpr
- 	if spec.elemType != spec.valSrcType {
- 		rhs = &ast.CallExpr{Fun: newID(spec.elemType), Args: []ast.Expr{valExpr}}
-@@ -142,20 +142,24 @@ func (em *ssaEmitter) emitMemStoreStmt(v *ssa.Value, emitExpr func(*ssa.Value) (
- //
- // Registers "unsafe" with the translator so the generated file picks
- // up the import.
--func (em *ssaEmitter) unsafeDerefExpr(spec memOpSpec, baseExpr ast.Expr, offset uint64, baseVal *ssa.Value) ast.Expr {
-+func (em *ssaEmitter) unsafeDerefExpr(spec memOpSpec, baseExpr ast.Expr, offset uint64, baseVal *ssa.Value, subsumed bool) ast.Expr {
- 	em.useImport("unsafe")
- 	address := em.memOffsetExpr(baseExpr, offset, baseVal)
- 	if em.t != nil && em.t.pureMemory32() {
--		em.useHelper("memoryEA")
--		addr := ast.Expr(&ast.CallExpr{Fun: newID("uint64"), Args: []ast.Expr{
--			&ast.CallExpr{Fun: newID("uint32"), Args: []ast.Expr{baseExpr}},
--		}})
--		// Constants need their unsigned memory32 bit pattern, including negative i32.
--		if c := ssaConstBase(baseVal); c != nil {
--			addr = uintLit(uint64(uint32(c.AuxInt)))
-+		if subsumed {
-+			address = em.subsumedMemOffsetExpr(baseExpr, offset, baseVal)
-+		} else {
-+			em.useHelper("memoryEA")
-+			addr := ast.Expr(&ast.CallExpr{Fun: newID("uint64"), Args: []ast.Expr{
-+				&ast.CallExpr{Fun: newID("uint32"), Args: []ast.Expr{baseExpr}},
-+			}})
-+			// Constants need their unsigned memory32 bit pattern, including negative i32.
-+			if c := ssaConstBase(baseVal); c != nil {
-+				addr = uintLit(uint64(uint32(c.AuxInt)))
-+			}
-+			width := spec.accessWidth()
-+			address = &ast.CallExpr{Fun: em.helperRef("memoryEA"), Args: []ast.Expr{newID("m"), addr, uintLit(offset), uintLit(width)}}
- 		}
--		width := spec.accessWidth()
--		address = &ast.CallExpr{Fun: em.helperRef("memoryEA"), Args: []ast.Expr{newID("m"), addr, uintLit(offset), uintLit(width)}}
- 	}
- 	added := &ast.CallExpr{
- 		Fun:  &ast.SelectorExpr{X: newID("unsafe"), Sel: newID("Add")},
-@@ -166,6 +170,27 @@ func (em *ssaEmitter) unsafeDerefExpr(spec memOpSpec, baseExpr ast.Expr, offset
- 	return &ast.StarExpr{X: cast}
- }
- 
-+// subsumedMemOffsetExpr renders the non-wrapping uint64 effective address for a
-+// pure memory32 access whose bounds check was already proved by a dominating
-+// access. Large static offsets still route through _consts to preserve ARM64
-+// literal-pool reachability.
-+func (em *ssaEmitter) subsumedMemOffsetExpr(baseExpr ast.Expr, offset uint64, baseVal *ssa.Value) ast.Expr {
-+	if _, ok := constInt32(baseExpr); ok || ssaConstBase(baseVal) != nil {
-+		return em.memOffsetExpr(baseExpr, offset, baseVal)
-+	}
-+	addr := ast.Expr(&ast.CallExpr{Fun: newID("uint64"), Args: []ast.Expr{
-+		&ast.CallExpr{Fun: newID("uint32"), Args: []ast.Expr{baseExpr}},
-+	}})
-+	if offset != 0 {
-+		var off ast.Expr = uintLit(offset)
-+		if offset >= largeConstThreshold && em.t != nil {
-+			off = &ast.CallExpr{Fun: newID("uint64"), Args: []ast.Expr{em.constsIndexExpr(offset)}}
-+		}
-+		addr = &ast.BinaryExpr{X: addr, Op: token.ADD, Y: off}
-+	}
-+	return addr
-+}
 +
- // memBasePtrExpr returns the expression for the linear-memory base
- // pointer at a load/store site. When the function hoisted the base
- // (see emitFuncBody) this is the `mBase` LOCAL — which the Go
-diff --git a/internal/codegen/emit_ssa.go b/internal/codegen/emit_ssa.go
-index abe6068..f8786af 100644
---- a/internal/codegen/emit_ssa.go
-+++ b/internal/codegen/emit_ssa.go
-@@ -63,6 +63,10 @@ type ssaEmitter struct {
- 	// curFn is the function whose body is being emitted; the fusion
- 	// pass keys direct-asm window retention off its name.
- 	curFn *ssa.Func
-+	// subsumedBounds marks pure memory32 scalar load/store values whose
-+	// bounds check is strictly subsumed by preceding checks along every
-+	// reachable path. Reset per function.
-+	subsumedBounds map[ssa.ValueID]bool
- }
- 
- // simdCallMark records, for one emitted SIMD helper call, which
-@@ -119,6 +123,11 @@ func (em *ssaEmitter) emitFuncBody(f *ssa.Func) (*ast.BlockStmt, error) {
- 	em.simdCalls = nil
- 	em.simdConsts = nil
- 	em.curFn = f
-+	if em.t != nil && em.t.pureMemory32() {
-+		em.subsumedBounds = computeSubsumedBounds(f)
-+	} else {
-+		em.subsumedBounds = nil
++// Adjacent i32 loads on a hoisted constant base used to generate an
++// unencodable LDPSW immediate on ARM64. Check the folded base + offset.
++func TestSubsumedHoistedAddress(t *testing.T) {
++	tr := &translator{mod: &wasm.Module{}, opts: Options{PureOnly: true}, imports: map[string]string{}}
++	em := &ssaEmitter{t: tr, memBaseHoisted: true}
++	f, b, _ := newTestSSAFunc("f", 1)
++	for _, n := range []int64{17820816, 23987756, -16} {
++		v := addVal(f, b, ssa.OpConst32, ssa.TypeI32, n, nil)
++		for _, off := range []uint64{0, 4} {
++			expr := em.unsafeDerefExpr(memOpSpec{elemType: "int32"}, newID("hoisted"), off, v, true)
++			var buf bytes.Buffer
++			if err := format.Node(&buf, token.NewFileSet(), expr); err != nil {
++				t.Fatal(err)
++			}
++			total := uint64(uint32(n)) + off
++			index, ok := tr.largeConsts[tr.currentChunk][total]
++			if !ok || !strings.Contains(buf.String(), fmt.Sprintf("_consts[%d]", index)) {
++				t.Fatalf("expected table lookup for %d, got %s", total, buf.String())
++			}
++		}
 +	}
- 	em.spinHeaders = spinGuardHeaders(f)
- 	em.spinGuardEmitted = false
- 	// Hoist the linear-memory base pointer into a function-level local
++}

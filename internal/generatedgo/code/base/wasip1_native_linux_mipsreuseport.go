@@ -2,5 +2,4 @@
 
 package base
 
-// hostSOReusePort is the name of SO_REUSEPORT on MIPS.
 const hostSOReusePort = 0x200

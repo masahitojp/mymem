@@ -2,12 +2,6 @@
 
 package base
 
-// The requests of a terminal on darwin (see "terminals" in
-// wasip1_native.go): each request of the guest becomes the request of
-// darwin that does what it does, and struct termios is moved between the
-// guest's numbers and darwin's by the tables below. darwin's numbers are
-// those of its sys/termios.h, sys/ttycom.h and sys/filio.h.
-
 import (
 	"slices"
 	"syscall"
@@ -15,134 +9,106 @@ import (
 	"unsafe"
 )
 
-// hostTerminal is isatty(3) of the open descriptor fd, which asks the
-// device for its type here (FIODTYPE): the master side of a pseudo-terminal
-// is a terminal to it before it answers a request for terminal settings. A
-// device refuses the request when it has no type to tell (ENOTTY,
-// EOPNOTSUPP, ENXIO or ENODEV, as its driver answers what it does not
-// know), which is no terminal.
 func hostTerminal(fd int) bool {
 	const (
-		deviceType     = 0x4004667a // FIODTYPE
-		deviceTerminal = 3          // D_TTY
+		deviceType     = 0x4004667a
+		deviceTerminal = 3
 	)
 	var kind int32
 	_, err := hostIoctlPointer(fd, deviceType, unsafe.Pointer(&kind))
 	return err == nil && kind == deviceTerminal
 }
 
-// terminalFlag is one value of a field of a flag word of struct termios,
-// in the guest's numbers and in the host's (QEMU's bitmask_transtbl): the
-// guest's bits under guestMask are guestBits where the host's under
-// hostMask are hostBits. A flag of one bit has it for mask and bits.
 type terminalFlag struct {
 	guestMask, guestBits uint32
 	hostMask, hostBits   uint64
 }
 
-// The values of the fields of the flag words that both numberings have. A
-// bit the guest has and the host has not (IUCLC, OLCUC, CMSPAR, XCASE) is
-// none of the host's; the bits of the host the guest has no name for
-// (ONOEOT, the flow controls of the modem lines, ALTWERASE, NOKERNINFO) are
-// kept as the terminal has them when the guest sets the settings.
 var (
 	hostInputFlags = []terminalFlag{
-		{0x1, 0x1, 0x1, 0x1},             // IGNBRK
-		{0x2, 0x2, 0x2, 0x2},             // BRKINT
-		{0x4, 0x4, 0x4, 0x4},             // IGNPAR
-		{0x8, 0x8, 0x8, 0x8},             // PARMRK
-		{0x10, 0x10, 0x10, 0x10},         // INPCK
-		{0x20, 0x20, 0x20, 0x20},         // ISTRIP
-		{0x40, 0x40, 0x40, 0x40},         // INLCR
-		{0x80, 0x80, 0x80, 0x80},         // IGNCR
-		{0x100, 0x100, 0x100, 0x100},     // ICRNL
-		{0x400, 0x400, 0x200, 0x200},     // IXON
-		{0x800, 0x800, 0x800, 0x800},     // IXANY
-		{0x1000, 0x1000, 0x400, 0x400},   // IXOFF
-		{0x2000, 0x2000, 0x2000, 0x2000}, // IMAXBEL
-		{0x4000, 0x4000, 0x4000, 0x4000}, // IUTF8
+		{0x1, 0x1, 0x1, 0x1},
+		{0x2, 0x2, 0x2, 0x2},
+		{0x4, 0x4, 0x4, 0x4},
+		{0x8, 0x8, 0x8, 0x8},
+		{0x10, 0x10, 0x10, 0x10},
+		{0x20, 0x20, 0x20, 0x20},
+		{0x40, 0x40, 0x40, 0x40},
+		{0x80, 0x80, 0x80, 0x80},
+		{0x100, 0x100, 0x100, 0x100},
+		{0x400, 0x400, 0x200, 0x200},
+		{0x800, 0x800, 0x800, 0x800},
+		{0x1000, 0x1000, 0x400, 0x400},
+		{0x2000, 0x2000, 0x2000, 0x2000},
+		{0x4000, 0x4000, 0x4000, 0x4000},
 	}
 	hostOutputFlags = []terminalFlag{
-		{0x1, 0x1, 0x1, 0x1},               // OPOST
-		{0x4, 0x4, 0x2, 0x2},               // ONLCR
-		{0x8, 0x8, 0x10, 0x10},             // OCRNL
-		{0x10, 0x10, 0x20, 0x20},           // ONOCR
-		{0x20, 0x20, 0x40, 0x40},           // ONLRET
-		{0x40, 0x40, 0x80, 0x80},           // OFILL
-		{0x80, 0x80, 0x20000, 0x20000},     // OFDEL
-		{0x100, 0x0, 0x300, 0x0},           // NLDLY: NL0
-		{0x100, 0x100, 0x300, 0x100},       // NL1
-		{0x600, 0x0, 0x3000, 0x0},          // CRDLY: CR0
-		{0x600, 0x200, 0x3000, 0x1000},     // CR1
-		{0x600, 0x400, 0x3000, 0x2000},     // CR2
-		{0x600, 0x600, 0x3000, 0x3000},     // CR3
-		{0x1800, 0x0, 0xc04, 0x0},          // TABDLY: TAB0
-		{0x1800, 0x800, 0xc04, 0x400},      // TAB1
-		{0x1800, 0x1000, 0xc04, 0x800},     // TAB2
-		{0x1800, 0x1800, 0xc04, 0x4},       // TAB3, which is OXTABS here
-		{0x2000, 0x2000, 0x8000, 0x8000},   // BSDLY: BS1
-		{0x4000, 0x4000, 0x10000, 0x10000}, // VTDLY: VT1
-		{0x8000, 0x8000, 0x4000, 0x4000},   // FFDLY: FF1
+		{0x1, 0x1, 0x1, 0x1},
+		{0x4, 0x4, 0x2, 0x2},
+		{0x8, 0x8, 0x10, 0x10},
+		{0x10, 0x10, 0x20, 0x20},
+		{0x20, 0x20, 0x40, 0x40},
+		{0x40, 0x40, 0x80, 0x80},
+		{0x80, 0x80, 0x20000, 0x20000},
+		{0x100, 0x0, 0x300, 0x0},
+		{0x100, 0x100, 0x300, 0x100},
+		{0x600, 0x0, 0x3000, 0x0},
+		{0x600, 0x200, 0x3000, 0x1000},
+		{0x600, 0x400, 0x3000, 0x2000},
+		{0x600, 0x600, 0x3000, 0x3000},
+		{0x1800, 0x0, 0xc04, 0x0},
+		{0x1800, 0x800, 0xc04, 0x400},
+		{0x1800, 0x1000, 0xc04, 0x800},
+		{0x1800, 0x1800, 0xc04, 0x4},
+		{0x2000, 0x2000, 0x8000, 0x8000},
+		{0x4000, 0x4000, 0x10000, 0x10000},
+		{0x8000, 0x8000, 0x4000, 0x4000},
 	}
 	hostControlFlags = []terminalFlag{
-		{0x30, 0x0, 0x300, 0x0},                    // CSIZE: CS5
-		{0x30, 0x10, 0x300, 0x100},                 // CS6
-		{0x30, 0x20, 0x300, 0x200},                 // CS7
-		{0x30, 0x30, 0x300, 0x300},                 // CS8
-		{0x40, 0x40, 0x400, 0x400},                 // CSTOPB
-		{0x80, 0x80, 0x800, 0x800},                 // CREAD
-		{0x100, 0x100, 0x1000, 0x1000},             // PARENB
-		{0x200, 0x200, 0x2000, 0x2000},             // PARODD
-		{0x400, 0x400, 0x4000, 0x4000},             // HUPCL
-		{0x800, 0x800, 0x8000, 0x8000},             // CLOCAL
-		{0x80000000, 0x80000000, 0x30000, 0x30000}, // CRTSCTS: CCTS_OFLOW|CRTS_IFLOW
+		{0x30, 0x0, 0x300, 0x0},
+		{0x30, 0x10, 0x300, 0x100},
+		{0x30, 0x20, 0x300, 0x200},
+		{0x30, 0x30, 0x300, 0x300},
+		{0x40, 0x40, 0x400, 0x400},
+		{0x80, 0x80, 0x800, 0x800},
+		{0x100, 0x100, 0x1000, 0x1000},
+		{0x200, 0x200, 0x2000, 0x2000},
+		{0x400, 0x400, 0x4000, 0x4000},
+		{0x800, 0x800, 0x8000, 0x8000},
+		{0x80000000, 0x80000000, 0x30000, 0x30000},
 	}
 	hostLocalFlags = []terminalFlag{
-		{0x1, 0x1, 0x80, 0x80},                   // ISIG
-		{0x2, 0x2, 0x100, 0x100},                 // ICANON
-		{0x8, 0x8, 0x8, 0x8},                     // ECHO
-		{0x10, 0x10, 0x2, 0x2},                   // ECHOE
-		{0x20, 0x20, 0x4, 0x4},                   // ECHOK
-		{0x40, 0x40, 0x10, 0x10},                 // ECHONL
-		{0x80, 0x80, 0x80000000, 0x80000000},     // NOFLSH
-		{0x100, 0x100, 0x400000, 0x400000},       // TOSTOP
-		{0x200, 0x200, 0x40, 0x40},               // ECHOCTL
-		{0x400, 0x400, 0x20, 0x20},               // ECHOPRT
-		{0x800, 0x800, 0x1, 0x1},                 // ECHOKE
-		{0x1000, 0x1000, 0x800000, 0x800000},     // FLUSHO
-		{0x4000, 0x4000, 0x20000000, 0x20000000}, // PENDIN
-		{0x8000, 0x8000, 0x400, 0x400},           // IEXTEN
-		{0x10000, 0x10000, 0x800, 0x800},         // EXTPROC
+		{0x1, 0x1, 0x80, 0x80},
+		{0x2, 0x2, 0x100, 0x100},
+		{0x8, 0x8, 0x8, 0x8},
+		{0x10, 0x10, 0x2, 0x2},
+		{0x20, 0x20, 0x4, 0x4},
+		{0x40, 0x40, 0x10, 0x10},
+		{0x80, 0x80, 0x80000000, 0x80000000},
+		{0x100, 0x100, 0x400000, 0x400000},
+		{0x200, 0x200, 0x40, 0x40},
+		{0x400, 0x400, 0x20, 0x20},
+		{0x800, 0x800, 0x1, 0x1},
+		{0x1000, 0x1000, 0x800000, 0x800000},
+		{0x4000, 0x4000, 0x20000000, 0x20000000},
+		{0x8000, 0x8000, 0x400, 0x400},
+		{0x10000, 0x10000, 0x800, 0x800},
 	}
 )
 
-// hostControlChars holds, at the guest's place of each control character
-// of c_cc, the host's place of it: VINTR, VQUIT, VERASE, VKILL, VEOF, VTIME,
-// VMIN, VSWTC, VSTART, VSTOP, VSUSP, VEOL, VREPRINT, VDISCARD, VWERASE,
-// VLNEXT, VEOL2, and two places the guest does not use. VSWTC, which the
-// host has not, and the places not used are -1.
 var hostControlChars = [linuxNCCS]int{8, 9, 3, 5, 0, 17, 16, -1, 12, 13, 10, 1, 6, 15, 4, 14, 2, -1, -1}
 
-// The places of c_cc that hold numbers rather than characters, the host's
-// VTIME and VMIN, and the value of a character that is disabled, the
-// host's _POSIX_VDISABLE (the guest's is 0).
 const (
 	hostVTIME         = 17
 	hostVMIN          = 16
 	hostVDISABLE byte = 0xff
 )
 
-// The guest's bits of c_cflag that hold the output speed (CBAUD) and the
-// input speed (CIBAUD, the same bits IBSHIFT up), and the speed whose
-// number is the one of struct termios2 (BOTHER).
 const (
 	linuxCBAUD   = 0x100f
 	linuxIBSHIFT = 16
 	linuxBOTHER  = 0x1000
 )
 
-// linuxSpeeds are the guest's speeds of c_cflag (CBAUD) and the speeds in
-// bits per second they stand for, which are the host's speeds.
 var linuxSpeeds = []struct {
 	code  uint32
 	speed uint64
@@ -157,8 +123,6 @@ var linuxSpeeds = []struct {
 	{0x100e, 3500000}, {0x100f, 4000000},
 }
 
-// linuxSpeedCode returns the guest's code of speed (linuxSpeeds), BOTHER
-// for one that has none.
 func linuxSpeedCode(speed uint64) uint32 {
 	i := slices.IndexFunc(linuxSpeeds, func(s struct {
 		code  uint32
@@ -172,9 +136,6 @@ func linuxSpeedCode(speed uint64) uint32 {
 	return linuxSpeeds[i].code
 }
 
-// linuxSpeedOf returns the speed of the guest's code (linuxSpeeds), and
-// whether it stands for one: BOTHER, the speed of struct termios2, does
-// not.
 func linuxSpeedOf(code uint32) (uint64, bool) {
 	i := slices.IndexFunc(linuxSpeeds, func(s struct {
 		code  uint32
@@ -188,7 +149,6 @@ func linuxSpeedOf(code uint32) (uint64, bool) {
 	return linuxSpeeds[i].speed, true
 }
 
-// guestFlags returns the guest's flag word of the host's flags.
 func guestFlags(table []terminalFlag, flags uint64) uint32 {
 	var guest uint32
 	for _, f := range table {
@@ -199,8 +159,6 @@ func guestFlags(table []terminalFlag, flags uint64) uint32 {
 	return guest
 }
 
-// hostFlags returns the host's flags with the fields of table set as the
-// guest's flag word has them, and the host's other bits as they are.
 func hostFlags(table []terminalFlag, flags uint64, guest uint32) uint64 {
 	for _, f := range table {
 		flags &^= f.hostMask
@@ -213,11 +171,6 @@ func hostFlags(table []terminalFlag, flags uint64, guest uint32) uint64 {
 	return flags
 }
 
-// guestTermios returns the host's settings h in the guest's numbers. The
-// output speed is in c_cflag (CBAUD), BOTHER when it has no code there,
-// and so is the input speed when it differs (CIBAUD); both are in the
-// speeds of struct termios2. There is no line discipline to tell (c_line
-// is N_TTY, 0).
 func guestTermios(h *syscall.Termios) linuxTermios {
 	t := linuxTermios{
 		Iflag:  guestFlags(hostInputFlags, h.Iflag),
@@ -243,11 +196,6 @@ func guestTermios(h *syscall.Termios) linuxTermios {
 	return t
 }
 
-// setHostTermios changes the host's settings h to the guest's t. The
-// speeds of struct termios2 are taken for BOTHER when exact is set (a
-// request of termios2); otherwise BOTHER keeps the speed the terminal has,
-// as the kernel keeps the speeds of a struct termios, which has none. An
-// input speed of B0 is the output speed.
 func setHostTermios(h *syscall.Termios, t *linuxTermios, exact bool) {
 	h.Iflag = hostFlags(hostInputFlags, h.Iflag, t.Iflag)
 	h.Oflag = hostFlags(hostOutputFlags, h.Oflag, t.Oflag)
@@ -277,8 +225,6 @@ func setHostTermios(h *syscall.Termios, t *linuxTermios, exact bool) {
 	}
 }
 
-// hostTerminalIoctl makes the guest's request of the terminal fd, with
-// arg, as the request of the host that does what it does.
 func hostTerminalIoctl(fd int, request uint32, arg *terminalArg) (int, error) {
 	switch request {
 	case linuxTCGETS, linuxTCGETS2:
@@ -311,7 +257,7 @@ func hostTerminalIoctl(fd int, request uint32, arg *terminalArg) (int, error) {
 	case linuxTIOCGSID:
 		return 0, hostTerminalSession(fd, &arg.value)
 	case linuxTIOCGWINSZ:
-		// struct winsize is the same here.
+
 		return hostIoctlPointer(fd, syscall.TIOCGWINSZ, unsafe.Pointer(&arg.winsize))
 	case linuxTIOCSWINSZ:
 		return hostIoctlPointer(fd, syscall.TIOCSWINSZ, unsafe.Pointer(&arg.winsize))
@@ -320,14 +266,10 @@ func hostTerminalIoctl(fd int, request uint32, arg *terminalArg) (int, error) {
 	case darwinTIOCPTYGNAME:
 		return hostIoctlPointer(fd, request, unsafe.Pointer(&arg.name))
 	}
-	// The name of a pseudo-terminal's slave side is no /dev/pts/N here,
-	// which is all TIOCGPTN can tell.
+
 	return 0, syscall.ENOTTY
 }
 
-// hostTerminalSettings sets the settings of the terminal fd to arg's with
-// the host's request set (TIOCSETA, TIOCSETAW or TIOCSETAF), from the
-// settings it has (setHostTermios).
 func hostTerminalSettings(fd int, set uint32, arg *terminalArg) (int, error) {
 	var h syscall.Termios
 	if _, err := hostIoctlPointer(fd, syscall.TIOCGETA, unsafe.Pointer(&h)); err != nil {
@@ -337,17 +279,15 @@ func hostTerminalSettings(fd int, set uint32, arg *terminalArg) (int, error) {
 	return hostIoctlPointer(fd, set, unsafe.Pointer(&h))
 }
 
-// hostTerminalFlush is TCFLSH: the queues are named as open(2)'s FREAD and
-// FWRITE here.
 func hostTerminalFlush(fd int, queue int32) error {
 	const read, write = 0x1, 0x2
 	var which int32
 	switch queue {
-	case 0: // TCIFLUSH
+	case 0:
 		which = read
-	case 1: // TCOFLUSH
+	case 1:
 		which = write
-	case 2: // TCIOFLUSH
+	case 2:
 		which = read | write
 	default:
 		return syscall.EINVAL
@@ -356,9 +296,6 @@ func hostTerminalFlush(fd int, queue int32) error {
 	return err
 }
 
-// hostTerminalBreak is TCSBRK: with duration 0 a break, for 0.4 seconds as
-// the C library's tcsendbreak makes it (FreeBSD lib/libc/gen/termios.c);
-// otherwise tcdrain.
 func hostTerminalBreak(fd int, duration int32) error {
 	if duration != 0 {
 		_, err := hostIoctlValue(fd, syscall.TIOCDRAIN, 0)
@@ -372,18 +309,15 @@ func hostTerminalBreak(fd int, duration int32) error {
 	return err
 }
 
-// hostTerminalFlow is TCXONC: TCOOFF and TCOON stop and restart the
-// output; TCIOFF and TCION send the terminal's STOP and START character,
-// unless it is disabled, as the C library's tcflow does.
 func hostTerminalFlow(fd int, action int32) error {
 	switch action {
-	case 0: // TCOOFF
+	case 0:
 		_, err := hostIoctlValue(fd, syscall.TIOCSTOP, 0)
 		return err
-	case 1: // TCOON
+	case 1:
 		_, err := hostIoctlValue(fd, syscall.TIOCSTART, 0)
 		return err
-	case 2, 3: // TCIOFF, TCION
+	case 2, 3:
 		var h syscall.Termios
 		if _, err := hostIoctlPointer(fd, syscall.TIOCGETA, unsafe.Pointer(&h)); err != nil {
 			return err
@@ -405,10 +339,6 @@ func hostTerminalFlow(fd int, action int32) error {
 	return syscall.EINVAL
 }
 
-// hostTerminalSession is TIOCGSID, which darwin has no request for: a
-// terminal is the process's controlling terminal when it tells the process
-// its foreground process group (TIOCGPGRP, which is ENOTTY for any other
-// terminal, as TIOCGSID is on Linux), and its session is the process's.
 func hostTerminalSession(fd int, sid *int32) error {
 	var pgrp int32
 	if _, err := hostIoctlPointer(fd, syscall.TIOCGPGRP, unsafe.Pointer(&pgrp)); err != nil {

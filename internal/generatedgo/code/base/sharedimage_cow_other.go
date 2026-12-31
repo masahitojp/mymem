@@ -7,13 +7,7 @@ import (
 	"os"
 )
 
-// cowSupported reports that the platform tells which pages of a private
-// mapping the process has written, makes files in memory, and maps a file
-// at the address of a mapping (see sharedimage_cow_linux.go). Here it does
-// not: ForkMemory copies.
 const cowSupported = false
-
-// The rest is reached only where cowSupported is true.
 
 func writeImage(mem []byte, runs []pageRun, length int) (*memImage, error) {
 	return nil, errors.ErrUnsupported

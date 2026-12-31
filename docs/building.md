@@ -32,7 +32,7 @@ unused storage engines (`ARCHIVE`, `BLACKHOLE`, `FEDERATED`) / profiling / clien
 protocol tracing disabled, and 21 `DISABLE_PSI_*=ON` flags (`DISABLE_PSI_THREAD=OFF`
 is retained for `service_pfs_resource_group.cc`). The build includes these MySQL 8.4
 features (InnoDB, MyISAM, MEMORY, TempTable, CSV, JSON, CTE/Window, GIS, ngram)
-while keeping the generated Go module at ~425 MiB uncompressed, below Go's
+while keeping the generated Go module at ~190 MiB uncompressed, below Go's
 500 MiB `MaxZipFile` ceiling.
 
 The ThinLTO link passes `-Wl,--mllvm=-exception-model=wasm,--mllvm=-wasm-enable-eh`
@@ -73,6 +73,20 @@ toolchain, verify that `table_global_status::create` calls
 `operator new(size, std::nothrow)`, `alloc_and_make_sortkey` retains its Wasm
 EH `catch` block after ThinLTO, and `fil_write_initial_pages` branches on null
 before initializing the page buffer.
+
+For a translator-only update, reuse the verified WASIX32 guest and
+`errmsg.sys` from the same build. Rebuild the converter in that work
+directory with `bash scripts/build_wasm2go.sh build/guest-work`. An optional
+second argument supplies a local converter archive. Both paths verify its
+SHA-256 against `guest/inputs.json` before extraction. The build runs focused
+tests of the SSA and memory32 changes before compiling the converter.
+
+The converter applies `mymem.patch` for runtime compatibility, then
+`memory32-bounds-subsumption.patch` to reuse scalar bounds checks proven
+on every incoming path. Atomic, SIMD and bulk operations keep their own
+checks. Large constant addresses must use the per-file constant table even
+when the base was hoisted into a local. Otherwise ARM64 paired loads can
+fail to assemble with an out-of-range immediate.
 
 ## 3. Translate into `internal/generatedgo/code`
 

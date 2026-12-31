@@ -10,7 +10,7 @@ generated guest module or Python wheel.
 | OpenSSL | 3.5.10 | Apache-2.0 |
 | ncurses | 6.5 | X11 / MIT-style |
 | wasix-libc | v2026-10-02.1 (`sysroot-eh`) | Apache-2.0 WITH LLVM-exception / MIT / BSD |
-| wasm2go | `00aa9c706bd201543ed977474c4ad419be9f3809` (patched) | MIT |
+| wasm2go | `03c903234c63d30fce1267c73eccdcde4bf43fee` (patched) | MIT |
 | go-sql-driver/mysql | v1.10.1 | MPL-2.0 |
 | mariamem core components | `BlockMemFS`, `prepared`, `snapshot`, `live`, `forklimit`, `disposal` | GPL-2.0-only |
 

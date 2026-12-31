@@ -11,15 +11,6 @@ import (
 
 const mmapSupported = true
 
-// mmapImage maps the image as one instance's linear memory: MAP_PRIVATE, so
-// reads share the image's physical pages with every other instance and a write
-// faults in a private copy of just that page. Its pages are charged against
-// the commit limit as they are written, not all at once (mapNoReserve).
-//
-// The file is sparse-extended to the ceiling first, so the whole range is
-// mappable and everything past the image reads as zeros — which is what a
-// freshly grown wasm page must contain. Mapping past the end of the file
-// instead would fault with SIGBUS on first access.
 func mmapImage(f *os.File, ceiling int) ([]byte, error) {
 	fi, err := f.Stat()
 	if err != nil {
@@ -33,53 +24,33 @@ func mmapImage(f *os.File, ceiling int) ([]byte, error) {
 			return nil, fmt.Errorf("wasm2go: sizing the shared memory image: %w", err)
 		}
 	}
-	mem, err := syscall.Mmap(int(f.Fd()), 0, ceiling,
-		syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|mapNoReserve)
+	mem, err := mapLinearMemory(int(f.Fd()), ceiling, syscall.MAP_PRIVATE|mapNoReserve)
 	if err != nil {
 		return nil, fmt.Errorf("wasm2go: mapping the shared memory image: %w", err)
 	}
 	return mem, nil
 }
 
-// mmapShared maps the image file MAP_SHARED, for an in-place builder:
-// every page the builder writes lands directly in the file's page cache
-// and IS the image — no intermediate buffer, no copy, no write-out. The
-// caller has already sized the file (sparse) to length.
 func mmapShared(f *os.File, length int) ([]byte, error) {
-	mem, err := syscall.Mmap(int(f.Fd()), 0, length,
-		syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
+	mem, err := mapLinearMemory(int(f.Fd()), length, syscall.MAP_SHARED)
 	if err != nil {
 		return nil, fmt.Errorf("wasm2go: mapping the image for in-place build: %w", err)
 	}
 	return mem, nil
 }
 
-// mmapAnonymous maps length bytes of zeros, private to the process: memory
-// of an instance's own that stays at one address, charged as it is written
-// (mapNoReserve).
 func mmapAnonymous(length int) ([]byte, error) {
-	mem, err := syscall.Mmap(-1, 0, length,
-		syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANON|mapNoReserve)
+	mem, err := mapLinearMemory(-1, length, syscall.MAP_PRIVATE|syscall.MAP_ANON|mapNoReserve)
 	if err != nil {
 		return nil, fmt.Errorf("wasm2go: mapping memory of the instance's own: %w", err)
 	}
 	return mem, nil
 }
 
-func munmap(mem []byte) error { return syscall.Munmap(mem) }
+func munmap(mem []byte) error { return unmapLinearMemory(mem) }
 
-// errImageLimit is the failure to make or extend an image of linear memory
-// past the process's limit on the size of a file (see imageFits).
 var errImageLimit = errors.New("wasm2go: a memory image would be longer than the process may make a file (RLIMIT_FSIZE)")
 
-// imageFits reports whether the process may make a file n bytes long. An
-// image of linear memory is a file, and the process's limit on the size of
-// the files it makes (RLIMIT_FSIZE) applies to it as to any other: a
-// program may lower the limit (setrlimit; a shell's ulimit -f before the
-// process starts), and making a longer file fails with EFBIG and sends the
-// process SIGXFSZ, which an embedder that passes the process's signals on
-// to the guest would pass on as a signal about a file of the guest's. So
-// no image is made, or extended, past the limit.
 func imageFits(n int) (bool, error) {
 	var rl syscall.Rlimit
 	if err := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &rl); err != nil {
@@ -88,8 +59,6 @@ func imageFits(n int) (bool, error) {
 	return uint64(rl.Cur) >= uint64(n), nil
 }
 
-// ensureImageFits is imageFits as an error: errImageLimit when the process
-// may not make a file n bytes long.
 func ensureImageFits(n int) error {
 	fits, err := imageFits(n)
 	if err != nil {

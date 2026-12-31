@@ -4,9 +4,6 @@ package base
 
 import "os"
 
-// Platforms without mmap (windows, js/wasm, ...) get the historical behaviour:
-// every instance allocates and initializes its own linear memory. Correct, only
-// larger — see sharedimage.go for what the sharing buys.
 const mmapSupported = false
 
 func mmapImage(f *os.File, ceiling int) ([]byte, error) {
@@ -21,8 +18,6 @@ func mmapAnonymous(length int) ([]byte, error) {
 	return nil, errNoMappings
 }
 
-// munmap has nothing to unmap: no memory of this platform is a mapping.
 func munmap(mem []byte) error { return nil }
 
-// ensureImageFits: no image is made on this platform.
 func ensureImageFits(n int) error { return nil }

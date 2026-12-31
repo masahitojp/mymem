@@ -1,47 +1,10 @@
 package base
 
-// Shared, copy-on-write linear memory.
-//
-// Most of what an instance of a large wasm module costs is memory that is
-// IDENTICAL in every instance and, apart from a handful of pages, never written
-// to. A big engine can carry tens of MB of static tables in its data segments,
-// and build more heap still while it starts its runtime up. Every instance
-// paying for its own copy of all that is pure waste.
-//
-// So build it ONCE per process and give every instance a private copy-on-write
-// map of it: read-only pages stay physically shared, and only a page a guest
-// actually writes becomes private.
-//
-// There are two kinds of image, and they differ in how much of the built
-// instance they keep:
-//
-//   - NewSharedImage keeps the data segments. Instances (NewWithMemory) re-run
-//     their own initialization over them, so the image must carry NOTHING above
-//     the segments: that tail is BSS, and it holds the start section's
-//     "already ran" flag and the C++ static state. Inheriting the flag makes
-//     the start section trap on its second run; inheriting statics that point
-//     into a heap the image does not carry breaks the first thing that follows
-//     one of those pointers. What makes even the segments survive the re-run is
-//     that memory.init compares before it writes (see memoryInit) — it finds
-//     them already in place and leaves the pages shared.
-//
-//   - NewSharedSnapshot keeps the whole initialized instance, memory and wasm
-//     globals both. Instances (NewFromSnapshot) re-run NOTHING, which is what
-//     lets the snapshot keep the BSS and the heap that the first kind has to
-//     throw away. It shares much more; it also freezes whatever the build did.
-//
-// Measured on one large embedding (instances live in a 4 GiB container, created
-// until the kernel kills the process): a hundred-odd without any image, several
-// times that with the data-segment image, and an order of magnitude more with
-// the snapshot, which shares the started runtime's heap on top of the segments.
-//
-// Where mmap is unavailable (windows, js/wasm — see sharedimage_nommap.go),
-// every instance allocates and initializes its own memory, exactly as before.
-
 import (
 	"cmp"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"runtime"
 	"slices"
@@ -51,11 +14,11 @@ import (
 
 // SharedImage is a process-wide initialized linear-memory template.
 type SharedImage struct {
-	img     *memImage // an unlinked file that holds the image, held for good
-	size    uint64    // the guest's memory.size for the image
-	dataEnd uint32    // where the data segments stop and BSS begins
-	globals []uint64  // non-nil for a snapshot: the instance's wasm globals
-	err     error     // non-nil if the image could not be built
+	img     *memImage
+	size    uint64
+	dataEnd uint32
+	globals []uint64
+	err     error
 }
 
 // ImageBuilder brings up one throwaway instance. The caller supplies it because
@@ -135,6 +98,142 @@ func NewSharedSnapshotInPlace(ceiling int, build InPlaceImageBuilder) *SharedIma
 	return buildSharedImageInPlace(ceiling, build, true)
 }
 
+// NewSharedMemoryImage makes an image of a memory size bytes long: write
+// writes its content to w, which reads as zeros where nothing is written, and
+// what write returns is the image's error. The content is written to the
+// image's file (pwrite), not through a mapping of it, so a file system
+// without room for it is an error of the image (Err), not a fault. Not
+// cached: each call makes an image of its own.
+//
+// Memory maps the image's file over the parts of the memory that were
+// written, and gives the rest anonymous memory: the holes of a file in memory
+// (tmpfs, the usual temporary directory of Linux) would take that file system's
+// room when an instance first touched them, and fault when it had none.
+// Where the platform cannot map a part of a file at an address (see
+// sharedimage_ranges_other.go), the image's error wraps errors.ErrUnsupported.
+//
+// Write no further than the memory of the instances on the image: what an
+// image holds past an instance's memory.size is not promised to an instance
+// that grows its memory over it (a fork may leave it out), where wasm gives
+// zeros.
+func NewSharedMemoryImage(size int, write func(w io.WriterAt) error) *SharedImage {
+	if !mmapSupported {
+		return &SharedImage{err: errNoMappings}
+	}
+	if !imageRangesSupported {
+		return &SharedImage{err: fmt.Errorf("wasm2go: mapping a part of a memory image: %w", errors.ErrUnsupported)}
+	}
+	if size <= 0 {
+		return &SharedImage{err: fmt.Errorf("wasm2go: a memory image of %d bytes", size)}
+	}
+	f, err := makeImageFile(func() (*os.File, error) { return os.CreateTemp("", "wasm2go-image-*") })
+	if err != nil {
+		return &SharedImage{err: fmt.Errorf("wasm2go: shared memory image: %w", err)}
+	}
+
+	_ = os.Remove(f.Name())
+	if err := ensureImageFits(size); err != nil {
+		f.Close()
+		return &SharedImage{err: err}
+	}
+	if err := f.Truncate(int64(size)); err != nil {
+		f.Close()
+		return &SharedImage{err: fmt.Errorf("wasm2go: sizing the shared memory image: %w", err)}
+	}
+	w := &imageWriter{f: f, size: int64(size)}
+	if err := write(w); err != nil {
+		f.Close()
+		return &SharedImage{err: fmt.Errorf("wasm2go: writing the shared memory image: %w", err)}
+	}
+	ranges, err := fillImageGaps(f, imageRanges(w.written, uint64(os.Getpagesize()), uint64(size)))
+	if err != nil {
+		f.Close()
+		return &SharedImage{err: fmt.Errorf("wasm2go: writing the shared memory image: %w", err)}
+	}
+	if len(ranges) > maxImageRanges {
+		f.Close()
+		return &SharedImage{err: fmt.Errorf("wasm2go: a memory image written in %d places apart, more than %d: %w", len(ranges), maxImageRanges, errors.ErrUnsupported)}
+	}
+	return &SharedImage{img: &memImage{f: f, refs: 1, ranges: ranges}, size: uint64(size)}
+}
+
+const maxImageRanges = 16
+
+type imageWriter struct {
+	f       *os.File
+	size    int64
+	written []pageRun
+}
+
+func (w *imageWriter) WriteAt(p []byte, off int64) (int, error) {
+	if off < 0 || off > w.size || int64(len(p)) > w.size-off {
+		return 0, fmt.Errorf("wasm2go: %d bytes at %d are outside the memory image (%d bytes)", len(p), off, w.size)
+	}
+	n, err := w.f.WriteAt(p, off)
+	if n > 0 {
+		w.written = append(w.written, pageRun{from: uint64(off), to: uint64(off) + uint64(n)})
+	}
+	return n, err
+}
+
+func imageRanges(written []pageRun, page, size uint64) []pageRun {
+	written = slices.Clone(written)
+	slices.SortFunc(written, func(a, b pageRun) int { return cmp.Compare(a.from, b.from) })
+	end := (size + page - 1) / page * page
+	ranges := []pageRun{}
+	for _, r := range written {
+		if r.from == r.to {
+			continue
+		}
+		from, to := r.from/page*page, min((r.to+page-1)/page*page, end)
+		if n := len(ranges); n > 0 && from <= ranges[n-1].to {
+			ranges[n-1].to = max(ranges[n-1].to, to)
+			continue
+		}
+		ranges = append(ranges, pageRun{from: from, to: to})
+	}
+	return ranges
+}
+
+func fillImageGaps(f *os.File, ranges []pageRun) ([]pageRun, error) {
+	if len(ranges) < 2 {
+		return ranges, nil
+	}
+	budget := pageRunsLength(ranges) / 4
+	gaps := make([]int, len(ranges)-1)
+	for i := range gaps {
+		gaps[i] = i
+	}
+	gapLength := func(i int) uint64 { return ranges[i+1].from - ranges[i].to }
+	slices.SortStableFunc(gaps, func(a, b int) int { return cmp.Compare(gapLength(a), gapLength(b)) })
+	join := make([]bool, len(gaps))
+	var zeros [64 << 10]byte
+	for _, i := range gaps {
+		n := gapLength(i)
+		if n > budget {
+			break
+		}
+		budget -= n
+		for off := ranges[i].to; off < ranges[i+1].from; {
+			chunk := min(uint64(len(zeros)), ranges[i+1].from-off)
+			if _, err := f.WriteAt(zeros[:chunk], int64(off)); err != nil {
+				return nil, err
+			}
+			off += chunk
+		}
+		join[i] = true
+	}
+	joined := []pageRun{ranges[0]}
+	for i, r := range ranges[1:] {
+		if join[i] {
+			joined[len(joined)-1].to = r.to
+		} else {
+			joined = append(joined, r)
+		}
+	}
+	return joined, nil
+}
+
 func buildSharedImageInPlace(ceiling int, build InPlaceImageBuilder, snapshot bool) *SharedImage {
 	if !mmapSupported {
 		return &SharedImage{err: errNoMappings}
@@ -143,8 +242,7 @@ func buildSharedImageInPlace(ceiling int, build InPlaceImageBuilder, snapshot bo
 	if err != nil {
 		return &SharedImage{err: fmt.Errorf("wasm2go: shared memory image: %w", err)}
 	}
-	// Unlink now: the image must never be reachable by name. The pages live
-	// as long as we hold the descriptor.
+
 	_ = os.Remove(f.Name())
 	if err := ensureImageFits(ceiling); err != nil {
 		f.Close()
@@ -180,12 +278,7 @@ func buildSharedImageInPlace(ceiling int, build InPlaceImageBuilder, snapshot bo
 		globals = SaveGlobals(m)
 	}
 	if !snapshot {
-		// The data-segment kind must carry NOTHING above the segments (see
-		// NewSharedImage). The builder's BSS is already in the file, so punch
-		// it back out: truncating to dataEnd drops those pages, re-extending
-		// restores the sparse zero tail instances expect. The builder ran
-		// only the start section and spawned no agents, so nothing touches
-		// the mapping above dataEnd after this.
+
 		if err := f.Truncate(int64(dataEnd)); err != nil {
 			return fail(fmt.Errorf("wasm2go: trimming the shared memory image: %w", err))
 		}
@@ -193,11 +286,7 @@ func buildSharedImageInPlace(ceiling int, build InPlaceImageBuilder, snapshot bo
 			return fail(fmt.Errorf("wasm2go: re-extending the shared memory image: %w", err))
 		}
 	}
-	// The builder's mapping is not GC-managed. A finalizer ties the unmap
-	// to the module's reachability: a builder that parked agent goroutines
-	// (they reference the module) keeps its mapping until they go. The
-	// mapping is one mmapShared made, whole: only a broken invariant fails
-	// its unmapping, and a finalizer has no one to tell.
+
 	runtime.SetFinalizer(m, func(fm *Module) {
 		if err := unmapMemory(mem); err != nil {
 			panic(err)
@@ -222,18 +311,6 @@ func buildSharedImage(build ImageBuilder, snapshot bool) *SharedImage {
 			dataEnd, size)}
 	}
 
-	// How much of the built instance the image keeps is the whole difference
-	// between the two kinds.
-	//
-	// A snapshot keeps ALL of it, and its instances re-run nothing.
-	//
-	// A data-segment image keeps the segments and NOTHING above them, because
-	// its instances DO re-run their initialization: that tail is BSS, and it
-	// holds the start section's "already ran" flag and the C++ static state.
-	// Inheriting the flag makes the start section trap on its second run;
-	// inheriting statics that point into a heap this image does not carry
-	// breaks the first thing that follows one of those pointers. A fresh
-	// make() zeroes it for us.
 	keep := uint64(dataEnd)
 	if snapshot {
 		keep = size
@@ -243,10 +320,7 @@ func buildSharedImage(build ImageBuilder, snapshot bool) *SharedImage {
 
 	var globals []uint64
 	if snapshot {
-		// Globals live outside linear memory, so the image cannot carry them —
-		// and the guest's TLS base and stack pointer are globals. Without them
-		// the memory would describe an initialized instance that the Module
-		// does not know it is.
+
 		globals = SaveGlobals(m)
 	}
 
@@ -254,8 +328,7 @@ func buildSharedImage(build ImageBuilder, snapshot bool) *SharedImage {
 	if err != nil {
 		return &SharedImage{err: fmt.Errorf("wasm2go: shared memory image: %w", err)}
 	}
-	// Unlink now: the image must never be reachable by name. The pages live
-	// as long as we hold the descriptor.
+
 	_ = os.Remove(f.Name())
 	if err := ensureImageFits(len(img)); err != nil {
 		f.Close()
@@ -268,10 +341,6 @@ func buildSharedImage(build ImageBuilder, snapshot bool) *SharedImage {
 	return &SharedImage{img: &memImage{f: f, refs: 1}, size: size, dataEnd: dataEnd, globals: globals}
 }
 
-// makeImageFile returns the file make makes for the images (an image's
-// file, the page map), made as the runtime of the package makes its own
-// descriptors, where it has one: a guest whose descriptors are the host
-// process's gets none of them by number.
 func makeImageFile(make func() (*os.File, error)) (*os.File, error) {
 	return runtimeFile(make)
 }
@@ -287,16 +356,19 @@ func (s *SharedImage) Size() uint64 { return s.size }
 
 // DataEnd is where the image's data segments stop and its BSS begins. For an
 // image from NewSharedImage that is also where the image stops carrying data;
-// a snapshot carries everything.
+// a snapshot carries everything. Zero for a NewSharedMemoryImage image, which
+// is of no instance.
 func (s *SharedImage) DataEnd() uint32 { return s.dataEnd }
 
 // Globals are the snapshotted instance's wasm globals, to be handed to
 // NewFromSnapshot along with the memory. Nil for a NewSharedImage image, which
-// snapshots no instance and whose instances initialize their own globals.
+// snapshots no instance and whose instances initialize their own globals, and
+// for a NewSharedMemoryImage image, whose caller holds them.
 func (s *SharedImage) Globals() []uint64 { return s.globals }
 
 // Memory returns a private, copy-on-write mapping of the image, ceiling bytes
-// long. The instance built on it must still run the start section and the
+// long, or as long as the memory's limit, past which memory.grow never goes,
+// where ceiling is more. The instance built on it must still run the start section and the
 // module's initializers: memory.init will find the segments already in place
 // and write nothing, while the initializers build this instance's own BSS.
 //
@@ -311,16 +383,45 @@ func (s *SharedImage) Memory(ceiling int) ([]byte, error) {
 	if uint64(ceiling) < s.size {
 		return nil, fmt.Errorf("wasm2go: memory ceiling %d is below the image (%d bytes)", ceiling, s.size)
 	}
-	mem, err := mmapImage(s.img.f, ceiling)
+	mem, err := mapImage(s.img, ceiling)
 	if err != nil {
 		return nil, err
+	}
+	if uint64(len(mem)) < s.size {
+
+		return nil, errors.Join(fmt.Errorf("wasm2go: the memory image (%d bytes) is longer than the memory may be (%d bytes)", s.size, len(mem)), munmap(mem))
 	}
 	recordRuntimeMapping(mem, s.img)
 	return mem, nil
 }
 
+func mapImage(img *memImage, length int) ([]byte, error) {
+	if img.ranges == nil {
+		return mmapImage(img.f, length)
+	}
+	mem, err := mmapAnonymous(length)
+	if err != nil {
+		return nil, err
+	}
+
+	page := uint64(os.Getpagesize())
+	end := (uint64(len(mem)) + page - 1) / page * page
+	start := unsafe.Pointer(unsafe.SliceData(mem))
+	for _, r := range img.ranges {
+		if r.from >= end {
+			break
+		}
+		part := unsafe.Slice((*byte)(unsafe.Add(start, r.from)), min(r.to, end)-r.from)
+		if err := mapImageRange(img.f, part, r.from); err != nil {
+			return nil, errors.Join(fmt.Errorf("wasm2go: mapping a part of the memory image: %w", err), munmap(mem))
+		}
+	}
+	return mem, nil
+}
+
 // MapMemory returns memory for one instance that initializes itself on it,
-// ceiling bytes long and all zeros: install the module's active data
+// ceiling bytes long (at most the memory's limit, as for SharedImage.Memory)
+// and all zeros: install the module's active data
 // segments in it with the generated InstallDataSegments, build the instance
 // with NewWithMemory (memory size InitialMemoryBytes) and initialize it as
 // an instance whose constructor allocates its memory. Nothing is imaged or
@@ -400,14 +501,8 @@ func ForkMemory(m *Module) (memory []byte, memSize uint64, globals []uint64, err
 	return memory, memSize, SaveGlobals(m), nil
 }
 
-// errNoMappings is the failure of MapMemory, ForkMemory and the images
-// (SharedImage.Err) where the platform has no mmap.
 var errNoMappings = fmt.Errorf("wasm2go: memory mappings are not supported on this platform: %w", errors.ErrUnsupported)
 
-// forkRuntimeMapping is ForkMemory's duplicate of m's memory and m's
-// memory.size, while nothing but the caller enters m: nil memory when m's
-// memory is no runtime mapping. Writes from other goroutines (a signal's
-// flag) go through accessMemory, which takes the lock held here.
 func forkRuntimeMapping(m *Module) (memory []byte, memSize uint64, err error) {
 	m.MemMu.Lock()
 	defer m.MemMu.Unlock()
@@ -424,19 +519,14 @@ func forkRuntimeMapping(m *Module) (memory []byte, memSize uint64, err error) {
 	return memory, memSize, err
 }
 
-// fork returns the duplicate ForkMemory makes of the memory r is, of which
-// size bytes are the instance's memory; threads tells that other threads of
-// the instance may run.
 func (r *runtimeMapping) fork(size uint64, threads bool) ([]byte, error) {
 	mem := unsafe.Slice(r.start, r.length)
 	runtimeMappings.Lock()
 	image, overlays, attached, copied := r.image, slices.Clone(r.overlays), r.attached, r.copied
 	runtimeMappings.Unlock()
-	// (spaced: two opening braces start an action of the template)
+
 	whole := []pageRun{{from: 0, to: size}}
-	// runs are the pages of the memory the process has written (ok), which
-	// are all that anonymous memory holds and all that a private mapping
-	// of an image holds apart from the image.
+
 	runs, written, ok := whole, size, false
 	if cowSupported {
 		var err error
@@ -449,9 +539,18 @@ func (r *runtimeMapping) fork(size uint64, threads bool) ([]byte, error) {
 	}
 	copying := written + pageRunsLength(overlays)
 	if ok && !threads && attached == 0 {
-		keep := whole // what a new image holds that is not zeros
-		if image == nil {
+		keep := whole
+		switch {
+		case image == nil:
 			keep = runs
+		case image.ranges != nil:
+			keep = runs
+			for _, r := range image.ranges {
+				if r.from >= size {
+					break
+				}
+				keep = addPageRun(keep, pageRun{from: r.from, to: min(r.to, size)})
+			}
 		}
 		if copied+copying >= pageRunsLength(keep) {
 			remap, err := remapUncharged()
@@ -464,7 +563,15 @@ func (r *runtimeMapping) fork(size uint64, threads bool) ([]byte, error) {
 					return nil, err
 				}
 				if img != nil {
-					return r.rebase(img, mem)
+					child, err := r.rebase(img, mem)
+					if err != nil {
+						return nil, err
+					}
+
+					if err := decommitLinearMemory(mem, size, uint64(len(mem))); err != nil {
+						return nil, errors.Join(err, unmapMemory(child))
+					}
+					return child, nil
 				}
 			}
 		}
@@ -472,7 +579,7 @@ func (r *runtimeMapping) fork(size uint64, threads bool) ([]byte, error) {
 	var child []byte
 	var err error
 	if ok && image != nil {
-		child, err = mmapImage(image.f, r.length)
+		child, err = mapImage(image, r.length)
 	} else {
 		image = nil
 		child, err = mmapAnonymous(r.length)
@@ -489,10 +596,6 @@ func (r *runtimeMapping) fork(size uint64, threads bool) ([]byte, error) {
 	return child, nil
 }
 
-// rebase makes img, a file that holds what mem, the memory r is, holds,
-// the image r is a private mapping of: the duplicate of the memory is a
-// mapping of it first, then mem is mapped onto it at its address, and r's
-// image is img from then on.
 func (r *runtimeMapping) rebase(img *memImage, mem []byte) ([]byte, error) {
 	child, err := mmapImage(img.f, r.length)
 	if err != nil {
@@ -513,7 +616,6 @@ func (r *runtimeMapping) rebase(img *memImage, mem []byte) ([]byte, error) {
 	return child, nil
 }
 
-// closeUnheldImage closes img, which no mapping holds.
 func closeUnheldImage(img *memImage) error {
 	if img.refs > 0 {
 		return nil
@@ -521,14 +623,12 @@ func closeUnheldImage(img *memImage) error {
 	return img.f.Close()
 }
 
-// copyPageRuns copies the runs of src into dst.
 func copyPageRuns(dst, src []byte, runs []pageRun) {
 	for _, r := range runs {
 		copy(dst[r.from:r.to], src[r.from:r.to])
 	}
 }
 
-// pageRunsLength is the total length of runs.
 func pageRunsLength(runs []pageRun) uint64 {
 	var n uint64
 	for _, r := range runs {
@@ -537,7 +637,6 @@ func pageRunsLength(runs []pageRun) uint64 {
 	return n
 }
 
-// pageRun is a run of pages, as byte offsets into a mapping.
 type pageRun struct{ from, to uint64 }
 
 // UnmapMemory releases a mapping returned by MapMemory, SharedImage.Memory or
@@ -549,8 +648,6 @@ type pageRun struct{ from, to uint64 }
 // and a later CloseAll leaves it alone.
 func UnmapMemory(mem []byte) error { return unmapMemory(mem) }
 
-// unmapMemory unmaps mem: a runtime mapping, whole, or a mapping no record
-// holds (mmapShared's), as it is.
 func unmapMemory(mem []byte) error {
 	if len(mem) == 0 {
 		return nil
@@ -562,20 +659,13 @@ func unmapMemory(mem []byte) error {
 	return errors.Join(munmap(unsafe.Slice(r.start, r.length)), closing)
 }
 
-// memImage is a file that holds an image of a linear memory (an unlinked
-// temporary file, or a file in memory only), counted by what holds it:
-// the runtime mappings of it that unmapMemory has not released, and the
-// SharedImage it is of, which holds it for good. The file is closed when
-// nothing holds it; the mappings made of it keep its pages. refs is
-// guarded by runtimeMappings.
 type memImage struct {
 	f    *os.File
 	refs int
+
+	ranges []pageRun
 }
 
-// release counts one holder of i out, closing the file when it was the
-// last, and returns the error of the close. Caller holds runtimeMappings;
-// i may be nil.
 func (i *memImage) release() error {
 	if i == nil {
 		return nil
@@ -586,41 +676,23 @@ func (i *memImage) release() error {
 	return i.f.Close()
 }
 
-// runtimeMapping is a mapping of an instance's memory the runtime made
-// (MapMemory, SharedImage.Memory, ForkMemory) that unmapMemory has not
-// released. It is the runtime's own and does not move: an instance on it
-// never grows past it. The wasi runtime attaches System V shared memory
-// segments over parts of an instance's memory that is one (Ipc_shmat).
-// The mapping an image is built in place on (mmapShared) is not one: what
-// a segment holds is not the image's. Its fields but start and length are
-// guarded by runtimeMappings.
 type runtimeMapping struct {
 	start  *byte
 	length int
-	// image is the file the mapping is a private mapping of, nil for
-	// anonymous memory. The pages the instance has written are the
-	// process's own.
+
 	image *memImage
-	// overlays are the parts of the mapping that System V shared memory
-	// segments have been attached over since it became what it is
-	// (noteSegment), detached or not: what they hold is neither the
-	// image's nor what a page map tells. attached is how many segments are
-	// attached now.
+
 	overlays []pageRun
 	attached int
-	// copied is how many bytes the forks of the instance have copied since
-	// its image was made (see ForkMemory).
+
 	copied uint64
 }
 
-// runtimeMappings holds the runtimeMappings, by their first byte.
 var runtimeMappings = struct {
 	sync.Mutex
 	byStart map[*byte]*runtimeMapping
 }{byStart: map[*byte]*runtimeMapping{}}
 
-// recordRuntimeMapping records mem, a private mapping the runtime has just
-// made of image (nil for anonymous memory).
 func recordRuntimeMapping(mem []byte, image *memImage) {
 	runtimeMappings.Lock()
 	defer runtimeMappings.Unlock()
@@ -631,10 +703,6 @@ func recordRuntimeMapping(mem []byte, image *memImage) {
 	runtimeMappings.byStart[start] = &runtimeMapping{start: start, length: len(mem), image: image}
 }
 
-// forgetRuntimeMapping removes mem, which is about to be unmapped, from
-// runtimeMappings, and returns its record, or nil when it has none, and the
-// error of the release of its image. A whileRuntimeMapped on it that has
-// begun ends first.
 func forgetRuntimeMapping(mem []byte) (*runtimeMapping, error) {
 	runtimeMappings.Lock()
 	defer runtimeMappings.Unlock()
@@ -647,9 +715,6 @@ func forgetRuntimeMapping(mem []byte) (*runtimeMapping, error) {
 	return r, r.image.release()
 }
 
-// noteSegment records that a System V shared memory segment has been
-// attached over at, a part of m (attached), or detached from it. The
-// caller is the f of a whileRuntimeMapped on m.
 func noteSegment(m *runtimeMapping, at []byte, attached bool) {
 	if !attached {
 		m.attached--
@@ -660,10 +725,6 @@ func noteSegment(m *runtimeMapping, at []byte, attached bool) {
 	m.attached++
 }
 
-// addPageRun returns runs, which are in order and apart, with r added: r
-// and the runs it overlaps or touches become one run. So the runs a
-// mapping records stay as many as the separate parts of it they cover,
-// however often a part is recorded.
 func addPageRun(runs []pageRun, r pageRun) []pageRun {
 	merged := make([]pageRun, 0, len(runs)+1)
 	for _, o := range runs {
@@ -678,8 +739,6 @@ func addPageRun(runs []pageRun, r pageRun) []pageRun {
 	return merged
 }
 
-// runtimeMappingOf returns the runtimeMapping mem, an instance's memory,
-// is, or nil.
 func runtimeMappingOf(mem []byte) *runtimeMapping {
 	runtimeMappings.Lock()
 	defer runtimeMappings.Unlock()
@@ -690,8 +749,6 @@ func runtimeMappingOf(mem []byte) *runtimeMapping {
 	return m
 }
 
-// whileRuntimeMapped runs f while m has not been released, and reports
-// whether it ran f: m is not released before f returns.
 func whileRuntimeMapped(m *runtimeMapping, f func()) bool {
 	runtimeMappings.Lock()
 	defer runtimeMappings.Unlock()

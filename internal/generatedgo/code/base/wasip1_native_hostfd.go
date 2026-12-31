@@ -8,8 +8,6 @@ import (
 	"time"
 )
 
-// The events of poll(2), which have the same bits on every host this file
-// is built for.
 const (
 	hostPollIn  int16 = 0x1
 	hostPollOut int16 = 0x4
@@ -17,26 +15,18 @@ const (
 	hostPollHup int16 = 0x10
 )
 
-// hostPoll is struct pollfd.
 type hostPoll struct {
 	fd      int32
 	events  int16
 	revents int16
 }
 
-// hostName is one name of a directory with the file type the directory
-// records for it, and its inode number where the directory records that
-// too (0 where it does not).
 type hostName struct {
 	name string
 	typ  uint8
 	ino  uint64
 }
 
-// hostDirListing lists a directory of the host's in the order the system
-// gives its names, with "." and ".." where osFileDirents has them: a
-// directory opened through the host's file system (an *os.File, which HostFS
-// opens). ok is false for a directory of another file system.
 func hostDirListing(f File) (list []os.DirEntry, ok bool, err error) {
 	var dir *os.File
 	var names []hostName
@@ -57,12 +47,11 @@ func hostDirListing(f File) (list []os.DirEntry, ok bool, err error) {
 	return list, true, nil
 }
 
-// hostDirEntry is an entry of a directory of the host's, open as dir.
 type hostDirEntry struct {
 	dir  *os.File
 	name string
-	typ  uint8  // d_type
-	ino  uint64 // d_ino, 0 where the directory does not record it
+	typ  uint8
+	ino  uint64
 }
 
 func (e *hostDirEntry) inode() uint64 { return e.ino }
@@ -70,7 +59,7 @@ func (e *hostDirEntry) inode() uint64 { return e.ino }
 func (e *hostDirEntry) Name() string { return e.name }
 func (e *hostDirEntry) IsDir() bool  { return e.Type().IsDir() }
 func (e *hostDirEntry) Type() os.FileMode {
-	// The values of d_type are the file type bits of a mode, shifted.
+
 	switch uint32(e.typ) << 12 {
 	case syscall.S_IFDIR:
 		return os.ModeDir
@@ -87,9 +76,7 @@ func (e *hostDirEntry) Type() os.FileMode {
 	case syscall.S_IFREG:
 		return 0
 	}
-	// The directory does not say (DT_UNKNOWN): the file does. A file that
-	// cannot be asked leaves the type unknown. Type has no error to return,
-	// and the listing goes on: the name is listed, and the guest stats it.
+
 	fi, err := e.Info()
 	if err != nil {
 		return os.ModeIrregular
@@ -97,20 +84,14 @@ func (e *hostDirEntry) Type() os.FileMode {
 	return fi.Mode().Type()
 }
 
-// Info describes the entry's file through the directory's descriptor
-// (lstatAt): no path of the host is looked up, so a directory of a HostFS
-// root says nothing of a file outside it.
 func (e *hostDirEntry) Info() (os.FileInfo, error) {
 	return lstatAt(e.dir, e.name)
 }
 
-// hostHungUp asks the host whether a descriptor of its own has been hung up
-// on (POLLHUP).
 func hostHungUp(fd uintptr) bool {
 	return hostReadyNow(int(fd), hostPollIn)&hostPollHup != 0
 }
 
-// hostReadyNow reports which of events descriptor fd has right now.
 func hostReadyNow(fd int, events int16) int16 {
 	set := [1]hostPoll{{fd: int32(fd), events: events}}
 	for {
@@ -119,28 +100,15 @@ func hostReadyNow(fd int, events int16) int16 {
 			continue
 		}
 		if errno != 0 {
-			// The host cannot say: the call on the descriptor will.
+
 			return events
 		}
 		return set[0].revents
 	}
 }
 
-// hostPolls says that the host can wait for its descriptors in poll(2): see
-// hostWaitReady.
 const hostPolls = true
 
-// hostWaitReady asks poll(2) about descriptors fds, each for what wants
-// says (hostWant...), and records in ready which are: at once when until
-// has passed, otherwise waiting until one is, until passes (the zero time
-// is no limit) or wake (-1 for none) is readable. Whatever poll(2) reports
-// of a descriptor asked about input or room makes it ready, and the call on
-// it tells what it was: input or room, the end of input or a hang-up
-// (POLLHUP), an error (POLLERR), or a device poll(2) does not support
-// (POLLNVAL, which darwin reports of /dev/null, and poll(2) of a number
-// closed meanwhile). One asked about failure is ready on POLLERR or POLLHUP
-// only. hungUp, when not nil, records which of the ready ones poll(2)
-// reported hung up on (POLLHUP).
 func hostWaitReady(fds []uintptr, wants []int, ready, hungUp []bool, until time.Time, wake int) error {
 	set := make([]hostPoll, len(fds), len(fds)+1)
 	for i, fd := range fds {
@@ -170,7 +138,7 @@ func hostWaitReady(fds []uintptr, wants []int, ready, hungUp []bool, until time.
 		found := false
 		for i := range fds {
 			if wants[i] == hostWantFailure && set[i].revents&(hostPollErr|hostPollHup) == 0 && set[i].revents != 0 {
-				// It would be reported at once again: not watched any more.
+
 				set[i].fd = -1
 			} else if set[i].revents != 0 {
 				ready[i], found = true, true
@@ -185,8 +153,6 @@ func hostWaitReady(fds []uintptr, wants []int, ready, hungUp []bool, until time.
 	}
 }
 
-// hostWakeWrite writes a byte to the write end of a wake pipe. A full pipe
-// is readable already.
 func hostWakeWrite(w int) error {
 	for {
 		_, err := syscall.Write(w, []byte{0})
@@ -200,7 +166,6 @@ func hostWakeWrite(w int) error {
 	}
 }
 
-// hostWakeDrain reads a wake pipe empty.
 func hostWakeDrain(r int) error {
 	var buf [64]byte
 	for {

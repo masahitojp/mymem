@@ -2,16 +2,10 @@
 
 package base
 
-// Numbers of the operating system (see "the numbers of the operating
-// system" in wasip1_native_posix.go). A family is a kind of number, and a
-// name is the one the number has in C.
-
 import "syscall"
 
-// hostNumbers holds the numbers of linux that package syscall has on every
-// architecture, by family and name.
 var hostNumbers = map[int32][]hostNumber{
-	1: { // errno
+	1: {
 		{"E2BIG", int64(syscall.E2BIG)},
 		{"EACCES", int64(syscall.EACCES)},
 		{"EADDRINUSE", int64(syscall.EADDRINUSE)},
@@ -146,7 +140,7 @@ var hostNumbers = map[int32][]hostNumber{
 		{"EUSERS", int64(syscall.EUSERS)},
 		{"EXFULL", int64(syscall.EXFULL)},
 	},
-	2: { // signal
+	2: {
 		{"SIGHUP", int64(syscall.SIGHUP)},
 		{"SIGINT", int64(syscall.SIGINT)},
 		{"SIGQUIT", int64(syscall.SIGQUIT)},
@@ -181,7 +175,7 @@ var hostNumbers = map[int32][]hostNumber{
 		{"SIGPWR", int64(syscall.SIGPWR)},
 		{"SIGSYS", int64(syscall.SIGSYS)},
 	},
-	3: { // open
+	3: {
 		{"O_RDONLY", int64(syscall.O_RDONLY)},
 		{"O_WRONLY", int64(syscall.O_WRONLY)},
 		{"O_RDWR", int64(syscall.O_RDWR)},
@@ -200,28 +194,28 @@ var hostNumbers = map[int32][]hostNumber{
 		{"O_TRUNC", int64(syscall.O_TRUNC)},
 		{"O_CLOEXEC", int64(syscall.O_CLOEXEC)},
 	},
-	5: { // af
+	5: {
 		{"AF_UNSPEC", int64(syscall.AF_UNSPEC)},
 		{"AF_INET", int64(syscall.AF_INET)},
 		{"AF_INET6", int64(syscall.AF_INET6)},
 		{"AF_UNIX", int64(syscall.AF_UNIX)},
 		{"AF_LOCAL", int64(syscall.AF_LOCAL)},
 	},
-	6: { // socktype
+	6: {
 		{"SOCK_STREAM", int64(syscall.SOCK_STREAM)},
 		{"SOCK_DGRAM", int64(syscall.SOCK_DGRAM)},
 		{"SOCK_RAW", int64(syscall.SOCK_RAW)},
 		{"SOCK_SEQPACKET", int64(syscall.SOCK_SEQPACKET)},
 		{"SOCK_RDM", int64(syscall.SOCK_RDM)},
 	},
-	7: { // sockflag
+	7: {
 		{"SOCK_NONBLOCK", int64(syscall.SOCK_NONBLOCK)},
 		{"SOCK_CLOEXEC", int64(syscall.SOCK_CLOEXEC)},
 	},
-	8: { // sol
+	8: {
 		{"SOL_SOCKET", int64(syscall.SOL_SOCKET)},
 	},
-	9: { // so
+	9: {
 		{"SO_ACCEPTCONN", int64(syscall.SO_ACCEPTCONN)},
 		{"SO_BROADCAST", int64(syscall.SO_BROADCAST)},
 		{"SO_DEBUG", int64(syscall.SO_DEBUG)},
@@ -241,7 +235,7 @@ var hostNumbers = map[int32][]hostNumber{
 		{"SO_PROTOCOL", int64(syscall.SO_PROTOCOL)},
 		{"SO_DOMAIN", int64(syscall.SO_DOMAIN)},
 	},
-	10: { // ip
+	10: {
 		{"IP_ADD_MEMBERSHIP", int64(syscall.IP_ADD_MEMBERSHIP)},
 		{"IP_ADD_SOURCE_MEMBERSHIP", int64(syscall.IP_ADD_SOURCE_MEMBERSHIP)},
 		{"IP_DROP_MEMBERSHIP", int64(syscall.IP_DROP_MEMBERSHIP)},
@@ -262,7 +256,7 @@ var hostNumbers = map[int32][]hostNumber{
 		{"IP_TRANSPARENT", int64(syscall.IP_TRANSPARENT)},
 		{"IP_TTL", int64(syscall.IP_TTL)},
 	},
-	11: { // ipv6
+	11: {
 		{"IPV6_ADD_MEMBERSHIP", int64(syscall.IPV6_ADD_MEMBERSHIP)},
 		{"IPV6_DROP_MEMBERSHIP", int64(syscall.IPV6_DROP_MEMBERSHIP)},
 		{"IPV6_JOIN_GROUP", int64(syscall.IPV6_JOIN_GROUP)},
@@ -278,7 +272,7 @@ var hostNumbers = map[int32][]hostNumber{
 		{"IPV6_UNICAST_HOPS", int64(syscall.IPV6_UNICAST_HOPS)},
 		{"IPV6_V6ONLY", int64(syscall.IPV6_V6ONLY)},
 	},
-	12: { // tcp
+	12: {
 		{"TCP_CONGESTION", int64(syscall.TCP_CONGESTION)},
 		{"TCP_CORK", int64(syscall.TCP_CORK)},
 		{"TCP_DEFER_ACCEPT", int64(syscall.TCP_DEFER_ACCEPT)},
@@ -294,7 +288,7 @@ var hostNumbers = map[int32][]hostNumber{
 		{"TCP_SYNCNT", int64(syscall.TCP_SYNCNT)},
 		{"TCP_WINDOW_CLAMP", int64(syscall.TCP_WINDOW_CLAMP)},
 	},
-	13: { // msg
+	13: {
 		{"MSG_PEEK", int64(syscall.MSG_PEEK)},
 		{"MSG_WAITALL", int64(syscall.MSG_WAITALL)},
 		{"MSG_TRUNC", int64(syscall.MSG_TRUNC)},
@@ -305,7 +299,7 @@ var hostNumbers = map[int32][]hostNumber{
 		{"MSG_DONTROUTE", int64(syscall.MSG_DONTROUTE)},
 		{"MSG_CTRUNC", int64(syscall.MSG_CTRUNC)},
 	},
-	20: { // fcntl
+	20: {
 		{"F_DUPFD", int64(syscall.F_DUPFD)},
 		{"F_DUPFD_CLOEXEC", int64(syscall.F_DUPFD_CLOEXEC)},
 		{"F_GETFD", int64(syscall.F_GETFD)},
@@ -318,7 +312,7 @@ var hostNumbers = map[int32][]hostNumber{
 		{"F_GETOWN", int64(syscall.F_GETOWN)},
 		{"F_SETOWN", int64(syscall.F_SETOWN)},
 	},
-	21: { // ioctl
+	21: {
 		{"TCGETS", int64(syscall.TCGETS)},
 		{"TCSETS", int64(syscall.TCSETS)},
 		{"TIOCEXCL", int64(syscall.TIOCEXCL)},
