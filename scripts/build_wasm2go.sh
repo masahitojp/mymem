@@ -32,3 +32,14 @@ git apply "$patches/memory32-bounds-subsumption.patch"
 go test -count=1 ./internal/ssa ./internal/ssa/pass ./internal/codegen \
   -run 'Test(TrappingLoadIsObservable|DCEKeepsTrappingLoad|MemoryAccessWidths|PureMemory32|Subsumed|ComputeSubsumedBounds)'
 go build -mod=readonly -trimpath -buildvcs=false -p 4 -o "$work/wasm2go-fixed" ./cmd/wasm2go
+
+# A converter-only rebuild must preserve the original guest checksum.
+# On a fresh full build, build_guest.sh writes both entries after mysqld finishes.
+manifest="$work/artifacts.sha256"
+if [[ -f "$manifest" ]]; then
+  digest=$(sha256sum < "$work/wasm2go-fixed" | awk '{print $1}')
+  tmp=$(mktemp "$work/artifacts.sha256.XXXXXXXX")
+  awk '$2 != "wasm2go-fixed"' "$manifest" > "$tmp"
+  printf '%s  wasm2go-fixed\n' "$digest" >> "$tmp"
+  mv "$tmp" "$manifest"
+fi

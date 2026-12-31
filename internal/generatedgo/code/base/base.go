@@ -1415,7 +1415,8 @@ func AtomicWait(m *Module, ea uint64, timeout int64, stillEqual func() bool) int
 // threadPool stays deliberately small: a TID counter, a WaitGroup so a host
 // can await quiescence, and the wait/notify parking lot — whose map is only
 // allocated if an agent actually blocks.
-// memBound is always guest-visible logical size in mariamem.
+//
+// memBound returns the guest-visible logical memory size in bytes.
 func MemBound(m *Module) uint64 { return m.MemSize.Load() }
 
 // forceContendedAtomics is used by deterministic host-side Wait fixtures.

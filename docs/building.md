@@ -80,6 +80,9 @@ directory with `bash scripts/build_wasm2go.sh build/guest-work`. An optional
 second argument supplies a local converter archive. Both paths verify its
 SHA-256 against `guest/inputs.json` before extraction. The build runs focused
 tests of the SSA and memory32 changes before compiling the converter.
+If `artifacts.sha256` exists, a successful rebuild updates only the
+`wasm2go-fixed` checksum. Run `sha256sum -c artifacts.sha256` from the
+work directory to verify both artifacts.
 
 The converter applies `mymem.patch` for runtime compatibility, then
 `memory32-bounds-subsumption.patch` to reuse scalar bounds checks proven
