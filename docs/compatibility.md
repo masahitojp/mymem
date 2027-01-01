@@ -84,6 +84,12 @@ resetting Live. Go `MaxForks: 0` and Python `max_forks=None` select a finite
 automatic limit. Go also offers `Prewarm`, disabled by default. In Python,
 `fork(timeout=...)` bounds the wait for capacity. Startup has its own timeout.
 
+Each Start, Fork and Live generation has its own UUIDv4. Reconnecting to
+the same server returns the same value from `SELECT @@server_uuid`.
+Through beta.2, independent servers could share the template UUID. If your
+tests cache a server UUID, read it again after a successful Live reset.
+Use the snapshot's application data to identify a shared seed.
+
 Live keeps the same endpoint across resets. Close client pools first.
 The default drain timeout is five seconds. A busy reset preserves the old
 generation and its data. A successful reset replaces it with a fresh child
