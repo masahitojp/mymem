@@ -10,6 +10,7 @@ import socket
 import struct
 import time
 import unittest
+import uuid
 
 import mymem
 
@@ -158,6 +159,14 @@ class TestMyMemPythonE2E(unittest.TestCase):
         if not host_binary and not bundled_manifest.is_file():
             self.skipTest("MYMEM_HOST_BINARY is not set and no bundled wheel is installed")
 
+        seen = set()
+
+        def check_new_server(client):
+            value = client.query("SELECT @@server_uuid")[0][0]
+            self.assertEqual(uuid.UUID(value).version, 4)
+            self.assertNotIn(value, seen)
+            seen.add(value)
+
         # Exercise the bundled word-break data through the installed wheel.
         word_break = (
             "SELECT REGEXP_LIKE('東京', "
@@ -168,6 +177,7 @@ class TestMyMemPythonE2E(unittest.TestCase):
             start_ms = (time.monotonic() - t0) * 1000
             info = db.connection_info()
             with _connect(info) as conn:
+                check_new_server(conn)
                 self.assertEqual(conn.query(word_break), [("1",)])
                 version = conn.query("SELECT VERSION()")[0][0]
                 self.assertIsNotNone(version)
@@ -186,6 +196,7 @@ class TestMyMemPythonE2E(unittest.TestCase):
                 with snap.fork() as fork1:
                     fork1_ms = (time.monotonic() - t_fork) * 1000
                     with _connect(fork1.connection_info()) as c1:
+                        check_new_server(c1)
                         self.assertEqual(c1.query(word_break), [("1",)])
                         self.assertEqual(c1.query("SELECT id, name FROM items ORDER BY id"), [("1", "seed")])
                         c1.query("INSERT INTO items VALUES (2, 'fork1')")
@@ -197,6 +208,7 @@ class TestMyMemPythonE2E(unittest.TestCase):
                 # Fork 2: must see clean seed baseline
                 with snap.fork() as fork2:
                     with _connect(fork2.connection_info()) as c2:
+                        check_new_server(c2)
                         self.assertEqual(c2.query("SELECT id, name FROM items ORDER BY id"), [("1", "seed")])
 
                 # Live: stable port across Reset()
@@ -208,6 +220,7 @@ class TestMyMemPythonE2E(unittest.TestCase):
                     gen_before = live.status()["generation"]
 
                     with _connect(live_info) as cl:
+                        check_new_server(cl)
                         self.assertEqual(cl.query("SELECT id, name FROM items ORDER BY id"), [("1", "seed")])
                         cl.query("INSERT INTO items VALUES (99, 'dirty-live')")
                         self.assertEqual(
@@ -223,6 +236,7 @@ class TestMyMemPythonE2E(unittest.TestCase):
                     self.assertGreater(live.status()["generation"], gen_before)
 
                     with _connect(live.connection_info()) as cl2:
+                        check_new_server(cl2)
                         self.assertEqual(cl2.query(word_break), [("1",)])
                         self.assertEqual(cl2.query("SELECT id, name FROM items ORDER BY id"), [("1", "seed")])
 

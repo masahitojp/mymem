@@ -393,6 +393,9 @@ func StartMySQL84(
 	if err != nil {
 		return nil, fmt.Errorf("mount prepared BlockMemFS datadir: %w", err)
 	}
+	if err := installServerUUID(fsys); err != nil {
+		return nil, errors.Join(fmt.Errorf("prepare server UUID: %w", err), maps.Close())
+	}
 	icu, err := mountICU(fsys)
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("mount ICU: %w", err), maps.Close())
