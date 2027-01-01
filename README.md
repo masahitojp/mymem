@@ -26,6 +26,28 @@ For downloads from GitHub Releases, see
 See the [Go and Python beta compatibility policy](https://github.com/masahitojp/mymem/blob/main/docs/compatibility.md)
 for supported APIs, lifecycle guarantees and migration steps from alpha.
 
+## Identify a server in test logs
+
+Use `db.ServerUUID()` in Go or `db.server_uuid` in Python for the UUID
+reported by `SELECT @@server_uuid`. Reading this value requires no SQL
+connection. It stays available after the database closes.
+
+A Live endpoint keeps its port when a reset replaces the server. Read the
+generation and UUID together when logging the current server.
+
+```go
+id := live.Identity()
+log.Printf("state=%s generation=%d uuid=%s", id.State, id.Generation, id.ServerUUID)
+```
+
+```python
+identity = live.identity()
+print(identity.state, identity.generation, identity.server_uuid)
+```
+
+Only a ready endpoint has a serving UUID. A later reset can change the
+generation before your next query.
+
 ## Use your application's test account
 
 Pass a disposable username and password to keep the same application settings

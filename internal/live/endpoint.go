@@ -15,6 +15,7 @@ import (
 )
 
 type Child interface {
+	ServerUUID() string
 	Address() string
 	Capacity() int
 	WaitDisconnected(context.Context) error
@@ -46,6 +47,14 @@ func (f Factory) reserve(ctx context.Context, recover bool) (*Reservation, error
 		return f.Reserve(ctx, recover)
 	}
 	return &Reservation{Start: f.Start, Cancel: func() {}}, nil
+}
+
+// Identity describes one observation of the endpoint. ServerUUID is empty
+// unless the observed state is ready.
+type Identity struct {
+	State      string `json:"state"`
+	Generation uint64 `json:"generation"`
+	ServerUUID string `json:"server_uuid"`
 }
 
 type Status struct {
@@ -274,6 +283,21 @@ func (e *Endpoint) Port() int { return e.listener.Addr().(*net.TCPAddr).Port }
 func (e *Endpoint) Status() Status {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	return e.statusLocked()
+}
+
+func (e *Endpoint) Identity() Identity {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	s := e.statusLocked()
+	id := Identity{State: s.State, Generation: s.Generation}
+	if s.State == "ready" {
+		id.ServerUUID = e.child.ServerUUID()
+	}
+	return id
+}
+
+func (e *Endpoint) statusLocked() Status {
 	s := e.status
 	s.ActiveConnections = len(e.clients)
 	if s.State == "ready" && e.child.Failure() != nil {
@@ -412,6 +436,19 @@ func (e *Endpoint) cleanup(children []Child) error {
 	return err
 }
 func (e *Endpoint) Reset(ctx context.Context, drain time.Duration) error {
+	_, err := e.ResetWithIdentity(ctx, drain)
+	return err
+}
+
+// ResetWithIdentity returns the generation committed by this call, even if
+// another reset completes before the caller consumes the result.
+func (e *Endpoint) ResetWithIdentity(ctx context.Context, drain time.Duration) (Identity, error) {
+	var committed Identity
+	err := e.reset(ctx, drain, &committed)
+	return committed, err
+}
+
+func (e *Endpoint) reset(ctx context.Context, drain time.Duration, committed *Identity) error {
 	if drain <= 0 {
 		return failure("invalid_options", "live_precondition", errors.New("drain timeout must be positive"))
 	}
@@ -523,6 +560,7 @@ func (e *Endpoint) Reset(ctx context.Context, drain time.Duration) error {
 		e.retired = false
 		e.status.State = "ready"
 		e.status.Generation++
+		*committed = Identity{State: "ready", Generation: e.status.Generation, ServerUUID: candidate.ServerUUID()}
 		e.status.CleanupError = ""
 		e.signal()
 	}

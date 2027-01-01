@@ -159,6 +159,7 @@ func (t *tailBuffer) String() string {
 }
 
 type mysql84Service struct {
+	serverUUID         string
 	mu                 sync.Mutex
 	build              string
 	port               int
@@ -393,7 +394,8 @@ func StartMySQL84(
 	if err != nil {
 		return nil, fmt.Errorf("mount prepared BlockMemFS datadir: %w", err)
 	}
-	if err := installServerUUID(fsys); err != nil {
+	serverUUID, err := installServerUUID(fsys)
+	if err != nil {
 		return nil, errors.Join(fmt.Errorf("prepare server UUID: %w", err), maps.Close())
 	}
 	icu, err := mountICU(fsys)
@@ -439,6 +441,7 @@ func StartMySQL84(
 
 	tail := &tailBuffer{max: 4096, out: stderr}
 	svc := &mysql84Service{
+		serverUUID:       serverUUID,
 		build:            GuestSHA256,
 		port:             port,
 		capacity:         capacity,
@@ -615,7 +618,8 @@ func (s *mysql84Service) waitReady(ctx context.Context, readyTLS *tls.Config) er
 	}
 }
 
-func (s *mysql84Service) Port() int { return s.port }
+func (s *mysql84Service) ServerUUID() string { return s.serverUUID }
+func (s *mysql84Service) Port() int          { return s.port }
 
 func (s *mysql84Service) admitActive(ctx context.Context) error {
 	s.mu.Lock()

@@ -30,6 +30,19 @@ class TransactionActive(HostError):
     pass
 
 
+def _server_uuid(value):
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", value
+    ):
+        raise HostError("Invalid server UUID from host", code="protocol", stage="identity")
+    return value
+
+
+def _require_identity(session):
+    if "server-uuid-v1" not in session.capabilities:
+        raise HostError("Host lacks server-uuid-v1", code="unsupported", stage="identity")
+
+
 def _positive(value):
     if not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
         raise ValueError("timeouts must be positive and finite")
@@ -305,6 +318,8 @@ class Database:
             self._handle = ready["handle"]
             if self._remote is not None:
                 self._remote.target_handle = self._handle
+            self._server_uuid = (_server_uuid(ready.get("server_uuid"))
+                                 if "server-uuid-v1" in session.capabilities else None)
             self.id = ready["id"]
             self.capabilities = tuple(ready["capabilities"])
             self.diagnostics = {key: ready[key] for key in ("pid", "runtime_pid")}
@@ -362,6 +377,12 @@ class Database:
             if not self._closed and not self._session.failed:
                 self._logs = self._request("logs").get("logs", self._logs)
             return self._logs
+
+    @property
+    def server_uuid(self):
+        """Startup UUID retained after close or consuming capture, independent of health."""
+        _require_identity(self._session)
+        return self._server_uuid
 
     def connection_info(self):
         if self.closed:
@@ -462,6 +483,7 @@ class Database:
             baseline = None
             try:
                 baseline = Snapshot._from_host(self._session, reply["snapshot"], self._options, reply["max_forks"])
+                baseline._source_uuid = self._server_uuid
                 baseline._tls = self._tls
                 baseline._account = self._account
                 baseline._sql_mode = self._sql_mode
@@ -515,7 +537,7 @@ def start(**options):
 
 
 from .snapshot import Snapshot
-from .live import Live
+from .live import Live, LiveIdentity
 from .dump import DumpImportError, import_dump
 
 from ._prepare import PrepareCommand

@@ -29,11 +29,12 @@ func TestInstallServerUUID(t *testing.T) {
 	// A clean template may omit auto.cnf. A captured datadir includes it.
 	var previous string
 	for range 2 {
-		if err := installServerUUID(fsys); err != nil {
+		uuid, err := installServerUUID(fsys)
+		if err != nil {
 			t.Fatal(err)
 		}
 		got := read()
-		if !serverUUIDFile.MatchString(got) || got == previous {
+		if got != "[auto]\nserver-uuid="+uuid+"\n" || !serverUUIDFile.MatchString(got) || got == previous {
 			t.Fatalf("unexpected auto.cnf: %q", got)
 		}
 		previous = got
@@ -42,7 +43,7 @@ func TestInstallServerUUID(t *testing.T) {
 		if err := fsys.WriteFile(autoCNF, []byte(input), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if err := installServerUUID(fsys); err == nil {
+		if _, err := installServerUUID(fsys); err == nil {
 			t.Fatalf("accepted %q", input)
 		}
 		if read() != input {
@@ -56,7 +57,7 @@ func TestInstallServerUUIDReadFailure(t *testing.T) {
 	if err := fsys.MkdirAll(autoCNF, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := installServerUUID(fsys); err == nil {
+	if _, err := installServerUUID(fsys); err == nil {
 		t.Fatal("expected directory read failure")
 	}
 	info, err := fsys.Stat(autoCNF)

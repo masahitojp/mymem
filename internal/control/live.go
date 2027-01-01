@@ -27,8 +27,9 @@ type liveChild struct {
 func (c *liveChild) Address() string {
 	return net.JoinHostPort("127.0.0.1", strconv.Itoa(c.db.server.Port()))
 }
-func (c *liveChild) Capacity() int  { return c.db.server.Capacity() + host.MySQLTransportHeadroom }
-func (c *liveChild) Failure() error { return c.db.server.Failure() }
+func (c *liveChild) ServerUUID() string { return c.db.server.ServerUUID() }
+func (c *liveChild) Capacity() int      { return c.db.server.Capacity() + host.MySQLTransportHeadroom }
+func (c *liveChild) Failure() error     { return c.db.server.Failure() }
 func (c *liveChild) WaitDisconnected(ctx context.Context) error {
 	c.mu.Lock()
 	closed := c.db.closed
@@ -160,7 +161,10 @@ func (m *manager) callLive(ctx context.Context, r Request) (map[string]any, erro
 		return map[string]any{"closed": true}, diagnostic.Wrap("closed", "live_control", errors.New("live is closed"))
 	}
 	var err error
+	var committed endpoint.Identity
 	switch r.Op {
+	case "live_identity":
+		return map[string]any{"identity": live.Identity()}, nil
 	case "live_reset":
 		timeout, e := duration(r.Timeout, 120*time.Second)
 		if e != nil {
@@ -172,7 +176,7 @@ func (m *manager) callLive(ctx context.Context, r Request) (map[string]any, erro
 		}
 		operation, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
-		err = live.Reset(operation, drain)
+		committed, err = live.ResetWithIdentity(operation, drain)
 	case "live_close":
 		err = live.Close()
 		if err == nil {
@@ -181,6 +185,16 @@ func (m *manager) callLive(ctx context.Context, r Request) (map[string]any, erro
 			m.mu.Unlock()
 		}
 	}
-	status := live.Status()
-	return map[string]any{"status": status, "closed": status.State == "closed", "live_committed": r.Op == "live_reset" && err == nil}, err
+	return liveReply(live.Status(), committed), err
+}
+
+// Status may already describe a later reset. Only the commit record belongs
+// to this request. A zero identity means the request did not commit a reset.
+func liveReply(status endpoint.Status, committed endpoint.Identity) map[string]any {
+	ok := committed.State == "ready"
+	result := map[string]any{"status": status, "closed": status.State == "closed", "live_committed": ok}
+	if ok {
+		result["committed_identity"] = committed
+	}
+	return result
 }

@@ -272,6 +272,12 @@ func TestMySQL84PrewarmForkAndLiveReset(t *testing.T) {
 		_ = f1.Close()
 		t.Fatal(err)
 	}
+	var warmID string
+	if err := fconn.QueryRowContext(ctx, "SELECT @@server_uuid").Scan(&warmID); err != nil || warmID != f1.ServerUUID() {
+		fconn.Close()
+		f1.Close()
+		t.Fatalf("warm fork UUID=%q err=%v", warmID, err)
+	}
 	var seed string
 	if err := fconn.QueryRowContext(ctx, "SELECT v FROM items WHERE id = 1").Scan(&seed); err != nil || seed != "seed" {
 		_ = fconn.Close()
@@ -293,6 +299,17 @@ func TestMySQL84PrewarmForkAndLiveReset(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	checkIdentity := func(conn *sql.DB, generation uint64) string {
+		t.Helper()
+		id := live.Identity()
+		var sqlID string
+		if err := conn.QueryRowContext(ctx, "SELECT @@server_uuid").Scan(&sqlID); err != nil || id.State != "ready" || id.Generation != generation || id.ServerUUID != sqlID || sqlID == warmID {
+			conn.Close()
+			t.Fatalf("identity=%+v SQL=%q err=%v", id, sqlID, err)
+		}
+		return sqlID
+	}
+	initial := checkIdentity(lconn, 0)
 	if _, err := lconn.ExecContext(ctx, "INSERT INTO items VALUES (2, 'dirty')"); err != nil {
 		_ = lconn.Close()
 		t.Fatal(err)
@@ -317,6 +334,10 @@ func TestMySQL84PrewarmForkAndLiveReset(t *testing.T) {
 		t.Fatal(err)
 	}
 	var count int
+	if checkIdentity(lconn2, 1) == initial {
+		lconn2.Close()
+		t.Fatal("reset reused serving UUID")
+	}
 	if err := lconn2.QueryRowContext(ctx, "SELECT COUNT(*) FROM items").Scan(&count); err != nil || count != 1 {
 		_ = lconn2.Close()
 		t.Fatalf("after Live.Reset: count=%d err=%v", count, err)

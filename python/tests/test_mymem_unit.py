@@ -13,6 +13,27 @@ from mymem._artifacts import ArtifactError, resolve
 
 
 class TestMyMemPythonUnit(unittest.TestCase):
+    def test_identity_requires_host_capability_only_on_access(self):
+        for cls, read in ((mymem.Database, lambda db: db.server_uuid),
+                          (mymem.Live, lambda live: live.identity())):
+            obj = cls.__new__(cls)
+            obj._session = mock.Mock(capabilities=())
+            with self.assertRaises(mymem.HostError) as raised:
+                read(obj)
+            self.assertEqual(raised.exception.code, "unsupported")
+            obj._session.request.assert_not_called()
+
+    def test_identity_rejects_malformed_host_fields(self):
+        from mymem.live import _identity
+        for bad in (None, {}, {"state": "ready", "generation": 2, "server_uuid": "invalid"},
+                    {"state": "failed", "generation": 0, "server_uuid": "stale"},
+                    {"state": "closed", "generation": True, "server_uuid": ""}):
+            with self.assertRaises(mymem.HostError) as raised:
+                _identity(bad)
+            self.assertEqual(raised.exception.code, "protocol")
+        for state in ("draining", "switching", "failed", "closed"):
+            self.assertIsNone(_identity(dict(state=state, generation=3, server_uuid="")).server_uuid)
+
     def test_account_validation_before_resolve(self):
         with mock.patch("mymem.resolve", side_effect=AssertionError("resolved too early")):
             for values in ({"user": "app"}, {"database": "db"}, {"password": "secret"},

@@ -58,9 +58,10 @@ func echo(t *testing.T) *echoChild {
 	t.Cleanup(func() { _ = c.Close() })
 	return c
 }
-func (c *echoChild) Address() string { return c.listener.Addr().String() }
-func (c *echoChild) Capacity() int   { return c.limit }
-func (c *echoChild) Failure() error  { return nil }
+func (c *echoChild) Address() string    { return c.listener.Addr().String() }
+func (c *echoChild) ServerUUID() string { return c.Address() }
+func (c *echoChild) Capacity() int      { return c.limit }
+func (c *echoChild) Failure() error     { return nil }
 func (c *echoChild) WaitDisconnected(ctx context.Context) error {
 	for {
 		c.mu.Lock()
@@ -150,6 +151,9 @@ func TestBinaryBusyResetAndHalfClose(t *testing.T) {
 	if e.Status().State != "ready" || e.Status().Generation != 0 {
 		t.Fatal(e.Status())
 	}
+	if id := e.Identity(); id.ServerUUID != a.ServerUUID() || id.Generation != 0 {
+		t.Fatal(id)
+	}
 	exchange(t, c, []byte("old still usable"))
 	_ = c.(*net.TCPConn).CloseWrite()
 	if _, err := io.ReadAll(c); err != nil {
@@ -169,6 +173,9 @@ func TestBinaryBusyResetAndHalfClose(t *testing.T) {
 	}
 	if err := e.Close(); err != nil {
 		t.Fatal(err)
+	}
+	if id := e.Identity(); id != (Identity{State: "closed", Generation: 1}) {
+		t.Fatal(id)
 	}
 	if e.Status().ActiveConnections != 0 || e.Status().State != "closed" || !b.closed {
 		t.Fatal(e.Status())
@@ -192,6 +199,9 @@ func TestFailureRefusesClientsAndRetry(t *testing.T) {
 	if err := e.Reset(context.Background(), time.Second); !errors.Is(err, injected) {
 		t.Fatal(err)
 	}
+	if id := e.Identity(); id != (Identity{State: "failed"}) {
+		t.Fatal(id)
+	}
 	if e.Status().State != "failed" || a.closed {
 		t.Fatal(e.Status())
 	}
@@ -203,6 +213,9 @@ func TestFailureRefusesClientsAndRetry(t *testing.T) {
 	c.Close()
 	if err := e.Reset(context.Background(), time.Second); err != nil {
 		t.Fatal(err)
+	}
+	if id := e.Identity(); id.ServerUUID != b.ServerUUID() || id.Generation != 1 {
+		t.Fatal(id)
 	}
 	exchange(t, connected(t, e), []byte("recovered"))
 }
@@ -220,12 +233,18 @@ func TestCancellationOnBothSidesOfCommit(t *testing.T) {
 			} else {
 				e.beforeCommit = cancel
 			}
-			err := e.Reset(ctx, time.Second)
+			committed, err := e.ResetWithIdentity(ctx, time.Second)
 			if after {
+				if committed != e.Identity() || committed.ServerUUID != b.ServerUUID() {
+					t.Fatal(committed)
+				}
 				if err != nil || e.Status().Generation != 1 || e.Status().State != "ready" {
 					t.Fatalf("%v %+v", err, e.Status())
 				}
 			} else {
+				if committed != (Identity{}) || e.Identity().ServerUUID != "" {
+					t.Fatal(committed)
+				}
 				if !errors.Is(err, context.Canceled) || e.Status().Generation != 0 || e.Status().State != "failed" || !b.closed {
 					t.Fatalf("%v %+v", err, e.Status())
 				}

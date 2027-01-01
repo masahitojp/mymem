@@ -1,6 +1,28 @@
 """Stable local endpoint over private children owned by the Go host."""
 import threading
 import uuid
+from typing import NamedTuple
+
+
+class LiveIdentity(NamedTuple):
+    """One endpoint observation. Only a ready generation has a serving UUID."""
+    state: str
+    generation: int
+    server_uuid: str | None
+
+
+def _identity(value, *, committed=False):
+    from . import HostError, _server_uuid
+    if isinstance(value, dict):
+        state = value.get("state")
+        generation = value.get("generation")
+        if type(generation) is int and generation >= 0:
+            if state == "ready":
+                return LiveIdentity(state, generation, _server_uuid(value.get("server_uuid")))
+            if (not committed and state in ("draining", "switching", "failed", "closed")
+                    and value.get("server_uuid") == ""):
+                return LiveIdentity(state, generation, None)
+    raise HostError("Invalid Live identity from host", code="protocol", stage="identity")
 
 
 class Live:
@@ -71,6 +93,16 @@ class Live:
             handle = self._handle
         return self._session.request(op, handle=handle, response_timeout=None, **fields)
 
+    def identity(self):
+        """Read a coherent state, generation and UUID from the host without SQL."""
+        from . import _require_identity
+        _require_identity(self._session)
+        with self._lock:
+            if self._closed:
+                return LiveIdentity("closed", self._status["generation"], None)
+        reply = self._request("live_identity")
+        return _identity(reply.get("identity"))
+
     def status(self):
         with self._lock:
             if self._closed:
@@ -89,6 +121,9 @@ class Live:
         The host owns the deadline and the reset's authoritative commit outcome;
         compensating cleanup may outlast timeout.
         """
+        self._reset(timeout, drain_timeout)
+
+    def _reset(self, timeout, drain_timeout):
         from . import _positive
         for value in (timeout, drain_timeout):
             if isinstance(value, bool):
@@ -109,6 +144,10 @@ class Live:
         with self._lock:
             if not self._closed:
                 self._status = reply["status"]
+
+        # Keep the per-call result separate from the latest endpoint status.
+        if "server-uuid-v1" in self._session.capabilities:
+            return _identity(reply.get("committed_identity"), committed=True)
 
     def close(self):
         with self._lock:

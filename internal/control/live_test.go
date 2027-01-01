@@ -23,6 +23,7 @@ type lifecycleChild struct {
 }
 
 func (c *lifecycleChild) Address() string                        { return c.listener.Addr().String() }
+func (c *lifecycleChild) ServerUUID() string                     { return "test" }
 func (c *lifecycleChild) Capacity() int                          { return 1 }
 func (c *lifecycleChild) Failure() error                         { return nil }
 func (c *lifecycleChild) WaitDisconnected(context.Context) error { return nil }
@@ -49,6 +50,18 @@ func managedLive(t *testing.T, m *manager) (uint64, *lifecycleChild) {
 	m.mu.Unlock()
 	return id, child
 }
+func TestDelayedResetReplyKeepsCommittedIdentity(t *testing.T) {
+	first := endpoint.Identity{State: "ready", Generation: 1, ServerUUID: "first"}
+	latest := endpoint.Status{State: "ready", Generation: 2}
+	result := liveReply(latest, first)
+	if result["live_committed"] != true || result["committed_identity"] != first || result["status"] != latest {
+		t.Fatal(result)
+	}
+	if result := liveReply(latest, endpoint.Identity{}); result["live_committed"] != false || result["committed_identity"] != nil {
+		t.Fatal(result)
+	}
+}
+
 func TestCommittedResetReplyWinsOnlyForLiveReset(t *testing.T) {
 	for _, op := range []string{"live_reset", "ordinary"} {
 		t.Run(op, func(t *testing.T) {
@@ -138,7 +151,7 @@ func TestLiveOnlyShutdownIsBusyAndEOFDisposesIt(t *testing.T) {
 	var reply map[string]any
 	dec.Decode(&reply)
 	caps := reply["capabilities"].([]any)
-	if len(caps) != 8 || caps[0] != "live-v1" || caps[1] != "fork-limit-v1" || caps[2] != "keep-database-v1" || caps[3] != "sql-mode-v1" || caps[4] != "server-options-v1" || caps[5] != "application-account-v1" || caps[6] != "server-tls-v1" || caps[7] != "query-timeout-v1" {
+	if len(caps) != 9 || caps[0] != "live-v1" || caps[1] != "fork-limit-v1" || caps[2] != "keep-database-v1" || caps[3] != "sql-mode-v1" || caps[4] != "server-options-v1" || caps[5] != "application-account-v1" || caps[6] != "server-tls-v1" || caps[7] != "query-timeout-v1" || caps[8] != "server-uuid-v1" {
 		t.Fatal(reply)
 	}
 	json.NewEncoder(writer).Encode(Request{ID: 1, Op: "shutdown"})
@@ -161,9 +174,10 @@ func TestLiveOnlyShutdownIsBusyAndEOFDisposesIt(t *testing.T) {
 // Use the real adapter and a real removal failure, after backend shutdown.
 type disposedLogChild struct{ *liveChild }
 
-func (c disposedLogChild) Address() string { return "127.0.0.1:1" }
-func (c disposedLogChild) Capacity() int   { return 1 }
-func (c disposedLogChild) Failure() error  { return nil }
+func (c disposedLogChild) Address() string    { return "127.0.0.1:1" }
+func (c disposedLogChild) ServerUUID() string { return "test" }
+func (c disposedLogChild) Capacity() int      { return 1 }
+func (c disposedLogChild) Failure() error     { return nil }
 
 func TestManagerRetriesLiveLogRemovalAfterCloseFailure(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "child.log")
