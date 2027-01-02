@@ -18,8 +18,9 @@ import (
 // Stop application work and close all physical SQL connections before Reset.
 // Keep its parent Snapshot open until no further resets are needed. Do not copy.
 type Live struct {
-	endpoint *endpoint.Endpoint
-	info     ConnectionInfo
+	sourceUUID string
+	endpoint   *endpoint.Endpoint
+	info       ConnectionInfo
 }
 
 // LiveIdentity pairs the generation with its serving UUID (empty unless ready).
@@ -88,6 +89,19 @@ func (c liveChild) WaitDisconnected(ctx context.Context) error {
 // If creation cleanup fails, the non-nil returned Live is a closed cleanup-only
 // owner; retain it and report its Close error. Its ctx governs creation only; use Close to end the endpoint lifetime.
 func (s *Snapshot) Live(ctx context.Context) (*Live, error) {
+	o := beginLifecycle(ctx, "live", s.sourceUUID)
+	result, err := s.live(ctx)
+	if o != nil {
+		var id LiveIdentity
+		if err == nil {
+			id = result.Identity()
+		}
+		o.end(err, nil, id)
+	}
+	return result, err
+}
+
+func (s *Snapshot) live(ctx context.Context) (*Live, error) {
 	s.mu.RLock()
 	closed := s.closed || s.backing == nil
 	s.mu.RUnlock()
@@ -155,7 +169,7 @@ func (s *Snapshot) Live(ctx context.Context) (*Live, error) {
 		}
 		return nil, liveError(err, false)
 	}
-	return &Live{endpoint: e, info: s.opts.connectionInfo(e.Port())}, nil
+	return &Live{endpoint: e, sourceUUID: s.sourceUUID, info: s.opts.connectionInfo(e.Port())}, nil
 }
 func (l *Live) ConnectionInfo() ConnectionInfo { return l.info }
 func (l *Live) DSN() string                    { return (&Database{info: l.info}).DSN() }
@@ -166,14 +180,22 @@ func (l *Live) Status() LiveStatus             { return l.endpoint.Status() }
 // a replacement failure blocks SQL until explicit successful Reset or Close.
 // Cancellation after commit returns success. Cleanup can outlast ctx's deadline.
 func (l *Live) Reset(ctx context.Context, opts ResetOptions) error {
+	o := beginLifecycle(ctx, "reset", l.sourceUUID)
+	id, err := l.reset(ctx, opts)
+	o.end(err, nil, id)
+	return err
+}
+
+func (l *Live) reset(ctx context.Context, opts ResetOptions) (LiveIdentity, error) {
 	if opts.DrainTimeout < 0 {
-		return liveError(diagnostic.Wrap("invalid_options", "live_precondition", errors.New("drain timeout must not be negative")), false)
+		return LiveIdentity{}, liveError(diagnostic.Wrap("invalid_options", "live_precondition", errors.New("drain timeout must not be negative")), false)
 	}
 	drain := opts.DrainTimeout
 	if drain == 0 {
 		drain = 5 * time.Second
 	}
-	return liveError(l.endpoint.Reset(ctx, drain), l.Status().State == "closed")
+	id, err := l.endpoint.ResetWithIdentity(ctx, drain)
+	return id, liveError(err, l.Status().State == "closed")
 }
 
 // Close stops connections and disposes all children; repeated calls retain its result.

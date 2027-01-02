@@ -77,6 +77,13 @@ type Snapshot struct {
 // sealing phase is not context-interruptible; borrowed mappings also require
 // copying and validation. Precondition rejection leaves DB alive.
 func (db *Database) Snapshot(ctx context.Context, opts SnapshotOptions) (*Snapshot, error) {
+	o := beginLifecycle(ctx, "snapshot", db.serverUUID)
+	result, err := db.snapshot(ctx, opts)
+	o.end(err, nil, LiveIdentity{})
+	return result, err
+}
+
+func (db *Database) snapshot(ctx context.Context, opts SnapshotOptions) (*Snapshot, error) {
 	ctx, finishTiming := timing.Begin(ctx, "public_snapshot")
 	defer finishTiming()
 	capacity, err := forklimit.Resolve(opts.MaxForks)
@@ -269,6 +276,13 @@ func (s *Snapshot) forkLimit() *forklimit.Pool {
 // The read lock pins owned files through startup; a waiting Close blocks new
 // readers and removes those files only after all admitted startups finish.
 func (s *Snapshot) Fork(ctx context.Context) (*Database, error) {
+	o := beginLifecycle(ctx, "fork", s.sourceUUID)
+	result, err := s.fork(ctx)
+	o.end(err, result, LiveIdentity{})
+	return result, err
+}
+
+func (s *Snapshot) fork(ctx context.Context) (*Database, error) {
 	ctx, finishTiming := timing.Begin(ctx, "fork")
 	defer finishTiming()
 	if err := ctx.Err(); err != nil {

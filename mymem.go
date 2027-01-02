@@ -125,7 +125,12 @@ type Database struct {
 
 // Start creates one database. Its context governs startup, not the lifetime of a
 // successfully started database; call Close to dispose of it.
-func Start(ctx context.Context, opts Options) (*Database, error) { return start(ctx, opts, nil) }
+func Start(ctx context.Context, opts Options) (*Database, error) {
+	o := beginLifecycle(ctx, "start", "")
+	db, err := start(ctx, opts, nil)
+	o.end(err, db, LiveIdentity{})
+	return db, err
+}
 func start(ctx context.Context, opts Options, restore *stored.Owned) (*Database, error) {
 	return startLeased(ctx, opts, restore, nil)
 }

@@ -29,7 +29,8 @@ with mymem.start(host_binary=sys.argv[1]) as db, db.snapshot(max_forks=4) as sna
         old_host = subprocess.check_output(
             [legacy_python, "-I", "-c", 'import mymem; print(mymem.resolve()["host_binary"])'],
             text=True, timeout=30).strip()
-        with mymem.start(host_binary=old_host) as db:
+        events = []
+        with mymem.observe_lifecycle(events.append), mymem.start(host_binary=old_host) as db:
             with self.assertRaises(mymem.HostError) as exc:
                 _ = db.server_uuid
             self.assertEqual(exc.exception.code, "unsupported")
@@ -40,9 +41,12 @@ with mymem.start(host_binary=sys.argv[1]) as db, db.snapshot(max_forks=4) as sna
                     self.assertEqual(exc.exception.code, "unsupported")
                     live.reset()
                     self.assertEqual(live.status()["generation"], 1)
+                self.assertEqual([e.operation for e in events[1::2]], ["start", "snapshot", "live", "reset"])
+                self.assertTrue(all(e.server_uuid is None and e.generation is None for e in events))
                 # The target host supplies the UUID even when the source lacks it.
                 with snap.fork(host_binary=mymem.resolve()["host_binary"]) as fork:
                     with _connect(fork.connection_info()) as client:
+                        self.assertEqual(events[-1].server_uuid, fork.server_uuid)
                         self.assertEqual(fork.server_uuid, client.query("SELECT @@server_uuid")[0][0])
 
 
