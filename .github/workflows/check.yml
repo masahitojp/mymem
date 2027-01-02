@@ -56,7 +56,7 @@ jobs:
         env:
           GOWORK: auto
         run: |
-          go test -race -count=1 ./internal/... ./internal/generatedgo/code/base
+          go test -race -count=1 ./internal/... ./internal/generatedgo/code/base ./internal/generatedgo/blockmemfstest
       - name: Python unit & packaging tests
         env:
           PYTHONPATH: python
