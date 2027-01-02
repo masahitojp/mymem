@@ -1,11 +1,12 @@
-# Go and Python compatibility during beta
+# Go and Python compatibility through 0.1.0
 
-This policy applies from the first beta release. If you use an alpha release,
+This policy covers the beta releases, release candidates and 0.1.0.
+It makes no commitment for later versions. If you use an alpha release,
 review the [migration checklist](#migrating-from-alpha) before upgrading.
 
 ## What stays compatible
 
-During beta, existing callers can rely on documented public names, arguments,
+Existing callers can rely on documented public names, arguments,
 defaults, error codes and lifecycle behavior. This includes which operations
 consume a database, which failures allow a retry and which state survives a
 reset. New optional features must preserve existing calls and defaults.
@@ -26,6 +27,10 @@ Set an explicit limit when a test depends on capacity.
 
 ## Public API by task
 
+The UUID accessors, Live identity and [lifecycle events](#lifecycle-events)
+were added after beta.2. The [Quickstart](quickstart.md) uses only APIs
+available in the pinned packages.
+
 | Task | Go | Python |
 | --- | --- | --- |
 | Start a database | `Start(ctx, Options{…})` | `start(...)` or `Database(...)` |
@@ -36,6 +41,9 @@ Set an explicit limit when a test depends on capacity.
 | Create a stable TCP endpoint | `Live(ctx)` | `live()` |
 | Inspect and reset the endpoint | `Status()`, `Reset(ctx, ResetOptions{…})` | `status()`, `reset(timeout=120, drain_timeout=5)` |
 | Inspect a database | `Err()`, `Closed()`, `Logs()` | `status()`, `closed`, `logs` |
+| Read the server UUID | `Database.ServerUUID()` | `db.server_uuid` |
+| Read the serving generation and UUID | `Live.Identity()` | `live.identity()` |
+| Observe lifecycle calls | `WithLifecycleObserver`, `LifecycleEvent` | `observe_lifecycle`, `LifecycleEvent` |
 | Release resources | `Close()`, database `CloseAsync(ctx)` | `close()` or a `with` block |
 
 ### Startup and connections
@@ -84,8 +92,8 @@ resetting Live. Go `MaxForks: 0` and Python `max_forks=None` select a finite
 automatic limit. Go also offers `Prewarm`, disabled by default. In Python,
 `fork(timeout=...)` bounds the wait for capacity. Startup has its own timeout.
 
-Each Start, Fork and Live generation has its own UUIDv4. Reconnecting to
-the same server returns the same value from `SELECT @@server_uuid`.
+After beta.2, each Start, Fork and Live generation has its own UUIDv4.
+Reconnecting to the same server returns the same value from `SELECT @@server_uuid`.
 Through beta.2, independent servers could share the template UUID. If your
 tests cache a server UUID, read it again after a successful Live reset.
 Use the snapshot's application data to identify a shared seed.

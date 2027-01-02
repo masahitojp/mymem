@@ -108,3 +108,22 @@ After submission, CI owns build, qualification, publication, and public smoke.
 Do not busy-poll CI in a sleep loop; use a non-blocking background watcher
 (`gh run watch <run-id> --exit-status` with reactive wakeup) to wait and report
 completion when notified.
+
+## Updating the installation examples
+
+During RC and final release preparation, draft the [Quickstart](quickstart.md)
+update separately from the release commit. Use the approved Go tag and its
+Python distribution version. Include the wheel link and the first release
+providing server identity and lifecycle events in the draft. Review the
+README before building wheels because PyPI displays the packaged copy.
+Keep the published install commands usable while CI runs.
+
+After publication, resolve all four Go modules without workspace replacements
+and install the matching PyPI wheel in a fresh environment. Run both examples
+outside the checkout and check for IDs 1,2 and 1,3. If either distribution is
+missing or fails, keep the previous pair and record the failure.
+
+Once both pass, merge the documentation update with the tested platforms
+and versions. Check the [API table](compatibility.md#public-api-by-task) and
+run the [tracing example](opentelemetry.md) against the published module
+before documenting the consumer setup without local replacements.
