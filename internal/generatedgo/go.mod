@@ -6,4 +6,5 @@ require (
 	filippo.io/edwards25519 v1.2.0 // indirect
 	github.com/go-sql-driver/mysql v1.10.1
 	github.com/masahitojp/mymem/internal v0.1.0-beta.2
+	pgregory.net/rapid v1.3.0
 )
