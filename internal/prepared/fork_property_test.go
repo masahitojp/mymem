@@ -45,6 +45,23 @@ func forkEdits(left string) *rapid.Generator[[]forkEdit] {
 	return rapid.SliceOfN(edit, 0, 6)
 }
 
+func ensureRapidTrials(t *testing.T) {
+	t.Helper()
+	// Keep at least one trial after rapid v1.3 divides checks by five.
+	checks := flag.Lookup("rapid.checks")
+	old := checks.Value.String()
+	n, err := strconv.Atoi(old)
+	if err != nil || n < 1 {
+		t.Fatalf("invalid rapid.checks=%q", old)
+	}
+	if testing.Short() && n < 5 {
+		if err := checks.Value.Set("5"); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = checks.Value.Set(old) })
+	}
+}
+
 func TestForkIsolationProperties(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
@@ -61,19 +78,7 @@ func TestForkIsolationProperties(t *testing.T) {
 		})
 	}
 	t.Run("generated", func(t *testing.T) {
-		// Keep at least one trial after rapid v1.3 divides checks by five.
-		checks := flag.Lookup("rapid.checks")
-		old := checks.Value.String()
-		n, err := strconv.Atoi(old)
-		if err != nil || n < 1 {
-			t.Fatalf("invalid rapid.checks=%q", old)
-		}
-		if testing.Short() && n < 5 {
-			if err := checks.Value.Set("5"); err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = checks.Value.Set(old) })
-		}
+		ensureRapidTrials(t)
 		// Always fork B alongside A, then G from sealed A. Shrinking either
 		// slice cannot orphan a branch or redirect an edit to another file.
 		before, after := forkEdits("A"), forkEdits("G")
