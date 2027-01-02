@@ -2,8 +2,10 @@ package prepared
 
 import (
 	"bytes"
+	"flag"
 	"fmt"
 	"io"
+	"strconv"
 	"testing"
 
 	"pgregory.net/rapid"
@@ -59,6 +61,19 @@ func TestForkIsolationProperties(t *testing.T) {
 		})
 	}
 	t.Run("generated", func(t *testing.T) {
+		// Keep at least one trial after rapid v1.3 divides checks by five.
+		checks := flag.Lookup("rapid.checks")
+		old := checks.Value.String()
+		n, err := strconv.Atoi(old)
+		if err != nil || n < 1 {
+			t.Fatalf("invalid rapid.checks=%q", old)
+		}
+		if testing.Short() && n < 5 {
+			if err := checks.Value.Set("5"); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = checks.Value.Set(old) })
+		}
 		// Always fork B alongside A, then G from sealed A. Shrinking either
 		// slice cannot orphan a branch or redirect an edit to another file.
 		before, after := forkEdits("A"), forkEdits("G")
@@ -123,6 +138,9 @@ func checkForkTree(before, after []forkEdit) *forkFailure {
 	p := &forkVersion{name: "P", writer: NewFileStore(NewRootSource(false)), want: bytes.Clone(seed)}
 	if n, err := p.writer.WriteAt(seed, 0); err != nil || n != len(seed) {
 		return &forkFailure{"seed/write/P", 0, fmt.Sprintf("got (%d,%v) want (%d,nil)", n, err, len(seed))}
+	}
+	if !bytes.Equal(seed, p.want) {
+		return &forkFailure{"seed/write/P/input", 0, "WriteAt modified the seed buffer"}
 	}
 	versions := []*forkVersion{p}
 	buf := make([]byte, forkSizeLimit+1)
@@ -209,8 +227,13 @@ func checkForkTree(before, after []forkEdit) *forkFailure {
 				v.resize(e.offset)
 			} else {
 				op = "write"
-				if n, err := v.writer.WriteAt(e.data, int64(e.offset)); err != nil || n != len(e.data) {
+				// Keep the generated trace and the reference model independent of the writer.
+				input := bytes.Clone(e.data)
+				if n, err := v.writer.WriteAt(input, int64(e.offset)); err != nil || n != len(e.data) {
 					return &forkFailure{phase + "/write/" + e.target + "/result", step + 1, fmt.Sprintf("%v: got (%d,%v) want (%d,nil)", e, n, err, len(e.data))}
+				}
+				if !bytes.Equal(input, e.data) {
+					return &forkFailure{phase + "/write/" + e.target + "/input", step + 1, fmt.Sprintf("%v: WriteAt changed input to %x", e, input)}
 				}
 				if end := e.offset + len(e.data); end > len(v.want) {
 					v.resize(end)

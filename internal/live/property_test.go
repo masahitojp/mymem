@@ -108,11 +108,15 @@ func configureRapid(t *testing.T) {
 		if err != nil || n == 0 || (opt.name == "checks" && n > 10000) {
 			t.Fatalf("invalid %s=%q", f.Name, value)
 		}
+		// rapid v1.3 divides checks by five in short mode, rounding down.
+		if opt.name == "checks" && testing.Short() {
+			n = max(n, 5)
+		}
 		if err := f.Value.Set(strconv.FormatUint(n, 10)); err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = f.Value.Set(old) })
-		t.Logf("%s=%s", f.Name, value)
+		t.Logf("%s=%s", f.Name, f.Value)
 	}
 }
 

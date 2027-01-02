@@ -21,7 +21,9 @@ go test -count=1 -run '^TestMySQL84LiveBusyRetry$' .
 ```
 
 Use a positive seed and 1–10,000 cases. Explicit rapid flags and environment
-variables take precedence. To replay just one trace, copy the reported
+variables take precedence. For both property suites, `-short` divides the
+trial count by five, rounding down with a minimum of one trial.
+To replay just one trace, copy the reported
 `MYMEM_LIVE_TRACE`. Use `+` and `-` to connect and disconnect, `A` and `F` to
 acquire and free the other slot, `R` to reset, `?` to inspect, and `C` to close
 at the end. For example, `+ARRFR-RR` checks two full-pool rejections, a busy
