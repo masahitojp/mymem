@@ -22,6 +22,41 @@ func TestMySQL84EndToEndSnapshotForkLive(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
+	live := seededItemsLive(t, ctx)
+	port := live.ConnectionInfo().Port
+	c, err := sql.Open("mysql", live.DSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ExecContext(ctx, "INSERT INTO items VALUES (2, 'dirty')"); err != nil {
+		_ = c.Close()
+		t.Fatal(err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := live.Reset(ctx, mymem.ResetOptions{DrainTimeout: 5 * time.Second}); err != nil {
+		t.Fatalf("Live.Reset: %v", err)
+	}
+	if live.ConnectionInfo().Port != port {
+		t.Fatalf("port changed: %d -> %d", port, live.ConnectionInfo().Port)
+	}
+	c2, err := sql.Open("mysql", live.DSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+	var cnt int
+	if err := c2.QueryRowContext(ctx, "SELECT COUNT(*) FROM items").Scan(&cnt); err != nil {
+		t.Fatal(err)
+	}
+	if cnt != 1 {
+		t.Fatalf("post-reset count=%d, want 1", cnt)
+	}
+}
+
+func seededItemsLive(t *testing.T, ctx context.Context) *mymem.Live {
+	t.Helper()
 	db, err := mymem.Start(ctx, mymem.Options{
 		SQLMode: mymem.SQLMode("STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION"),
 	})
@@ -68,43 +103,84 @@ func TestMySQL84EndToEndSnapshotForkLive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Snapshot: %v", err)
 	}
-	defer snap.Close()
+	t.Cleanup(func() {
+		if err := snap.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 
 	live, err := snap.Live(ctx)
 	if err != nil {
 		t.Fatalf("Live: %v", err)
 	}
-	defer live.Close()
+	t.Cleanup(func() {
+		if err := live.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 
+	return live
+}
+
+func TestMySQL84LiveBusyRetry(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping MySQL 8.4 E2E in -short mode")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	live := seededItemsLive(t, ctx)
 	port := live.ConnectionInfo().Port
-	c, err := sql.Open("mysql", live.DSN())
+	pool, err := sql.Open("mysql", live.DSN())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.ExecContext(ctx, "INSERT INTO items VALUES (2, 'dirty')"); err != nil {
-		_ = c.Close()
+	defer pool.Close()
+	// Returning the pinned session to the pool must close the physical socket.
+	pool.SetMaxIdleConns(0)
+	conn, err := pool.Conn(ctx)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Close(); err != nil {
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "INSERT INTO items VALUES (2, 'dirty')"); err != nil {
 		t.Fatal(err)
 	}
+	check := func(c *sql.Conn, generation uint64, want string) string {
+		t.Helper()
+		id := live.Identity()
+		var uuid, rows string
+		err := c.QueryRowContext(ctx, "SELECT @@server_uuid, GROUP_CONCAT(CONCAT(id, ':', label) ORDER BY id) FROM items").Scan(&uuid, &rows)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if live.ConnectionInfo().Port != port || id.State != "ready" || id.Generation != generation || uuid == "" || id.ServerUUID != uuid || rows != want {
+			t.Fatalf("port=%d identity=%+v SQL uuid=%q rows=%q, want port=%d generation=%d rows=%q", live.ConnectionInfo().Port, id, uuid, rows, port, generation, want)
+		}
+		return uuid
+	}
+	original := check(conn, 0, "1:seed,2:dirty")
+	err = live.Reset(ctx, mymem.ResetOptions{DrainTimeout: 10 * time.Millisecond})
+	var detail *mymem.HostError
+	if !errors.Is(err, mymem.ErrBusy) || !errors.As(err, &detail) || detail.Stage != "live_drain" {
+		t.Fatalf("held connection: want busy at live_drain, got %v", err)
+	}
+	if check(conn, 0, "1:seed,2:dirty") != original {
+		t.Fatal("busy reset replaced the server")
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Reset waits for both the relay and the underlying server to drain.
 	if err := live.Reset(ctx, mymem.ResetOptions{DrainTimeout: 5 * time.Second}); err != nil {
-		t.Fatalf("Live.Reset: %v", err)
+		t.Fatal(err)
 	}
-	if live.ConnectionInfo().Port != port {
-		t.Fatalf("port changed: %d -> %d", port, live.ConnectionInfo().Port)
-	}
-	c2, err := sql.Open("mysql", live.DSN())
+	fresh, err := pool.Conn(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c2.Close()
-	var cnt int
-	if err := c2.QueryRowContext(ctx, "SELECT COUNT(*) FROM items").Scan(&cnt); err != nil {
-		t.Fatal(err)
-	}
-	if cnt != 1 {
-		t.Fatalf("post-reset count=%d, want 1", cnt)
+	defer fresh.Close()
+	if check(fresh, 1, "1:seed") == original {
+		t.Fatal("successful reset reused server UUID")
 	}
 }
 

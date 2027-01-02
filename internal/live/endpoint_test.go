@@ -11,6 +11,14 @@ import (
 	"time"
 )
 
+// Each generated case has its own cleanup scope, just like a testing.T.
+type fixtureT interface {
+	Helper()
+	Cleanup(func())
+	Fatal(...any)
+	Fatalf(string, ...any)
+}
+
 type echoChild struct {
 	listener net.Listener
 	mu       sync.Mutex
@@ -21,7 +29,7 @@ type echoChild struct {
 	closeErr error
 }
 
-func echo(t *testing.T) *echoChild {
+func echo(t fixtureT) *echoChild {
 	t.Helper()
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -94,7 +102,7 @@ func (c *echoChild) Close() error {
 	c.workers.Wait()
 	return nil
 }
-func newEndpoint(t *testing.T, f Factory) *Endpoint {
+func newEndpoint(t fixtureT, f Factory) *Endpoint {
 	t.Helper()
 	e, err := New(context.Background(), f, time.Second)
 	if err != nil {
@@ -103,7 +111,7 @@ func newEndpoint(t *testing.T, f Factory) *Endpoint {
 	t.Cleanup(func() { _ = e.Close() })
 	return e
 }
-func connected(t *testing.T, e *Endpoint) net.Conn {
+func connected(t fixtureT, e *Endpoint) net.Conn {
 	t.Helper()
 	c, err := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", fmtPort(e.Port())), time.Second)
 	if err != nil {
@@ -113,7 +121,7 @@ func connected(t *testing.T, e *Endpoint) net.Conn {
 	return c
 }
 func fmtPort(port int) string { return (&net.TCPAddr{Port: port}).String()[1:] }
-func exchange(t *testing.T, c net.Conn, data []byte) {
+func exchange(t fixtureT, c net.Conn, data []byte) {
 	t.Helper()
 	_ = c.SetDeadline(time.Now().Add(time.Second))
 	if _, err := c.Write(data); err != nil {
@@ -127,7 +135,7 @@ func exchange(t *testing.T, c net.Conn, data []byte) {
 		t.Fatal("byte stream changed")
 	}
 }
-func waitActive(t *testing.T, e *Endpoint, n int) {
+func waitActive(t fixtureT, e *Endpoint, n int) {
 	t.Helper()
 	deadline := time.Now().Add(time.Second)
 	for e.Status().ActiveConnections != n {
