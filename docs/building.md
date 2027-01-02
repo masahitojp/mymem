@@ -21,7 +21,7 @@ go test -count=1 -run '^TestMySQL84LiveBusyRetry$' .
 ```
 
 Use a positive seed and 1–10,000 cases. Explicit rapid flags and environment
-variables take precedence. For both property suites, `-short` divides the
+variables take precedence. For these property suites, `-short` divides the
 trial count by five, rounding down with a minimum of one trial.
 To replay just one trace, copy the reported
 `MYMEM_LIVE_TRACE`. Use `+` and `-` to connect and disconnect, `A` and `F` to
@@ -47,6 +47,24 @@ To replay a failure, use the seed or fail file printed by rapid with
 `-run '^TestForkIsolationProperties$/^generated$'`. The report includes
 edits before and after the seal. Shrinking keeps the failing operation,
 affected branch and invariant. Add confirmed failures as directed cases.
+
+### FileStore boundary property tests
+
+Eight directed cases cover block boundaries, sparse data, truncation and
+regrowth, EOF, zero-length operations and rejected ranges. The `empty` and
+`mapped` subtests each generate 100 trials by default. Each trial compares
+up to 12 reads, writes and resizes against independent bytes. The mapped
+case borrows a Go slice, without opening a file or mapping host memory.
+
+```bash
+go test -race -count=1 -v ./internal/prepared -run '^TestFileStoreBoundaryProperties$' -rapid.seed=73
+go test -count=1 -timeout=120s -v ./internal/prepared -run '^TestFileStoreBoundaryProperties$' -rapid.seed=991 -rapid.checks=1000
+```
+
+Replay with the seed or fail file printed by rapid. Select the failing
+route with `-run '^TestFileStoreBoundaryProperties$/^mapped$'` or
+`-run '^TestFileStoreBoundaryProperties$/^empty$'`. An offset such as
+`EOF-1` is relative to the model size immediately before that operation.
 
 For an optional comparison against a pinned Docker reference, see
 [Comparing application SQL with MySQL 8.4](mysql84-parity.md).
