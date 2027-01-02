@@ -24,6 +24,7 @@ type failedStartup struct {
 }
 
 func (c *failedStartup) Address() string                        { return "" }
+func (c *failedStartup) ServerUUID() string                     { return "" }
 func (c *failedStartup) Capacity() int                          { return 0 }
 func (c *failedStartup) Failure() error                         { return c.cause }
 func (c *failedStartup) WaitDisconnected(context.Context) error { return nil }

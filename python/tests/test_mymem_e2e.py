@@ -5,7 +5,10 @@ Run with:
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import os
+import threading
+from unittest import mock
 import socket
 import struct
 import time
@@ -153,6 +156,39 @@ def _connect(info: dict) -> _TinyMySQLClient:
 
 
 class TestMyMemPythonE2E(unittest.TestCase):
+    def test_identity_with_delayed_reset_reply(self):
+        if not os.environ.get("MYMEM_HOST_BINARY") and not (mymem._artifacts.NATIVE_ROOT / "manifest.json").is_file():
+            self.skipTest("requires a host")
+        with mymem.start() as db, db.snapshot(max_forks=4, keep_database=True) as snap:
+            with snap.fork() as fork, _connect(fork.connection_info()) as client:
+                self.assertEqual(client.query("SELECT @@server_uuid")[0][0], fork.server_uuid)
+                self.assertNotEqual(db.server_uuid, fork.server_uuid)
+            with snap.live() as live, ThreadPoolExecutor(1) as pool:
+                request = live._request
+                pending = threading.Event()
+                release = threading.Event()
+
+                def delayed(op, **fields):
+                    result = request(op, **fields)
+                    if op == "live_reset" and not pending.is_set():
+                        pending.set()
+                        self.assertTrue(release.wait(15))
+                    return result
+
+                with mock.patch.object(live, "_request", delayed):
+                    first = pool.submit(live._reset, 120, 5)
+                    try:
+                        self.assertTrue(pending.wait(15))
+                        one = live.identity()
+                        two = live._reset(120, 5)
+                    finally:
+                        release.set()
+                    self.assertEqual(first.result(), one)
+                    self.assertEqual((one.generation, two.generation), (1, 2))
+                    self.assertNotEqual(one.server_uuid, two.server_uuid)
+                    self.assertEqual(live.identity(), two)
+                    self.assertEqual(db.server_uuid, snap._source_uuid)
+
     def test_start_snapshot_fork_live_reset(self) -> None:
         host_binary = os.environ.get("MYMEM_HOST_BINARY") or None
         bundled_manifest = mymem._artifacts.NATIVE_ROOT / "manifest.json"
@@ -161,8 +197,9 @@ class TestMyMemPythonE2E(unittest.TestCase):
 
         seen = set()
 
-        def check_new_server(client):
+        def check_new_server(client, expected):
             value = client.query("SELECT @@server_uuid")[0][0]
+            self.assertEqual(value, expected)
             self.assertEqual(uuid.UUID(value).version, 4)
             self.assertNotIn(value, seen)
             seen.add(value)
@@ -176,8 +213,10 @@ class TestMyMemPythonE2E(unittest.TestCase):
         with mymem.start(host_binary=host_binary) as db:
             start_ms = (time.monotonic() - t0) * 1000
             info = db.connection_info()
+            source = db.server_uuid
+            self.assertNotIn("server_uuid", info)
             with _connect(info) as conn:
-                check_new_server(conn)
+                check_new_server(conn, db.server_uuid)
                 self.assertEqual(conn.query(word_break), [("1",)])
                 version = conn.query("SELECT VERSION()")[0][0]
                 self.assertIsNotNone(version)
@@ -191,12 +230,13 @@ class TestMyMemPythonE2E(unittest.TestCase):
             with db.snapshot(max_forks=4) as snap:
                 snap_ms = (time.monotonic() - t_snap) * 1000
 
+                self.assertEqual(source, db.server_uuid)
                 # Fork 1: mutate and verify isolation
                 t_fork = time.monotonic()
                 with snap.fork() as fork1:
                     fork1_ms = (time.monotonic() - t_fork) * 1000
                     with _connect(fork1.connection_info()) as c1:
-                        check_new_server(c1)
+                        check_new_server(c1, fork1.server_uuid)
                         self.assertEqual(c1.query(word_break), [("1",)])
                         self.assertEqual(c1.query("SELECT id, name FROM items ORDER BY id"), [("1", "seed")])
                         c1.query("INSERT INTO items VALUES (2, 'fork1')")
@@ -208,7 +248,7 @@ class TestMyMemPythonE2E(unittest.TestCase):
                 # Fork 2: must see clean seed baseline
                 with snap.fork() as fork2:
                     with _connect(fork2.connection_info()) as c2:
-                        check_new_server(c2)
+                        check_new_server(c2, fork2.server_uuid)
                         self.assertEqual(c2.query("SELECT id, name FROM items ORDER BY id"), [("1", "seed")])
 
                 # Live: stable port across Reset()
@@ -220,7 +260,7 @@ class TestMyMemPythonE2E(unittest.TestCase):
                     gen_before = live.status()["generation"]
 
                     with _connect(live_info) as cl:
-                        check_new_server(cl)
+                        check_new_server(cl, live.identity().server_uuid)
                         self.assertEqual(cl.query("SELECT id, name FROM items ORDER BY id"), [("1", "seed")])
                         cl.query("INSERT INTO items VALUES (99, 'dirty-live')")
                         self.assertEqual(
@@ -236,10 +276,15 @@ class TestMyMemPythonE2E(unittest.TestCase):
                     self.assertGreater(live.status()["generation"], gen_before)
 
                     with _connect(live.connection_info()) as cl2:
-                        check_new_server(cl2)
+                        check_new_server(cl2, live.identity().server_uuid)
                         self.assertEqual(cl2.query(word_break), [("1",)])
                         self.assertEqual(cl2.query("SELECT id, name FROM items ORDER BY id"), [("1", "seed")])
 
+                    live.reset()
+                    self.assertEqual(live.identity().generation, gen_before + 2)
+                    with _connect(live_info) as cl3:
+                        check_new_server(cl3, live.identity().server_uuid)
+                self.assertEqual(live.identity(), mymem.LiveIdentity("closed", gen_before + 2, None))
                 print(
                     f"\n[mymem Python E2E] version={version} start={start_ms:.0f}ms "
                     f"snapshot={snap_ms:.0f}ms fork={fork1_ms:.0f}ms live={live_ms:.0f}ms reset={reset_ms:.0f}ms"

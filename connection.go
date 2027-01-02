@@ -19,6 +19,10 @@ func (o Options) connectionInfo(port int) ConnectionInfo {
 	return ConnectionInfo{Host: "127.0.0.1", Port: port, User: a.User, Password: a.Password, Database: a.Database}
 }
 
+// ServerUUID returns the immutable MySQL server UUID, even after Close or a
+// consuming Snapshot. It does not contact the server or indicate liveness.
+func (db *Database) ServerUUID() string { return db.serverUUID }
+
 // ConnectionInfo returns endpoint metadata for a MySQL client. The metadata
 // remains available after Close, but the endpoint is no longer usable.
 func (db *Database) ConnectionInfo() ConnectionInfo { return db.info }

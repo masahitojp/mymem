@@ -22,6 +22,7 @@ const MySQLAdmissionWait = 50 * time.Millisecond
 // Service is the private owner-facing host contract. SQL and management callers
 // share the factory while each implementation retains its own execution join.
 type Service interface {
+	ServerUUID() string
 	Port() int
 	DialContext(context.Context) (net.Conn, error)
 	Close(context.Context) error

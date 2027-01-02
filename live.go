@@ -22,6 +22,12 @@ type Live struct {
 	info     ConnectionInfo
 }
 
+// LiveIdentity pairs the generation with its serving UUID (empty unless ready).
+type LiveIdentity = endpoint.Identity
+
+// Identity samples the current state, generation and UUID together without SQL.
+func (l *Live) Identity() LiveIdentity { return l.endpoint.Identity() }
+
 // LiveStatus describes the endpoint; Generation changes only on a committed reset.
 type LiveStatus = endpoint.Status
 

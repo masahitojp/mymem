@@ -60,14 +60,15 @@ type SnapshotOptions struct {
 // Snapshot owns a fixed baseline with private backing. Child writes never update it.
 // Do not copy.
 type Snapshot struct {
-	mu        sync.RWMutex
-	backing   *stored.Owned
-	opts      Options
-	closed    bool
-	closeErr  error
-	limitOnce sync.Once
-	limit     *forklimit.Pool
-	prewarm   *prewarmPool
+	sourceUUID string
+	mu         sync.RWMutex
+	backing    *stored.Owned
+	opts       Options
+	closed     bool
+	closeErr   error
+	limitOnce  sync.Once
+	limit      *forklimit.Pool
+	prewarm    *prewarmPool
 }
 
 // Snapshot consumes the DB on success, or on failure after host acceptance,
@@ -207,7 +208,7 @@ func (db *Database) Snapshot(ctx context.Context, opts SnapshotOptions) (*Snapsh
 	if consumed {
 		db.settleFork(db.closeErr, db.disposalComplete())
 	}
-	snap := &Snapshot{opts: optsCopy, backing: backing, limit: limit}
+	snap := &Snapshot{sourceUUID: db.serverUUID, opts: optsCopy, backing: backing, limit: limit}
 	if opts.Prewarm > 0 {
 		snap.prewarm = newPrewarmPool(snap, opts.Prewarm)
 	}
@@ -242,7 +243,7 @@ func (db *Database) finishSnapshotKeepLocked(server backend, opts Options, limit
 		}
 		return nil, hostError(e, "snapshot_failed", false)
 	}
-	snap := &Snapshot{opts: opts, backing: backing, limit: limit}
+	snap := &Snapshot{sourceUUID: db.serverUUID, opts: opts, backing: backing, limit: limit}
 	if prewarm > 0 {
 		snap.prewarm = newPrewarmPool(snap, prewarm)
 	}

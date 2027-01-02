@@ -55,6 +55,11 @@ Go caller (DialContext -> buffered in-memory pipe, zero OS TCP)
   guests can generate duplicate UUIDs if left to initialize this file
   themselves. The shared root and captured GTID history stay intact. A missing
   file is created. Unexpected contents stop startup to preserve unknown settings.
+  The host retains the UUID written to disk. Each snapshot keeps its source
+  identity separately from each child's UUID. Live reads state, generation
+  and serving UUID under the endpoint mutex. Reset captures the committed
+  pair while replacing the child. A control reply can carry a newer status
+  sample if another reset completed in the meantime.
 - **Query deadlines** use the guest command gate after admission. The
   per-session timer covers COM_QUERY, COM_STMT_PREPARE, COM_STMT_EXECUTE
   and COM_STMT_FETCH. Each callback checks both the session object and

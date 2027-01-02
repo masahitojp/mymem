@@ -284,7 +284,7 @@ func (m *manager) create(ctx context.Context, r Request, base *baseline, lease *
 	m.dbs[id] = d
 	m.mu.Unlock()
 	a := d.account.Connection()
-	return map[string]any{"database": map[string]any{"handle": id, "id": d.id, "host": "127.0.0.1", "port": s.Port(), "user": a.User, "password": a.Password, "database": a.Database, "pid": os.Getpid(), "runtime_pid": os.Getpid(), "capabilities": []string{"status", "close", "text-query", "reconnect", "snapshot", "fork"}, "max_connections": s.Capacity()}}, nil
+	return map[string]any{"database": map[string]any{"handle": id, "id": d.id, "server_uuid": s.ServerUUID(), "host": "127.0.0.1", "port": s.Port(), "user": a.User, "password": a.Password, "database": a.Database, "pid": os.Getpid(), "runtime_pid": os.Getpid(), "capabilities": []string{"status", "close", "text-query", "reconnect", "snapshot", "fork"}, "max_connections": s.Capacity()}}, nil
 }
 func (m *manager) call(ctx context.Context, r Request) (result map[string]any, err error) {
 	if r.TLS != nil && r.Op != "start" {
@@ -315,7 +315,7 @@ func (m *manager) call(ctx context.Context, r Request) (result map[string]any, e
 		return m.reservationCall(ctx, r)
 	case "live_create":
 		return m.createLive(ctx, r)
-	case "live_reset", "live_close", "live_status":
+	case "live_reset", "live_close", "live_status", "live_identity":
 		return m.callLive(ctx, r)
 	case "start":
 		sqlMode, e := decodeSQLMode(r.SQLMode)
@@ -564,7 +564,7 @@ func runWith(parent context.Context, in io.Reader, out io.Writer, m *manager, op
 	var encMu sync.Mutex
 	enc := json.NewEncoder(out)
 	send := func(v any) error { encMu.Lock(); defer encMu.Unlock(); return enc.Encode(v) }
-	if e := send(map[string]any{"event": "ready", "protocol": 2, "capabilities": []string{"live-v1", "fork-limit-v1", "keep-database-v1", "sql-mode-v1", "server-options-v1", "application-account-v1", "server-tls-v1", "query-timeout-v1"}, "pid": os.Getpid(), "guest_sha256": binding.GuestSHA256}); e != nil {
+	if e := send(map[string]any{"event": "ready", "protocol": 2, "capabilities": []string{"live-v1", "fork-limit-v1", "keep-database-v1", "sql-mode-v1", "server-options-v1", "application-account-v1", "server-tls-v1", "query-timeout-v1", "server-uuid-v1"}, "pid": os.Getpid(), "guest_sha256": binding.GuestSHA256}); e != nil {
 		return e
 	}
 	messages := make(chan Request)

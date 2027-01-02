@@ -37,6 +37,9 @@ func TestServerUUID(t *testing.T) {
 	checkNew := func(t *testing.T, db *mymem.Database) string {
 		t.Helper()
 		id := read(t, db)
+		if db.ServerUUID() != id {
+			t.Fatalf("ServerUUID=%q, SQL=%q", db.ServerUUID(), id)
+		}
 		if !valid.MatchString(id) {
 			t.Fatalf("invalid UUIDv4 %q", id)
 		}
@@ -64,6 +67,9 @@ func TestServerUUID(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer snap.Close()
+			if parent.ServerUUID() != id {
+				t.Fatal("capture changed diagnostic identity")
+			}
 			t.Run("siblings", func(t *testing.T) {
 				for i := range 4 {
 					t.Run(fmt.Sprint(i), func(t *testing.T) {

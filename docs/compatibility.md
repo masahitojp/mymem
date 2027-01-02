@@ -90,6 +90,21 @@ Through beta.2, independent servers could share the template UUID. If your
 tests cache a server UUID, read it again after a successful Live reset.
 Use the snapshot's application data to identify a shared seed.
 
+`Database.ServerUUID()` in Go and `db.server_uuid` in Python retain the
+startup UUID after close, failure or a consuming snapshot. This value alone
+does not indicate server health.
+
+`Live.Identity()` in Go and `live.identity()` in Python return a point-in-time
+sample of state, generation and UUID. Outside the ready state the UUID is
+empty in Go and `None` in Python. A busy reset preserves the old generation.
+A failed replacement has no serving UUID until a successful retry.
+The existing status and connection metadata formats stay unchanged.
+
+Python reads Live identity through the host control channel. A transport
+failure raises `HostError`. An older host without `server-uuid-v1` raises
+`HostError` with code `unsupported` on identity access. Neither accessor
+opens a MySQL connection or falls back to SQL.
+
 Live keeps the same endpoint across resets. Close client pools first.
 The default drain timeout is five seconds. A busy reset preserves the old
 generation and its data. A successful reset replaces it with a fresh child

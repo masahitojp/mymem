@@ -106,6 +106,7 @@ type backend interface {
 // Database owns one isolated guest instance.
 // Do not copy a Database; construct it with Start.
 type Database struct {
+	serverUUID  string
 	mu          sync.Mutex
 	server      backend
 	opts        Options
@@ -181,6 +182,7 @@ func startLeased(ctx context.Context, opts Options, restore *stored.Owned, lease
 	}
 	timing.Mark(ctx, "host_returned")
 	db.server = s
+	db.serverUUID = s.ServerUUID()
 	db.info = opts.connectionInfo(s.Port())
 	go db.watch(s.Done())
 	timing.Mark(ctx, "database_ready")

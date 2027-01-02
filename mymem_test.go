@@ -101,6 +101,7 @@ func (f *fakeService) Snapshot(context.Context, string, bool) (bool, error) {
 	return false, &host.Rejected{Code: "unsupported", Message: "unsupported"}
 }
 func (f *fakeService) Active() int            { return 0 }
+func (f *fakeService) ServerUUID() string     { return "test" }
 func (f *fakeService) Capacity() int          { return 16 }
 func (f *fakeService) Busy() bool             { return false }
 func (f *fakeService) Failure() error         { return nil }
