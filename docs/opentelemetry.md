@@ -11,9 +11,11 @@ package name to match your tests. With mymem already resolved, run
 `go mod tidy` and `go test -v -run '^TestLifecycleTrace$' .`.
 The test uses an in-memory span recorder and needs no collector.
 
-To try the example before a compatible release, start in an empty directory
+The [beta.2 Quickstart](quickstart.md#go) cannot run this test. For a
+source build with the observer API, start in an empty directory
 outside the checkout with Go 1.26. Set `repo` to the checkout's absolute path.
-These replacements are only for the local demo.
+The four replacements below are only for the demo. Keep them out of your
+application module.
 
 ```sh
 repo=/absolute/path/to/mymem

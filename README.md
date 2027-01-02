@@ -23,14 +23,18 @@ and [troubleshooting](https://github.com/masahitojp/mymem/blob/main/docs/quickst
 For downloads from GitHub Releases, see
 [verifying release files](https://github.com/masahitojp/mymem/blob/main/docs/releasing.md#verify-a-github-release-file).
 
-See the [Go and Python beta compatibility policy](https://github.com/masahitojp/mymem/blob/main/docs/compatibility.md)
+See the [Go and Python compatibility policy](https://github.com/masahitojp/mymem/blob/main/docs/compatibility.md)
 for supported APIs, lifecycle guarantees and migration steps from alpha.
 
 ## Identify a server in test logs
 
+The identity snippets below require a build after beta.2. They assume an
+existing database or Live endpoint.
+
 Use `db.ServerUUID()` in Go or `db.server_uuid` in Python for the UUID
 reported by `SELECT @@server_uuid`. Reading this value requires no SQL
-connection. It stays available after the database closes.
+connection. It stays available after the database closes, so it cannot
+tell you whether the server is running.
 
 A Live endpoint keeps its port when a reset replaces the server. Read the
 generation and UUID together when logging the current server.
@@ -46,9 +50,12 @@ print(identity.state, identity.generation, identity.server_uuid)
 ```
 
 Only a ready endpoint has a serving UUID. A later reset can change the
-generation before your next query.
+generation before your next query. Read the identity again after reset.
 
 ## Observe lifecycle calls
+
+These snippets require a build after beta.2. The Go snippet assumes a
+context named `ctx` in a function that returns an error.
 
 Match `begin` and `end` by process-local event ID to see which calls are
 still running. Observers run inline. Keep them short and thread-safe.
@@ -400,11 +407,12 @@ pytest plugin prepares a database once per session (once per worker with
 xdist), takes a snapshot, and routes each marked test to a fresh fork.
 Committed changes stay in that test's fork.
 
-Install mymem, pytest and the driver in a virtual environment. On macOS, use
-CPython 3.11 with OpenSSL 3.
+Follow the [Python installation steps](https://github.com/masahitojp/mymem/blob/main/docs/quickstart.md#python)
+through the wheel install. Activate that environment and add pytest. On
+macOS, use CPython 3.11 with OpenSSL 3.
 
 ```sh
-python -m pip install --pre mymem
+. .venv/bin/activate
 python -m pip install pytest "mysql-connector-python>=9,<27"
 ```
 
@@ -492,10 +500,10 @@ your application configured for testing.
 ## Status
 
 Initial repository bootstrap extracted from the validated MySQL 8.4.13 +
-`BlockMemFS` + WASIX32 socket spikes. See [docs/building.md](docs/building.md)
-and [docs/architecture.md](docs/architecture.md).
+`BlockMemFS` + WASIX32 socket spikes. See [docs/building.md](https://github.com/masahitojp/mymem/blob/main/docs/building.md)
+and [docs/architecture.md](https://github.com/masahitojp/mymem/blob/main/docs/architecture.md).
 
 ## License
 
-Licensed under GNU General Public License v2.0 (see [LICENSE](LICENSE) and
-[THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES)).
+Licensed under GNU General Public License v2.0 (see [LICENSE](https://github.com/masahitojp/mymem/blob/main/LICENSE) and
+[THIRD_PARTY_LICENSES](https://github.com/masahitojp/mymem/blob/main/THIRD_PARTY_LICENSES)).
