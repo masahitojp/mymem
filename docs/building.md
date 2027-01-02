@@ -108,6 +108,17 @@ writes `guest_identity_generated.go`. Check the new guest SHA-256 against
 `build/guest-work/artifacts.sha256` and update `expected_guest_sha256` in
 `guest/inputs.json` when adopting a new build.
 
+The cold template keeps the `#innodb_redo` directory and active redo files.
+The encoder omits only `#innodb_redo/#ib_redo<digits>_tmp` files from the
+freshly initialized datadir. MySQL 8.4 removes these spares on writable
+startup and creates replacements as needed. Snapshot and Live restore
+paths preserve the captured files. When upgrading MySQL, recheck the naming
+and startup behavior and run the archive and redo restart tests:
+
+```bash
+go test -count=1 -run 'ColdBaseline|TestMySQL84RedoRestart' ./internal/generatedgo .
+```
+
 Keep the event numbers in `guest/patches/mysql84/wasix-command-gate.patch`
 and `guest/baseoverlay/command_gate.go` aligned. The wasm2go import table
 registers `mysql_command_gate`. After translation run
