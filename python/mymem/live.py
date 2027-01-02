@@ -40,6 +40,7 @@ class Live:
         self._close_done = threading.Event()
         self._close_error = None
         self._handle = None
+        self._identity_generation = 0
         self._status = {"state": "closed", "generation": 0, "active_connections": 0}
         with snapshot._lock:
             if snapshot._closed:
@@ -101,7 +102,19 @@ class Live:
             if self._closed:
                 return LiveIdentity("closed", self._status["generation"], None)
         reply = self._request("live_identity")
-        return _identity(reply.get("identity"))
+        observed = _identity(reply.get("identity"))
+        with self._lock:
+            if self._closed:
+                return LiveIdentity("closed", self._status["generation"], None)
+            # Identity has no connection counts. Keep its generation separate
+            # rather than combining fields sampled at different times.
+            self._identity_generation = max(self._identity_generation, observed.generation)
+        return observed
+
+    def _remember_status(self, status):
+        # Replies can arrive out of order. Caller holds _lock.
+        if not self._closed and status["generation"] >= self._status["generation"]:
+            self._status = status
 
     def status(self):
         with self._lock:
@@ -109,8 +122,7 @@ class Live:
                 return self._status.copy()
         reply = self._request("live_status")
         with self._lock:
-            if not self._closed:
-                self._status = reply["status"]
+            self._remember_status(reply["status"])
             return self._status.copy()
 
     def reset(self, *, timeout=120, drain_timeout=5):
@@ -142,8 +154,7 @@ class Live:
             if self._snapshot._debt_version == debt_version:
                 self._snapshot._admission_error = None
         with self._lock:
-            if not self._closed:
-                self._status = reply["status"]
+            self._remember_status(reply["status"])
 
         # Keep the per-call result separate from the latest endpoint status.
         if "server-uuid-v1" in self._session.capabilities:
@@ -161,14 +172,16 @@ class Live:
         try:
             if not self._session.failed:
                 reply = self._session.request("live_close", handle=self._handle, response_timeout=None)
-                self._status = reply.get("status", self._status)
+                with self._lock:
+                    self._remember_status(reply.get("status", self._status))
         except BaseException as exc:
             self._close_error = exc
             raise
         finally:
             with self._lock:
                 self._closed = True
-                self._status = dict(self._status, state="closed")
+                generation = max(self._status["generation"], self._identity_generation)
+                self._status = dict(self._status, state="closed", generation=generation)
             try:
                 self._session.release()
             finally:

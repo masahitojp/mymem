@@ -1,0 +1,4 @@
+# Last wheel before server-uuid-v1 (Linux x86_64 and macOS arm64).
+mymem==0.1.0b2 \
+    --hash=sha256:db8196de2691b69cae5a5b8ad34dddcff196d9b61bd382959541894598c8c096 \
+    --hash=sha256:334581d14fe8fddd39f84ad4b1fcec181987b9e62c39fefcb73b493e3f95385b
