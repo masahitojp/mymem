@@ -77,6 +77,10 @@ Use the observed context for each Go call. Python observes calls within the
 scope. See [lifecycle events](https://github.com/masahitojp/mymem/blob/main/docs/compatibility.md#lifecycle-events)
 for timing, cancellation and callback behavior.
 
+To trace Go calls with your application's tracer, copy the
+[OpenTelemetry example](https://github.com/masahitojp/mymem/blob/main/docs/opentelemetry.md).
+The mymem module has no OpenTelemetry dependency.
+
 ## Use your application's test account
 
 Pass a disposable username and password to keep the same application settings
