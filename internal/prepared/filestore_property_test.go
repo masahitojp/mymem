@@ -151,13 +151,9 @@ func checkStore(mapped bool, ops []storeOp) *storeFailure {
 		}
 		switch op.kind {
 		case "read":
-			if off < 0 {
-				outcome = "invalid"
-			} else if op.length > 0 && off > int64(len(model)-op.length) {
-				outcome = "short"
-			}
-			if field, why := checkStoreRead(f, model, buf[:op.length], off); why != "" {
-				return fail("read/"+field, why)
+			if class, field, why := checkStoreRead(f, model, buf[:op.length], off); why != "" {
+				outcome = class
+				return fail(field, why)
 			}
 		case "write":
 			var wantErr error
@@ -208,8 +204,8 @@ func checkStore(mapped bool, ops []storeOp) *storeFailure {
 		if got := f.Size(); got != int64(len(model)) {
 			return fail("size", fmt.Sprintf("got %d want %d", got, len(model)))
 		}
-		if field, why := checkStoreRead(f, model, buf[:len(model)+1], 0); why != "" {
-			return fail("contents/"+field, why)
+		if class, field, why := checkStoreRead(f, model, buf[:len(model)+1], 0); why != "" {
+			return fail("contents/"+class+"/"+field, why)
 		}
 		if !bytes.Equal(backing, baseline) {
 			return fail("mapping", "borrowed input changed")
@@ -218,19 +214,26 @@ func checkStore(mapped bool, ops []storeOp) *storeFailure {
 	return nil
 }
 
-func checkStoreRead(f *FileStore, model, out []byte, off int64) (string, string) {
+func checkStoreRead(f *FileStore, model, out []byte, off int64) (class, field, detail string) {
+	// Classify from the model, so shrinking cannot replace a partial read
+	// with a zero-byte EOF just because both expect io.EOF.
 	var want []byte
 	var wantErr error
 	switch {
 	case off < 0:
+		class = "invalid"
 		wantErr = syscall.EINVAL
 	case len(out) == 0:
+		class = "empty"
 	case off >= int64(len(model)):
+		class = "eof"
 		wantErr = io.EOF
 	default:
+		class = "full"
 		want = model[int(off):]
 		want = want[:min(len(want), len(out))]
 		if len(want) < len(out) {
+			class = "partial"
 			wantErr = io.EOF
 		}
 	}
@@ -239,14 +242,32 @@ func checkStoreRead(f *FileStore, model, out []byte, off int64) (string, string)
 	}
 	n, err := f.ReadAt(out, off)
 	if n != len(want) || err != wantErr {
-		return "result", fmt.Sprintf("read(%d,%d) got (%d,%v) want (%d,%v)", off, len(out), n, err, len(want), wantErr)
+		return class, "result", fmt.Sprintf("read(%d,%d) got (%d,%v) want (%d,%v)", off, len(out), n, err, len(want), wantErr)
 	}
 	if !bytes.Equal(out[:n], want) {
 		for i, b := range want {
 			if out[i] != b {
-				return "bytes", fmt.Sprintf("offset=%d got %02x want %02x", off+int64(i), out[i], b)
+				return class, "bytes", fmt.Sprintf("offset=%d got %02x want %02x", off+int64(i), out[i], b)
 			}
 		}
 	}
-	return "", ""
+	return class, "", ""
+}
+
+func TestStoreReadFailureClasses(t *testing.T) {
+	// Both reads succeed in the longer file but should return EOF in the model.
+	f := NewFileStore(NewRootSource(false))
+	if err := f.Resize(5); err != nil {
+		t.Fatal(err)
+	}
+	model := make([]byte, 2)
+	for _, tc := range []struct {
+		off  int64
+		want string
+	}{{1, "partial"}, {2, "eof"}, {3, "eof"}} {
+		class, field, detail := checkStoreRead(f, model, make([]byte, 2), tc.off)
+		if class != tc.want || field != "result" {
+			t.Errorf("offset %d: got %s/%s (%s), want %s/result", tc.off, class, field, detail, tc.want)
+		}
+	}
 }
