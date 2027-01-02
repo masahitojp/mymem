@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -29,10 +30,10 @@ func GenerateColdBaselineTarGz(ctx context.Context, stderr io.Writer) ([]byte, e
 	if err != nil {
 		return nil, err
 	}
-	return encodePreparedRootTarGz(root)
+	return encodeColdBaselineTarGz(root)
 }
 
-func encodePreparedRootTarGz(root *prepared.Root) ([]byte, error) {
+func encodeColdBaselineTarGz(root *prepared.Root) ([]byte, error) {
 	var out bytes.Buffer
 	gz, err := gzip.NewWriterLevel(&out, gzip.BestCompression)
 	if err != nil {
@@ -59,8 +60,15 @@ func encodePreparedRootTarGz(root *prepared.Root) ([]byte, error) {
 
 	names := append([]string(nil), root.Names()...)
 	sort.Strings(names)
+	// MySQL 8.4 removes unused redo files on writable startup and creates
+	// replacements as needed. Only omit spares from the freshly initialized
+	// template. Keep the directory and every active redo file.
+	spareRedo := regexp.MustCompile(`^#innodb_redo/#ib_redo[0-9]+_tmp$`)
 	buf := make([]byte, 64*1024)
 	for _, name := range names {
+		if spareRedo.MatchString(name) {
+			continue
+		}
 		f := root.File(name)
 		if f == nil {
 			continue
