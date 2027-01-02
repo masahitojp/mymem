@@ -7,6 +7,47 @@ GOTOOLCHAIN=go1.26.11 go test -race ./internal/... ./internal/generatedgo/code/b
 PYTHONPATH=python python3 -m unittest discover -s python/tests -p 'test_*_unit.py' -v
 ```
 
+### Live reset property tests
+
+The normal Go suite runs four directed traces and 16 generated traces (seed
+73, at most 12 actions each). Only tests in the internal module import
+`pgregory.net/rapid`. Each trial uses a fresh loopback endpoint, echo children
+and a two-slot pool. The separate MySQL test checks SQL rows and UUIDs.
+
+```bash
+MYMEM_LIVE_SEED=73 MYMEM_LIVE_CASES=500 go test -race -count=1 -run '^TestLiveProperties$' ./internal/live
+MYMEM_LIVE_TRACE='+ARRFR-RR' go test -count=1 -run '^TestLiveProperties$' ./internal/live
+go test -count=1 -run '^TestMySQL84LiveBusyRetry$' .
+```
+
+Use a positive seed and 1–10,000 cases. Explicit rapid flags and environment
+variables take precedence. For both property suites, `-short` divides the
+trial count by five, rounding down with a minimum of one trial.
+To replay just one trace, copy the reported
+`MYMEM_LIVE_TRACE`. Use `+` and `-` to connect and disconnect, `A` and `F` to
+acquire and free the other slot, `R` to reset, `?` to inspect, and `C` to close
+at the end. For example, `+ARRFR-RR` checks two full-pool rejections, a busy
+drain, then two successful resets after disconnect. Preserve confirmed
+counterexamples as readable regression tests.
+
+### Copy-on-write isolation property tests
+
+Three directed cases and 100 generated trials (by default) check a sealed
+parent P, siblings A and B, and a grandchild G forked from sealed A. Each
+trial generates up to six edits on A/B before sealing A and six on G/B
+afterwards. Every retained version is compared with independent bytes after
+each edit. This test runs entirely in `internal/prepared`.
+
+```bash
+go test -race -count=1 -v ./internal/prepared -run '^TestForkIsolationProperties$' -rapid.seed=73
+go test -count=1 -timeout=120s -v ./internal/prepared -run '^TestForkIsolationProperties$' -rapid.seed=991 -rapid.checks=1000
+```
+
+To replay a failure, use the seed or fail file printed by rapid with
+`-run '^TestForkIsolationProperties$/^generated$'`. The report includes
+edits before and after the seal. Shrinking keeps the failing operation,
+affected branch and invariant. Add confirmed failures as directed cases.
+
 For an optional comparison against a pinned Docker reference, see
 [Comparing application SQL with MySQL 8.4](mysql84-parity.md).
 

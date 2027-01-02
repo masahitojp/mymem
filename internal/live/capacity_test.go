@@ -20,7 +20,7 @@ func (c *limitedEcho) Close() error {
 	return err
 }
 
-func limitedFactory(t *testing.T, p *forklimit.Pool, children ...*echoChild) Factory {
+func limitedFactory(t fixtureT, p *forklimit.Pool, children ...*echoChild) Factory {
 	t.Helper()
 	index := 0
 	return Factory{Check: func() error { return nil }, Reserve: func(ctx context.Context, recover bool) (*Reservation, error) {
