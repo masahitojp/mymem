@@ -1,12 +1,34 @@
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from unittest.mock import patch
 
 import mymem
 
 
 class LifecycleUnit(unittest.TestCase):
+    def test_async_observers_rejected_before_entering_scope(self):
+        async def observe(event):
+            pass
+
+        async def stream(event):
+            yield event
+
+        class Observer:
+            async def __call__(self, event):
+                pass
+
+        events = []
+        with mymem.observe_lifecycle(events.append):
+            for callback in (observe, partial(observe), Observer(), partial(Observer()), stream):
+                with self.subTest(callback=callback), self.assertRaisesRegex(TypeError, "synchronous"):
+                    with mymem.observe_lifecycle(callback):
+                        self.fail("entered scope with an async observer")
+            with self.assertRaises(ValueError):
+                mymem.start(wasmer_dir="invalid")
+        self.assertEqual([e.phase for e in events], ["begin", "end"])
+
     def test_scopes_failures_and_redaction(self):
         events = []
         inner = []

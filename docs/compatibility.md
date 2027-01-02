@@ -175,6 +175,9 @@ Use an independent timer if you need an alert.
   Check `HasGeneration` in Go or compare against `None` in Python because
   generation zero is valid. Older hosts can omit identities.
 - Observers execute synchronously on the calling goroutine or thread.
+  Python rejects async functions and objects with async `__call__` at
+  scope entry with `TypeError`. Return values are ignored, so synchronous
+  wrappers must not return coroutines for mymem to await.
   A slow callback delays return and can consume deadline budget. Reading
   status is allowed. Avoid lifecycle mutations. Callback panics in Go and
   ordinary Python exceptions are isolated. Process termination, Goexit and

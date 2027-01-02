@@ -2,7 +2,8 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from functools import wraps
+from functools import partial, wraps
+from inspect import isasyncgenfunction, iscoroutinefunction
 from itertools import count
 import time
 
@@ -32,6 +33,12 @@ def observe_lifecycle(observer):
     """Observe begin/end inline in the current context. Use None to mask an outer scope."""
     if observer is not None and not callable(observer):
         raise TypeError("observer must be callable or None")
+    callback = observer
+    while isinstance(callback, partial):
+        callback = callback.func
+    for fn in (callback, getattr(callback, "__call__", None)):
+        if iscoroutinefunction(fn) or isasyncgenfunction(fn):
+            raise TypeError("lifecycle observer must be synchronous")
     token = _observer.set(observer)
     try:
         yield

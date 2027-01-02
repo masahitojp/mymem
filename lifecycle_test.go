@@ -95,27 +95,35 @@ func TestLifecycleObserver(t *testing.T) {
 	}
 }
 
+func awaitLifecycle[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+		var zero T
+		return zero
+	}
+}
+
 func TestLifecycleBeginBeforeForkLock(t *testing.T) {
 	var s Snapshot
-	s.mu.Lock()
 	events := make(chan LifecycleEvent, 2)
 	ctx := WithLifecycleObserver(t.Context(), func(_ context.Context, e LifecycleEvent) { events <- e })
 	done := make(chan error, 1)
-	go func() { _, err := s.Fork(ctx); done <- err }()
-	select {
-	case begin := <-events:
-		if begin.Phase != "begin" {
+	func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		go func() { _, err := s.Fork(ctx); done <- err }()
+		if begin := awaitLifecycle(t, events, "fork begin before admission"); begin.Phase != "begin" {
 			t.Fatal(begin)
 		}
-	case <-time.After(5 * time.Second):
-		s.mu.Unlock()
-		t.Fatal("missing begin before admission")
-	}
-	s.mu.Unlock()
-	if err := <-done; !errors.Is(err, ErrClosed) {
+	}()
+	if err := awaitLifecycle(t, done, "fork return"); !errors.Is(err, ErrClosed) {
 		t.Fatal(err)
 	}
-	if end := <-events; end.ErrorCode != "closed" {
+	if end := awaitLifecycle(t, events, "fork end"); end.Phase != "end" || end.ErrorCode != "closed" {
 		t.Fatal(end)
 	}
 }
@@ -184,11 +192,12 @@ func TestLifecycleConcurrentResets(t *testing.T) {
 	}()
 	defer func() {
 		close(release)
-		if err := <-done; err != nil {
+		if err := awaitLifecycle(t, done, "first reset return after release"); err != nil {
 			t.Error(err)
 		}
 	}()
-	a, b := <-first, <-first
+	a := awaitLifecycle(t, first, "first reset begin")
+	b := awaitLifecycle(t, first, "first reset end")
 	if a.Phase != "begin" || b.Phase != "end" || a.ID != b.ID || b.Generation != 1 || b.ServerUUID != l.Identity().ServerUUID {
 		t.Fatal(a, b)
 	}
