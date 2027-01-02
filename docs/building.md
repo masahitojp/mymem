@@ -3,15 +3,18 @@
 ## 1. Run core unit tests
 
 ```bash
-GOTOOLCHAIN=go1.26.11 go test -race ./internal/... ./internal/generatedgo/code/base
+GOTOOLCHAIN=go1.26.11 go test -race -count=1 ./internal/... ./internal/generatedgo/code/base ./internal/generatedgo/blockmemfstest
 PYTHONPATH=python python3 -m unittest discover -s python/tests -p 'test_*_unit.py' -v
 ```
+
+`internal/generatedgo` is a separate Go module, so the command lists its
+two core test packages explicitly. Only test files in `internal` and
+`internal/generatedgo` import `pgregory.net/rapid`.
 
 ### Live reset property tests
 
 The normal Go suite runs four directed traces and 16 generated traces (seed
-73, at most 12 actions each). Only tests in the internal module import
-`pgregory.net/rapid`. Each trial uses a fresh loopback endpoint, echo children
+73, at most 12 actions each). Each trial uses a fresh loopback endpoint, echo children
 and a two-slot pool. The separate MySQL test checks SQL rows and UUIDs.
 
 ```bash
@@ -65,6 +68,22 @@ Replay with the seed or fail file printed by rapid. Select the failing
 route with `-run '^TestFileStoreBoundaryProperties$/^mapped$'` or
 `-run '^TestFileStoreBoundaryProperties$/^empty$'`. An offset such as
 `EOF-1` is relative to the model size immediately before that operation.
+
+### BlockMemFS snapshot property tests
+
+Three fixed traces and two generated suites check file names, retained
+handles and captured bytes across rename, unlink, recreation, cut and
+freeze. The `general` suite starts with one file. The `overwrite` suite
+renames one open file over another and takes a writable cut before the
+generated operations.
+
+```bash
+go test -race -count=1 -v ./internal/generatedgo/blockmemfstest -run '^TestBlockMemFSSnapshotProperties$' -rapid.seed=119
+```
+
+To replay a failure, use the seed or fail file printed by rapid and select
+the failing subtest with `-run '^TestBlockMemFSSnapshotProperties$/^general$'`
+or `-run '^TestBlockMemFSSnapshotProperties$/^overwrite$'`.
 
 For an optional comparison against a pinned Docker reference, see
 [Comparing application SQL with MySQL 8.4](mysql84-parity.md).
