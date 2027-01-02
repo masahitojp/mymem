@@ -3,6 +3,8 @@ import threading
 import uuid
 from typing import NamedTuple
 
+from ._lifecycle import _observed
+
 
 class LiveIdentity(NamedTuple):
     """One endpoint observation. Only a ready generation has a serving UUID."""
@@ -66,6 +68,9 @@ class Live:
             self._handle = ready["handle"]
             self._info = {k: ready[k] for k in ("host", "port", "user", "password", "database")}
             self._status = reply["status"]
+            # Hosts predating lifecycle events may support UUIDs but omit this field.
+            initial = reply.get("initial_identity")
+            self._initial_identity = _identity(initial) if initial is not None else None
         except BaseException as original:
             try:
                 if self._handle is not None and not session.failed:
@@ -125,6 +130,7 @@ class Live:
             self._remember_status(reply["status"])
             return self._status.copy()
 
+    @_observed("reset")
     def reset(self, *, timeout=120, drain_timeout=5):
         """Restore baseline after all physical SQL sessions close.
 
@@ -133,7 +139,7 @@ class Live:
         The host owns the deadline and the reset's authoritative commit outcome;
         compensating cleanup may outlast timeout.
         """
-        self._reset(timeout, drain_timeout)
+        return self._reset(timeout, drain_timeout)
 
     def _reset(self, timeout, drain_timeout):
         from . import _positive

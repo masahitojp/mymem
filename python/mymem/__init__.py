@@ -9,6 +9,7 @@ import uuid
 
 from ._artifacts import ArtifactError, resolve
 from ._version import PYTHON_VERSION
+from ._lifecycle import LifecycleEvent, observe_lifecycle, _observed
 
 __version__ = PYTHON_VERSION
 _STARTUP_REPLY_MARGIN = 15
@@ -172,6 +173,7 @@ class Database:
     Client cancellation alone does not invalidate the database.
     """
 
+    @_observed("start")
     def __init__(self, *, host_binary=None, runtime=None, module=None, log_path=None,
                  wasmer_dir=None, query_timeout=_OMITTED, startup_timeout=120,
                  shutdown_timeout=30, snapshot=None, fork_timeout=None, sql_mode=None,
@@ -428,6 +430,7 @@ class Database:
             finally:
                 self._dispose()
 
+    @_observed("snapshot")
     def snapshot(self, *, max_forks=None, rollback=False, timeout=120, keep_database=False):
         """Capture a baseline for independent Forks, optionally preserving this DB.
 

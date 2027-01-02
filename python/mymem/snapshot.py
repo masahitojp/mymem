@@ -3,6 +3,8 @@ from contextlib import contextmanager
 import threading
 import time
 
+from ._lifecycle import _observed
+
 
 class Snapshot:
     def __init__(self, *args, **kwargs):
@@ -15,6 +17,7 @@ class Snapshot:
         self = cls.__new__(cls)
         self._lock = threading.RLock()
         self._target_lock = threading.Lock()
+        self._source_uuid = None
         self._session = session
         self._handle = handle
         self._options = options.copy()
@@ -36,6 +39,7 @@ class Snapshot:
     def max_forks(self):
         return self._max_forks
 
+    @_observed("fork")
     def fork(self, *, timeout=None, **options):
         from . import Database
         if "fork_timeout" in options:
@@ -94,6 +98,7 @@ class Snapshot:
             left = .25 if deadline is None else min(.25,max(0,deadline-time.monotonic()))
             self._admission_closed.wait(left)
 
+    @_observed("live")
     def live(self):
         """Borrow this open baseline for a host-owned stable endpoint."""
         from .live import Live

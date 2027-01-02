@@ -146,6 +146,43 @@ by default (`mymem_fork_timeout`).
 takes no arguments and redirects only registered targets. The default driver
 is PyMySQL. Select `mysql.connector` explicitly when using Connector/Python.
 
+## Lifecycle events
+
+Go `WithLifecycleObserver` and Python `observe_lifecycle` select one callback
+per caller context. The innermost registration wins. Pass `nil` or `None` to
+mask it. Registration does not follow a database handle. Pass the context
+to each Go goroutine. In Python, set the scope in each worker or explicitly
+propagate the context using `contextvars.copy_context()`.
+
+Each public `start`, `snapshot`, `fork`, `live` or `reset` emits a `begin`
+before validation and an `end` after the operation releases its locks.
+Python construction from a snapshot counts as one fork. Close, SQL,
+standby creation and internal retries emit no lifecycle events.
+IDs distinguish concurrent calls within a process. Ends can arrive out of
+order. An unmatched begin can indicate an operation still in progress.
+Use an independent timer if you need an alert.
+
+- Go uses `StartedAt`, `EndedAt` and monotonic `Duration`. Python uses Unix
+  `started_at_ns`, `ended_at_ns` and monotonic `duration_ns`. Elapsed time
+  includes the begin callback and excludes the end callback.
+- The end outcome is `ok` or `error`. An error carries a coarse category,
+  with `other` as fallback. Raw errors, SQL and credentials are excluded.
+  The Go callback receives the caller's context with observation masked.
+  Treat its values as private application data.
+- Source UUID identifies the snapshot source. Server UUID identifies the
+  successful start, fork or serving Live generation. A successful reset
+  reports its own committed generation even if cancellation follows commit.
+  Check `HasGeneration` in Go or compare against `None` in Python because
+  generation zero is valid. Older hosts can omit identities.
+- Observers execute synchronously on the calling goroutine or thread.
+  Python rejects async functions and objects with async `__call__` at
+  scope entry with `TypeError`. Return values are ignored, so synchronous
+  wrappers must not return coroutines for mymem to await.
+  A slow callback delays return and can consume deadline budget. Reading
+  status is allowed. Avoid lifecycle mutations. Callback panics in Go and
+  ordinary Python exceptions are isolated. Process termination, Goexit and
+  Python process-control exceptions are outside this guarantee.
+
 ## Migrating from alpha
 
 1. Remove `innodb_snapshot_isolation` from `ServerOptions` / `server_options`,

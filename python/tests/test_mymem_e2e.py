@@ -156,6 +156,68 @@ def _connect(info: dict) -> _TinyMySQLClient:
 
 
 class TestMyMemPythonE2E(unittest.TestCase):
+    def test_lifecycle_observer(self):
+        if not os.environ.get("MYMEM_HOST_BINARY") and not (mymem._artifacts.NATIVE_ROOT / "manifest.json").is_file():
+            self.skipTest("requires a host")
+        events = []
+        statuses = []
+        caller = threading.get_ident()
+
+        def observe(event):
+            events.append((threading.get_ident(), event))
+            if event.operation == "reset":
+                statuses.append(live.status()["generation"])
+            raise RuntimeError("observer failure")
+
+        with mymem.observe_lifecycle(observe), mymem.start() as db:
+            with db.snapshot(max_forks=4) as snap:
+                with self.assertRaises(ValueError):
+                    snap.fork(sql_mode="invalid")
+                with snap.fork() as child:
+                    child_id = child.server_uuid
+                with mymem.start(snapshot=snap) as sibling:
+                    sibling_id = sibling.server_uuid
+                with snap.live() as live:
+                    initial = live.identity()
+                    self.assertIsNone(live.reset())
+                    current = live.identity()
+        self.assertEqual(statuses, [0, 1])
+        self.assertTrue(all(tid == caller for tid, _ in events))
+        pairs = [e for _, e in events]
+        expected = ["start", "snapshot", "fork", "fork", "fork", "live", "reset"]
+        self.assertEqual([e.operation for e in pairs], [op for op in expected for _ in range(2)])
+        self.assertEqual(len({e.id for e in pairs}), len(expected))
+        for begin, end in zip(pairs[::2], pairs[1::2]):
+            self.assertEqual((begin.phase, end.phase), ("begin", "end"))
+            self.assertEqual(begin.id, end.id)
+            self.assertGreaterEqual(end.duration_ns, 0)
+            if begin.operation != "start":
+                self.assertEqual(begin.source_uuid, db.server_uuid)
+        self.assertEqual(pairs[5].error_code, "invalid_options")
+        self.assertEqual([e.server_uuid for e in pairs[1::2]],
+                         [db.server_uuid, None, None, child_id, sibling_id,
+                          initial.server_uuid, current.server_uuid])
+        self.assertEqual([pairs[-3].generation, pairs[-1].generation], [0, 1])
+
+    def test_observer_busy_then_retry(self):
+        if not os.environ.get("MYMEM_HOST_BINARY") and not (mymem._artifacts.NATIVE_ROOT / "manifest.json").is_file():
+            self.skipTest("requires a host")
+        events = []
+        with mymem.start() as db, db.snapshot(max_forks=4) as snap, snap.live() as live:
+            initial = live.identity()
+            with mymem.observe_lifecycle(events.append):
+                with _connect(live.connection_info()) as client:
+                    self.assertEqual(client.query("SELECT 1"), [("1",)])
+                    with self.assertRaises(mymem.Busy):
+                        live.reset(drain_timeout=0.05)
+                    self.assertEqual(live.identity(), initial)
+                live.reset()
+            self.assertEqual([e.phase for e in events], ["begin", "end", "begin", "end"])
+            self.assertEqual((events[1].outcome, events[1].error_code), ("error", "busy"))
+            self.assertIsNone(events[1].server_uuid)
+            self.assertEqual(events[3].server_uuid, live.identity().server_uuid)
+            self.assertEqual(events[3].generation, initial.generation + 1)
+
     def test_identity_with_delayed_reset_reply(self):
         if not os.environ.get("MYMEM_HOST_BINARY") and not (mymem._artifacts.NATIVE_ROOT / "manifest.json").is_file():
             self.skipTest("requires a host")
@@ -175,15 +237,33 @@ class TestMyMemPythonE2E(unittest.TestCase):
                         self.assertTrue(release.wait(15))
                     return result
 
+                observed = []
+                reset = live._reset
+                committed = []
+
+                def capture(*args):
+                    result = reset(*args)
+                    committed.append(result)
+                    return result
+
+                def observed_reset():
+                    with mymem.observe_lifecycle(observed.append), mock.patch.object(live, "_reset", capture):
+                        live.reset()
+                    return committed[-1]
+
                 with mock.patch.object(live, "_request", delayed):
-                    first = pool.submit(live._reset, 120, 5)
+                    first = pool.submit(observed_reset)
                     try:
                         self.assertTrue(pending.wait(15))
+                        self.assertEqual([e.phase for e in observed], ["begin"])
                         one = live.identity()
-                        two = live._reset(120, 5)
+                        two = reset(120, 5)
                     finally:
                         release.set()
                     self.assertEqual(first.result(), one)
+                    self.assertEqual([e.phase for e in observed], ["begin", "end"])
+                    self.assertEqual(observed[-1].generation, one.generation)
+                    self.assertEqual(observed[-1].server_uuid, one.server_uuid)
                     self.assertEqual((one.generation, two.generation), (1, 2))
                     self.assertNotEqual(one.server_uuid, two.server_uuid)
                     self.assertEqual(live.identity(), two)

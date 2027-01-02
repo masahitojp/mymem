@@ -48,6 +48,35 @@ print(identity.state, identity.generation, identity.server_uuid)
 Only a ready endpoint has a serving UUID. A later reset can change the
 generation before your next query.
 
+## Observe lifecycle calls
+
+Match `begin` and `end` by process-local event ID to see which calls are
+still running. Observers run inline. Keep them short and thread-safe.
+
+```go
+ctx = mymem.WithLifecycleObserver(ctx, func(_ context.Context, e mymem.LifecycleEvent) {
+    log.Printf("id=%d op=%s phase=%s outcome=%s uuid=%s", e.ID, e.Operation, e.Phase, e.Outcome, e.ServerUUID)
+})
+db, err := mymem.Start(ctx, mymem.Options{})
+if err != nil {
+    return err
+}
+defer db.Close()
+```
+
+```python
+def log_event(event):
+    print(event.id, event.operation, event.phase, event.outcome, event.server_uuid)
+
+with mymem.observe_lifecycle(log_event), mymem.start() as db:
+    with db.snapshot(max_forks=2) as snap, snap.live() as live:
+        live.reset()
+```
+
+Use the observed context for each Go call. Python observes calls within the
+scope. See [lifecycle events](https://github.com/masahitojp/mymem/blob/main/docs/compatibility.md#lifecycle-events)
+for timing, cancellation and callback behavior.
+
 ## Use your application's test account
 
 Pass a disposable username and password to keep the same application settings
