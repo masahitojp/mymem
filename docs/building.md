@@ -28,6 +28,24 @@ at the end. For example, `+ARRFR-RR` checks two full-pool rejections, a busy
 drain, then two successful resets after disconnect. Preserve confirmed
 counterexamples as readable regression tests.
 
+### Copy-on-write isolation property tests
+
+Three directed cases and 100 generated trials (by default) check a sealed
+parent P, siblings A and B, and a grandchild G forked from sealed A. Each
+trial generates up to six edits on A/B before sealing A and six on G/B
+afterwards. Every retained version is compared with independent bytes after
+each edit. This test runs entirely in `internal/prepared`.
+
+```bash
+go test -race -count=1 -v ./internal/prepared -run '^TestForkIsolationProperties$' -rapid.seed=73
+go test -count=1 -timeout=120s -v ./internal/prepared -run '^TestForkIsolationProperties$' -rapid.seed=991 -rapid.checks=1000
+```
+
+To replay a failure, use the seed or fail file printed by rapid with
+`-run '^TestForkIsolationProperties$/^generated$'`. The report includes
+edits before and after the seal. Shrinking keeps the failing operation,
+affected branch and invariant. Add confirmed failures as directed cases.
+
 For an optional comparison against a pinned Docker reference, see
 [Comparing application SQL with MySQL 8.4](mysql84-parity.md).
 
